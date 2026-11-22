@@ -225,11 +225,12 @@ _SERVICE_TITLE = _rx(
     # Coordinator: Kim!", "Digital Skills for Life - Google Apps", "ESOL Class".
     r"\btech(nology)? help\b|\bcareer drop[- ]in\b|\bfree legal (help|clinic)\b|"
     r"\bone-on-one appointments?\b|^\s*connect with your area coordinator\b|"
-    r"^\s*digital skills for life\b|\bneighborhood social worker\b|"
+    r"^\s*digital skills for life\b|\bneighborhood social worker\b|\bsocial work intern\b|"
     r"\bpeer recovery supporter\b|\bhome energy assistance\b|"
     r"^\s*(citizenship|esol) class\b|^\s*school help\s*$|"
     # A study group's own booking: "Motor Speech Study Session", "LGSA Study Hour".
     r"\bstudy (sesh\w*|sessions?|hours?|nights?|days?)\b|^\s*study groups?\b|"
+    r"\bcareer study halls?\b|"
     # A course's exam review: "Introduction to IP Review Session: Patents".
     r"\breview sessions?\b|"
     # "Study hall event", "Study w/ the SIAs".
@@ -308,7 +309,7 @@ _DEADLINE_TITLE = _rx(
     r"\bclosed for\b|\bis closed\b|\bfacilities closed\b|"
     r"^\s*(academic and administrative|university|town|city) holiday\b|"
     r"^\s*(thanksgiving( day| holidays?)?|friday after thanksgiving|labor thanksgiving)\s*$|"
-    r"\bthanksgiving hours\b|"
+    r"\bthanksgiving hours\b|\bspecial (saturday |sunday |holiday )?hours\s*$|"
     # Calls and sign-ups: "Women's Week 2027 Call for Proposals", "Register for
     # OFA Dance Community Courses", "Involvement Fair [Tuesday Sign-Ups]", "Apply
     # to West House", "Rotaract Club Membership Application", "Thanksgiving To
@@ -411,7 +412,7 @@ _INTERNAL_TITLE = _rx(
     r"\b(deepen|improve|enhance) student learning\b|\binto your (course|curriculum|syllabus)\b|"
     r"\bscholarship of teaching and learning\b|"
     # A teaching tool demo for instructors: "Google NotebookLM for Teaching and Learning".
-    r"\bfor teaching and learning\s*$|"
+    r"\bfor teaching and learning\s*$|\bturnitin\b|"
     # Staff training: "Academic Leader Learning Series: Team Design",
     # "LARC R3 Facility Basic Orientation-In-Person Training".
     r"\bacademic leader(ship)? learning series\b|\bfacility (basic )?orientation\b|"
