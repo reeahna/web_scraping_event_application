@@ -176,6 +176,8 @@ _AUDIENCE_TITLE = _rx(
     r"stay[- ]?(n|and|&)[- ]?play|\btk-\d+(st|nd|rd|th)?|littlest|wee[- ]ones?|my grown-?up|"
     r"\bkids(?=\s*(\||:|$))|kindergarten|younger listeners|after[- ]school|chair aerobics|"
     r"chair yoga|ageless grace|"
+    # "Teensy Weensy Tales", "Family Time", "Youth Research Class", "Music and Movement".
+    r"teensy weensy|^\s*family time(?=\s*$)|youth research class(es)?|music (and|&) movement|"
     r"(trunk|trick)[- ]or[- ]treats?|prospective (\w+ )?students?|"
     r"senior (expo|citizens?|center)|seniors (55|60|62|65)|older adults|retirees|"
     r"(50|55|60|62|65)\s*(\+|and (up|over|older))|teens?|tots?|emeriti|"
@@ -228,6 +230,10 @@ _SERVICE_TITLE = _rx(
     r"^\s*digital skills for life\b|\bneighborhood social worker\b|\bsocial work intern\b|"
     r"\bpeer recovery supporter\b|\bhome energy assistance\b|"
     r"^\s*(citizenship|esol) class\b|^\s*school help\s*$|"
+    # "Homework Help", "Peer Career Advisor Open Hours", "Research Computing and
+    # Data Drop-in Support", "No-Fee Yard Waste Pickup".
+    r"^\s*homework help\b|\bcareer advis(or|ing) open hours\b|\bdrop[- ]in support\s*$|"
+    r"\byard waste (pickup|collection)\b|"
     # A study group's own booking: "Motor Speech Study Session", "LGSA Study Hour".
     r"\bstudy (sesh\w*|sessions?|hours?|nights?|days?)\b|^\s*study groups?\b|"
     r"\bcareer study halls?\b|"
@@ -303,6 +309,8 @@ _DEADLINE_TITLE = _rx(
     # Closures and holiday notices: "Library Early Closure", "Closed – Main Library",
     # "Walter Center Closed", "Close at 5:00 p.m. for Thanksgiving", "UNIVERSITY
     # HOLIDAY - Thanksgiving Day", "Thanksgiving Holiday - City Facilities Closed".
+    # "Norris Mini Courses Early Registration", "Donations Accepted For Toy Swap".
+    r"\bearly registration\s*$|^\s*donations accepted\b|"
     r"^\s*closed\b|^[\w .'’-]{0,40}\bclosed\s*$|\b(early )?closures?\b|"
     r"\bclos(e|es|ing) early\b|^\s*close at [\w:. ]+ for\b|"
     r"\b(library|center|building|office) closes\b|"
@@ -413,6 +421,8 @@ _INTERNAL_TITLE = _rx(
     r"\bscholarship of teaching and learning\b|"
     # A teaching tool demo for instructors: "Google NotebookLM for Teaching and Learning".
     r"\bfor teaching and learning\s*$|\bturnitin\b|"
+    # Exam software and course tool sessions: "Examplify Help Sessions", "How Students Use Ally".
+    r"\bexamplify\b|\bhow students use (ally|canvas|blackboard)\b|"
     # Staff training: "Academic Leader Learning Series: Team Design",
     # "LARC R3 Facility Basic Orientation-In-Person Training".
     r"\bacademic leader(ship)? learning series\b|\bfacility (basic )?orientation\b|"
