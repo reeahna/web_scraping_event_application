@@ -178,6 +178,8 @@ _AUDIENCE_TITLE = _rx(
     r"chair yoga|ageless grace|"
     # "Teensy Weensy Tales", "Family Time", "Youth Research Class", "Music and Movement".
     r"teensy weensy|^\s*family time(?=\s*$)|youth research class(es)?|music (and|&) movement|"
+    # "Art for Little Ones", "Tiny to Two", "Little Makers", "Senior Cardio Sculpt".
+    r"for little ones|tiny to two|^\s*little makers|senior cardio|"
     r"(trunk|trick)[- ]or[- ]treats?|prospective (\w+ )?students?|"
     r"senior (expo|citizens?|center)|seniors (55|60|62|65)|older adults|retirees|"
     r"(50|55|60|62|65)\s*(\+|and (up|over|older))|teens?|tots?|emeriti|"
@@ -234,6 +236,8 @@ _SERVICE_TITLE = _rx(
     # Data Drop-in Support", "No-Fee Yard Waste Pickup".
     r"^\s*homework help\b|\bcareer advis(or|ing) open hours\b|\bdrop[- ]in support\s*$|"
     r"\byard waste (pickup|collection)\b|"
+    # "Drop in for resume help", "Lease Review Clinic", "Free HIV & HCV Testing".
+    r"\bdrop[- ]in for resume help\b|\blease review clinic\b|\bhiv (& hcv )?testing\b|"
     # A study group's own booking: "Motor Speech Study Session", "LGSA Study Hour".
     r"\bstudy (sesh\w*|sessions?|hours?|nights?|days?)\b|^\s*study groups?\b|"
     r"\bcareer study halls?\b|"
@@ -310,7 +314,7 @@ _DEADLINE_TITLE = _rx(
     # "Walter Center Closed", "Close at 5:00 p.m. for Thanksgiving", "UNIVERSITY
     # HOLIDAY - Thanksgiving Day", "Thanksgiving Holiday - City Facilities Closed".
     # "Norris Mini Courses Early Registration", "Donations Accepted For Toy Swap".
-    r"\bearly registration\s*$|^\s*donations accepted\b|"
+    r"\bearly registration\s*$|^\s*donations accepted\b|\bleader registration\s*$|"
     r"^\s*closed\b|^[\w .'’-]{0,40}\bclosed\s*$|\b(early )?closures?\b|"
     r"\bclos(e|es|ing) early\b|^\s*close at [\w:. ]+ for\b|"
     r"\b(library|center|building|office) closes\b|"
@@ -423,6 +427,11 @@ _INTERNAL_TITLE = _rx(
     r"\bfor teaching and learning\s*$|\bturnitin\b|"
     # Exam software and course tool sessions: "Examplify Help Sessions", "How Students Use Ally".
     r"\bexamplify\b|\bhow students use (ally|canvas|blackboard)\b|"
+    # Defenses, talk rehearsals and staff courses: "SEES Grad Defense: ... PhD Defense",
+    # "AGU Poster & Talk Practice", "Joint Seminar 237 - ...", "BPM 102 People
+    # Management", "Lead@State: Strategic Planning".
+    r"\b(phd|grad) defense\b|\bposter (&|and) talk practice\b|^\s*joint seminar \d{3}\b|"
+    r"^\s*bpm \d{3}\b|^\s*lead@state\b|"
     # Staff training: "Academic Leader Learning Series: Team Design",
     # "LARC R3 Facility Basic Orientation-In-Person Training".
     r"\bacademic leader(ship)? learning series\b|\bfacility (basic )?orientation\b|"
