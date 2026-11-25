@@ -180,6 +180,11 @@ _AUDIENCE_TITLE = _rx(
     r"teensy weensy|^\s*family time(?=\s*$)|youth research class(es)?|music (and|&) movement|"
     # "Art for Little Ones", "Tiny to Two", "Little Makers", "Senior Cardio Sculpt".
     r"for little ones|tiny to two|^\s*little makers|senior cardio|"
+    # "1st and 2nd Grade Book Club", "Little Builders: Books and Block Play", "Youth
+    # Chess Club", "Matt Heaton Family Sing-along", "Read to a Dog!", "Rainbow Elders".
+    r"\d(st|nd|rd|th)( (and|&) \d(st|nd|rd|th))? grade|block play|"
+    r"^\s*youth (chess|animation|art|lego|coding) club|family sing-?along|^\s*read to a dog|"
+    r"rainbow elders|"
     r"(trunk|trick)[- ]or[- ]treats?|prospective (\w+ )?students?|"
     r"senior (expo|citizens?|center)|seniors (55|60|62|65)|older adults|retirees|"
     r"(50|55|60|62|65)\s*(\+|and (up|over|older))|teens?|tots?|emeriti|"
@@ -227,7 +232,7 @@ _SERVICE_TITLE = _rx(
     # Help", "College & Career Drop In", "Free Legal Clinic", "Time/Task
     # Management Coaching (one-on-one appointments)", "Connect with Your Area
     # Coordinator: Kim!", "Digital Skills for Life - Google Apps", "ESOL Class".
-    r"\btech(nology)? help\b|\bcareer drop[- ]in\b|\bfree legal (help|clinic)\b|"
+    r"\btech(nology)? help\b|\bcareer drop[- ]ins?\b|\bfree legal (help|clinic)\b|"
     r"\bone-on-one appointments?\b|^\s*connect with your area coordinator\b|"
     r"^\s*digital skills for life\b|\bneighborhood social worker\b|\bsocial work intern\b|"
     r"\bpeer recovery supporter\b|\bhome energy assistance\b|"
@@ -238,6 +243,13 @@ _SERVICE_TITLE = _rx(
     r"\byard waste (pickup|collection)\b|"
     # "Drop in for resume help", "Lease Review Clinic", "Free HIV & HCV Testing".
     r"\bdrop[- ]in for resume help\b|\blease review clinic\b|\bhiv (& hcv )?testing\b|"
+    # "Drop in with the Dietitian", "Drop-In Math Help", "Chemistry Final Exams
+    # Tutoring", "One-on-One Computer Assistance", "Digital Skills Hub", "Grocery
+    # Shuttle - Trader Joes", "WellSpace Drop-In Series: Nurse Is In", "Connect and
+    # Assist with Seattle Public Utilities".
+    r"\bdrop[- ]in with the dietitian\b|\bmath help\b|\bexams? tutoring\b|"
+    r"\bcomputer assistance\b|^\s*digital skills hub\b|^\s*grocery shuttle\b|"
+    r"\bnurse is in\b|^\s*connect and assist with\b|"
     # A study group's own booking: "Motor Speech Study Session", "LGSA Study Hour".
     r"\bstudy (sesh\w*|sessions?|hours?|nights?|days?)\b|^\s*study groups?\b|"
     r"\bcareer study halls?\b|"
@@ -432,6 +444,10 @@ _INTERNAL_TITLE = _rx(
     # Management", "Lead@State: Strategic Planning".
     r"\b(phd|grad) defense\b|\bposter (&|and) talk practice\b|^\s*joint seminar \d{3}\b|"
     r"^\s*bpm \d{3}\b|^\s*lead@state\b|"
+    # "Defense Announcement - Alp Sahin", "SFAB (Mandatory) Training", "Exec Interviews",
+    # "OB-GYN POCUS Practice".
+    r"^\s*defense announcement\b|\bmandatory\)? training\b|^\s*exec interviews\b|"
+    r"\bpocus practice\b|"
     # Staff training: "Academic Leader Learning Series: Team Design",
     # "LARC R3 Facility Basic Orientation-In-Person Training".
     r"\bacademic leader(ship)? learning series\b|\bfacility (basic )?orientation\b|"
