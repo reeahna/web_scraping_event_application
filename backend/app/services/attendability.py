@@ -183,8 +183,10 @@ _AUDIENCE_TITLE = _rx(
     # "1st and 2nd Grade Book Club", "Little Builders: Books and Block Play", "Youth
     # Chess Club", "Matt Heaton Family Sing-along", "Read to a Dog!", "Rainbow Elders".
     r"\d(st|nd|rd|th)( (and|&) \d(st|nd|rd|th))? grade|block play|"
-    r"^\s*youth (chess|animation|art|lego|coding) club|family sing-?along|^\s*read to a dog|"
-    r"rainbow elders|"
+    r"^\s*youth (chess|animation|art|lego|coding) club|family sing-?along|"
+    r"^\s*read to (a dog|dogs|cats)|rainbow elders|"
+    # "Time for A,B,C's & 1,2,3's", "Youth Drop-in Chess", "Memory Cafe".
+    r"a, ?b, ?c['’]?s|^\s*youth drop[- ]in chess|^\s*memory caf[eé]|"
     r"(trunk|trick)[- ]or[- ]treats?|prospective (\w+ )?students?|"
     r"senior (expo|citizens?|center)|seniors (55|60|62|65)|older adults|retirees|"
     r"(50|55|60|62|65)\s*(\+|and (up|over|older))|teens?|tots?|emeriti|"
@@ -232,14 +234,14 @@ _SERVICE_TITLE = _rx(
     # Help", "College & Career Drop In", "Free Legal Clinic", "Time/Task
     # Management Coaching (one-on-one appointments)", "Connect with Your Area
     # Coordinator: Kim!", "Digital Skills for Life - Google Apps", "ESOL Class".
-    r"\btech(nology)? help\b|\bcareer drop[- ]ins?\b|\bfree legal (help|clinic)\b|"
+    r"\btech(nology)? help\b|\bcareer drop[- ]ins?\b|\bfree legal (advice )?(help|clinic)\b|"
     r"\bone-on-one appointments?\b|^\s*connect with your area coordinator\b|"
     r"^\s*digital skills for life\b|\bneighborhood social worker\b|\bsocial work intern\b|"
     r"\bpeer recovery supporter\b|\bhome energy assistance\b|"
     r"^\s*(citizenship|esol) class\b|^\s*school help\s*$|"
     # "Homework Help", "Peer Career Advisor Open Hours", "Research Computing and
     # Data Drop-in Support", "No-Fee Yard Waste Pickup".
-    r"^\s*homework help\b|\bcareer advis(or|ing) open hours\b|\bdrop[- ]in support\s*$|"
+    r"^\s*homework help\b|\bcareer (advis(or|ing)|fellow) open hours\b|\bdrop[- ]in support\s*$|"
     r"\byard waste (pickup|collection)\b|"
     # "Drop in for resume help", "Lease Review Clinic", "Free HIV & HCV Testing".
     r"\bdrop[- ]in for resume help\b|\blease review clinic\b|\bhiv (& hcv )?testing\b|"
@@ -250,6 +252,8 @@ _SERVICE_TITLE = _rx(
     r"\bdrop[- ]in with the dietitian\b|\bmath help\b|\bexams? tutoring\b|"
     r"\bcomputer assistance\b|^\s*digital skills hub\b|^\s*grocery shuttle\b|"
     r"\bnurse is in\b|^\s*connect and assist with\b|"
+    # "Mobile Vaccine Clinic", "Drop-in for ear acupuncture", "Learn English at the Library".
+    r"\bvaccine clinic\b|\bdrop[- ]in for ear acupuncture\b|^\s*learn english at the library\b|"
     # A study group's own booking: "Motor Speech Study Session", "LGSA Study Hour".
     r"\bstudy (sesh\w*|sessions?|hours?|nights?|days?)\b|^\s*study groups?\b|"
     r"\bcareer study halls?\b|"
@@ -327,6 +331,8 @@ _DEADLINE_TITLE = _rx(
     # HOLIDAY - Thanksgiving Day", "Thanksgiving Holiday - City Facilities Closed".
     # "Norris Mini Courses Early Registration", "Donations Accepted For Toy Swap".
     r"\bearly registration\s*$|^\s*donations accepted\b|\bleader registration\s*$|"
+    # "Seller Item Drop-Off: Hoofer Ski Resale", "Open for Recreational Play from 11am-5pm".
+    r"\bitem drop-?off\b|^\s*open for recreational play\b|"
     r"^\s*closed\b|^[\w .'’-]{0,40}\bclosed\s*$|\b(early )?closures?\b|"
     r"\bclos(e|es|ing) early\b|^\s*close at [\w:. ]+ for\b|"
     r"\b(library|center|building|office) closes\b|"

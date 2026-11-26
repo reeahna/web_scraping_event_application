@@ -54,6 +54,13 @@ def _home_town_filter_on(monkeypatch):
         ("Bethlehem, Pa.", ("Bethlehem", "PA")),
         ("Winston-Salem, N.C.", ("Winston-Salem", "NC")),
         ("Main Hall, Mo", None),  # no period: not read as a state
+        (
+            "Turnberry Marina, 19735 Turnberry Way, Aventura, Aventura, Florida - 33180",
+            ("Aventura", "FL"),
+        ),
+        ("Washington, D.C. (Medstar Capitals IcePlex)", ("Washington", "DC")),
+        ("Hobey Baker Rink, Princeton, NJ (Main Rink)", ("Princeton", "NJ")),
+        ("Oldfather Hall Room 107, and online at Zoom (https://unl.zoom.us/x)", None),
         (None, None),
     ],
 )

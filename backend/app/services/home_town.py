@@ -53,10 +53,11 @@ _AP_STATES = {
     "nev": "NV", "n.h": "NH", "n.j": "NJ", "n.m": "NM", "n.y": "NY", "n.c": "NC",
     "n.d": "ND", "okla": "OK", "ore": "OR", "pa": "PA", "r.i": "RI", "s.c": "SC",
     "s.d": "SD", "tenn": "TN", "tex": "TX", "vt": "VT", "va": "VA", "wash": "WA",
-    "w.va": "WV", "wis": "WI", "wyo": "WY",
+    "w.va": "WV", "wis": "WI", "wyo": "WY", "d.c": "DC",
 }
 
-# "Town, ST", "Town, ST 47401", "Town, Indiana, 47401". The town is the last
+# "Town, ST", "Town, ST 47401", "Town, Indiana, 47401", "Aventura, Florida - 33180",
+# "Washington, D.C. (Medstar Capitals IcePlex)". The town is the last
 # comma-separated part before the state.
 _STATE_ALTERNATIVES = "|".join(
     [
@@ -68,7 +69,7 @@ _STATE_ALTERNATIVES = "|".join(
 )
 _TOWN_STATE = re.compile(
     rf"(?:^|,)\s*([^,]*?)\s*,\s*({_STATE_ALTERNATIVES})\.?"
-    r"(?=\s*(?:,|\d{5}|$|\s*USA?\b|\s*United States\b))",
+    r"(?=\s*(?:,|-?\s*\d{5}|$|\s*USA?\b|\s*United States\b))",
 )
 
 
@@ -435,6 +436,11 @@ def address_town(address: str | None) -> tuple[str, str | None] | None:
     if not address:
         return None
     # "Indianapolis,, IN" and "(Delaware Township), NJ" as some listings write them.
+    # "Washington, D.C. (Medstar Capitals IcePlex)": a trailing note in parentheses.
+    # Dropped only when what is left ends with a town and state.
+    note = re.match(r"^(.*?)\s*\([^()]*\)\s*$", address)
+    if note and any(m.end() == len(note.group(1)) for m in _TOWN_STATE.finditer(note.group(1))):
+        address = note.group(1)
     address = re.sub(r"[()]", "", re.sub(r",\s*(,\s*)+", ", ", address.replace("\n", ", ")))
     matches = list(_TOWN_STATE.finditer(address))
     if not matches:
