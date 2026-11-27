@@ -479,6 +479,8 @@ def test_other_schools_tournament(title, away):
         ("Lehigh University Women's Golf vs Lehigh Invitational", False),
         ("IU vs Michigan Away Game Tailgate", True),
         ("IU Football Watch Party: Away Game vs Michigan", False),
+        ("Away Games v.s. Ohio University", True),
+        ("Away Games: A Band Night", False),
     ],
 )
 def test_away_regatta(title, away):

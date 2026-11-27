@@ -187,6 +187,9 @@ _AUDIENCE_TITLE = _rx(
     r"^\s*read to (a dog|dogs|cats)|rainbow elders|"
     # "Time for A,B,C's & 1,2,3's", "Youth Drop-in Chess", "Memory Cafe".
     r"a, ?b, ?c['’]?s|^\s*youth drop[- ]in chess|^\s*memory caf[eé]|"
+    # "Bilingual Baby Bounce", "Building Little Readers", "Discovery Tykes", "Little
+    # Beats", "Dance for People with Parkinson's".
+    r"baby bounce|little readers|tykes|^\s*little beats(?=\s*$)|for people with parkinson['’]?s|"
     r"(trunk|trick)[- ]or[- ]treats?|prospective (\w+ )?students?|"
     r"senior (expo|citizens?|center)|seniors (55|60|62|65)|older adults|retirees|"
     r"(50|55|60|62|65)\s*(\+|and (up|over|older))|teens?|tots?|emeriti|"
@@ -254,6 +257,8 @@ _SERVICE_TITLE = _rx(
     r"\bnurse is in\b|^\s*connect and assist with\b|"
     # "Mobile Vaccine Clinic", "Drop-in for ear acupuncture", "Learn English at the Library".
     r"\bvaccine clinic\b|\bdrop[- ]in for ear acupuncture\b|^\s*learn english at the library\b|"
+    # "ELL - Conversation Practice at the Library", "Project READ Tutoring".
+    r"^\s*ell\s+-\s|\b(project read|literacy) tutoring\b|"
     # A study group's own booking: "Motor Speech Study Session", "LGSA Study Hour".
     r"\bstudy (sesh\w*|sessions?|hours?|nights?|days?)\b|^\s*study groups?\b|"
     r"\bcareer study halls?\b|"
@@ -344,6 +349,7 @@ _DEADLINE_TITLE = _rx(
     # OFA Dance Community Courses", "Involvement Fair [Tuesday Sign-Ups]", "Apply
     # to West House", "Rotaract Club Membership Application", "Thanksgiving To
     # Go Order Pick Up".
+    r"\bopen call to artists\b|"
     r"\bcall for (proposals|artists|papers|submissions|entries)\b|^\s*register for\b|"
     r"\[\w+ sign-?ups\]|^\s*apply (to|for)\b|\bmembership application\b|"
     r"\bapply\b.*\btoday!?\s*$|\border pick ?-?up\b|^\s*\[class full\]"
@@ -452,8 +458,13 @@ _INTERNAL_TITLE = _rx(
     r"^\s*bpm \d{3}\b|^\s*lead@state\b|"
     # "Defense Announcement - Alp Sahin", "SFAB (Mandatory) Training", "Exec Interviews",
     # "OB-GYN POCUS Practice".
-    r"^\s*defense announcement\b|\bmandatory\)? training\b|^\s*exec interviews\b|"
+    r"^\s*defense announ\w*ment\b|\bmandatory\)? training\b|^\s*exec interviews\b|"
     r"\bpocus practice\b|"
+    # "Officer Check In - Indianapolis", "MCBGP first-year rotation reports", "Faculty
+    # Entrepreneur Connect", "Your Teaching, Your Evidence, Your SoTL Story", "Teaching
+    # Book Club Fall 2026".
+    r"^\s*officer check[- ]in\b|\brotation reports?\b|^\s*faculty entrepreneur\b|"
+    r"\bsotl\b|^\s*teaching book club\b|"
     # Staff training: "Academic Leader Learning Series: Team Design",
     # "LARC R3 Facility Basic Orientation-In-Person Training".
     r"\bacademic leader(ship)? learning series\b|\bfacility (basic )?orientation\b|"

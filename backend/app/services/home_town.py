@@ -230,7 +230,10 @@ _AWAY_GAME = re.compile(
     re.IGNORECASE,
 )
 # A tailgate held at the other team's stadium: "IU vs Michigan Away Game Tailgate".
-_AWAY_TAILGATE = re.compile(r"\baway game tailgate\b", re.IGNORECASE)
+# Or a club's own listing: "Away Games v.s. Ohio University".
+_AWAY_TAILGATE = re.compile(
+    r"\baway game tailgate\b|^\s*away games? (v\.?s\.?|at|@)\s", re.IGNORECASE
+)
 _WATCH_PARTY = re.compile(r"\b(watch|viewing|screening)\b", re.IGNORECASE)
 
 # A team entered in a tournament named for its host: "Indiana University Men's
