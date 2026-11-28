@@ -157,7 +157,7 @@ _AUDIENCE_TITLE = _rx(
     r"baby (time|playgroups?)|playgroups?|play ?dates?|kids \w+ club|youth thea(ter|tre)|"
     r"chair[- ]based exercise|"
     # "Children's Drawing from the Masters"; a restaurant's "Kids Eat Free" night.
-    r"children['’]s (drawing|art|story|programs?|class(es)?|workshops?)|kids eat free|"
+    r"children['’]s (drawing|art|story|holiday|programs?|class(es)?|workshops?)|kids eat free|"
     # Library and parks programs for little ones, kids and older adults:
     # "Babytime", "ToddlerTime", "Terrific Twos", "MMSD Play & Learn",
     # "Kids LEGO Masters", "Tween Manga Club", "Get to Know the Guitar: Kids
@@ -190,6 +190,9 @@ _AUDIENCE_TITLE = _rx(
     # "Bilingual Baby Bounce", "Building Little Readers", "Discovery Tykes", "Little
     # Beats", "Dance for People with Parkinson's".
     r"baby bounce|little readers|tykes|^\s*little beats(?=\s*$)|for people with parkinson['’]?s|"
+    # "Little Sparks", "Eik the Read Dog", "Community Toy Swap Kids Zone", "Breakfast
+    # with Santa", "Sensory-Friendly Photos with Santa".
+    r"^\s*little sparks|read dog|kids zone|(breakfast|photos) with santa|"
     r"(trunk|trick)[- ]or[- ]treats?|prospective (\w+ )?students?|"
     r"senior (expo|citizens?|center)|seniors (55|60|62|65)|older adults|retirees|"
     r"(50|55|60|62|65)\s*(\+|and (up|over|older))|teens?|tots?|emeriti|"
@@ -257,6 +260,9 @@ _SERVICE_TITLE = _rx(
     r"\bnurse is in\b|^\s*connect and assist with\b|"
     # "Mobile Vaccine Clinic", "Drop-in for ear acupuncture", "Learn English at the Library".
     r"\bvaccine clinic\b|\bdrop[- ]in for ear acupuncture\b|^\s*learn english at the library\b|"
+    # "Math Tutoring with New Haven Math Partners", "Tutoring session", "Resume, Job
+    # Application, and Tech Support", "Business Recycling Drive-Thru".
+    r"\bmath tutoring\b|^\s*tutoring sessions?\s*$|\btech support\s*$|\brecycling drive-?thru\b|"
     # "ELL - Conversation Practice at the Library", "Project READ Tutoring".
     r"^\s*ell\s+-\s|\b(project read|literacy) tutoring\b|"
     # A study group's own booking: "Motor Speech Study Session", "LGSA Study Hour".
