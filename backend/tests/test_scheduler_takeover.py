@@ -72,3 +72,41 @@ async def test_run_on_start_jobs_now_moves_them_up():
         assert runtime._scheduler.get_job("dispatch").next_run_time == later
     finally:
         runtime._scheduler.shutdown(wait=False)
+
+
+@pytest.mark.asyncio
+async def test_late_on_start_job_still_runs():
+    """A takeover re-run that starts a few seconds late is not skipped.
+
+    APScheduler's default misfire grace is 1 second; a busy loop right after a
+    deploy once started the college town import 1.1 s late and the run was
+    dropped, so that day's new town waited a full day to onboard.
+    """
+    import asyncio
+
+    runtime = SchedulerRuntime(holder="test")
+    ran: list[str] = []
+
+    async def mark() -> None:
+        ran.append("college_towns")
+
+    later = datetime.now(UTC) + timedelta(hours=24)
+    runtime._scheduler.add_job(mark, "interval", hours=24, id="college_towns",
+                               next_run_time=later)
+    runtime._scheduler.start(paused=True)
+    try:
+        runtime._run_on_start_jobs_now()
+        job = runtime._scheduler.get_job("college_towns")
+        assert job.misfire_grace_time is None
+        # Make the run already 5 s overdue when the scheduler wakes up.
+        runtime._scheduler.modify_job(
+            "college_towns", next_run_time=datetime.now(UTC) - timedelta(seconds=5)
+        )
+        runtime._scheduler.resume()
+        for _ in range(50):
+            if ran:
+                break
+            await asyncio.sleep(0.05)
+        assert ran == ["college_towns"]
+    finally:
+        runtime._scheduler.shutdown(wait=False)
