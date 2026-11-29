@@ -45,7 +45,9 @@ def _rx(pattern: str) -> re.Pattern[str]:
 _CANCELLED_TITLE = _rx(
     r"^\W*(cancell?ed|postponed)\b|"
     # Marked after the name: "Rethinking Peer Review *CANCELED*", "Talk (Cancelled)".
-    r"[*(\[]\s*(cancell?ed|postponed)\s*[*)\]]|[-–:]\s*(cancell?ed|postponed)\s*$"
+    r"[*(\[]\s*(cancell?ed|postponed)\s*[*)\]]|[-–:]\s*(cancell?ed|postponed)\s*$|"
+    # "DEC. 6 Open Mike Night IS CANCELED DUE TO A SEPARATE EVENT."
+    r"\bis (cancell?ed|postponed)\b"
 )
 
 
@@ -193,6 +195,8 @@ _AUDIENCE_TITLE = _rx(
     # "Little Sparks", "Eik the Read Dog", "Community Toy Swap Kids Zone", "Breakfast
     # with Santa", "Sensory-Friendly Photos with Santa".
     r"^\s*little sparks|read dog|kids zone|(breakfast|photos) with santa|"
+    # "Girl Scout Troop 3780", "Arts & Crafts Fun with Brown Alumni in Palo Alto".
+    r"scout troop|with (\w+ )?alumni in|"
     r"(trunk|trick)[- ]or[- ]treats?|prospective (\w+ )?students?|"
     r"senior (expo|citizens?|center)|seniors (55|60|62|65)|older adults|retirees|"
     r"(50|55|60|62|65)\s*(\+|and (up|over|older))|teens?|tots?|emeriti|"
@@ -262,6 +266,8 @@ _SERVICE_TITLE = _rx(
     r"\bvaccine clinic\b|\bdrop[- ]in for ear acupuncture\b|^\s*learn english at the library\b|"
     # "Math Tutoring with New Haven Math Partners", "Tutoring session", "Resume, Job
     # Application, and Tech Support", "Business Recycling Drive-Thru".
+    # "Community Notary Day", "Drop-in Support at Let's Talk".
+    r"\bnotary\b|\bdrop[- ]in support at\b|"
     r"\bmath tutoring\b|^\s*tutoring sessions?\s*$|\btech support\s*$|\brecycling drive-?thru\b|"
     # "ELL - Conversation Practice at the Library", "Project READ Tutoring".
     r"^\s*ell\s+-\s|\b(project read|literacy) tutoring\b|"
@@ -358,7 +364,7 @@ _DEADLINE_TITLE = _rx(
     r"\bopen call to artists\b|"
     r"\bcall for (proposals|artists|papers|submissions|entries)\b|^\s*register for\b|"
     r"\[\w+ sign-?ups\]|^\s*apply (to|for)\b|\bmembership application\b|"
-    r"\bapply\b.*\btoday!?\s*$|\border pick ?-?up\b|^\s*\[class full\]"
+    r"\bapply\b.*\btoday!?\s*$|\border pick ?-?up\b|^\s*\[(class )?full\]"
 )
 # Bare academic-calendar entries: the whole title is the break or exam period,
 # so "Spring Break Bash" or "Finals Week Pancake Breakfast" still get through.

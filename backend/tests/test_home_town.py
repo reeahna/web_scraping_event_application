@@ -447,6 +447,19 @@ def test_title_naming_another_campus(title, other):
 
 
 @pytest.mark.parametrize(
+    "title,other",
+    [
+        ("Practice for Women's VB Club @ Purdue Indy", True),
+        ("Purdue Fort Wayne Mastodons Watch", True),
+        ("Purdue Indy 500 Watch Party", False),
+        ("Purdue Women's Volleyball vs Indiana", False),
+    ],
+)
+def test_names_other_purdue_campus(title, other):
+    assert names_other_campus(title, "West Lafayette") is other
+
+
+@pytest.mark.parametrize(
     "title,away",
     [
         ("University of Loyola Chicago Club Softball Series", True),

@@ -120,6 +120,8 @@ _OTHER_CAMPUS_TITLES_BY_TOWN = {
         # Another city named as the place: "Free Community ... Screening - Indianapolis".
         r"[-–]\s*(Indianapolis|Indy|Fort Wayne|Evansville|South Bend|Gary)\s*$"
     ),
+    # "Practice for Women's VB Club @ Purdue Indy".
+    "west lafayette": re.compile(r"\bPurdue (Indy|Indianapolis|Fort Wayne|Northwest)\b(?! ?500)"),
 }
 
 
