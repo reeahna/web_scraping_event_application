@@ -17,7 +17,9 @@ captured from the observed request, never hardcoded.
 
 from __future__ import annotations
 
+import re
 from typing import Any, Literal
+from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, field_validator, model_validator
 
@@ -115,6 +117,55 @@ class RecipePagination(BaseModel):
         return v
 
 
+# A query-parameter name the token step may fill: short, plain ASCII.
+_PARAM_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.-]{0,63}$")
+
+
+def same_origin(a: str, b: str) -> bool:
+    """True when two absolute URLs share scheme, host and port."""
+    pa, pb = urlsplit(a), urlsplit(b)
+    return (pa.scheme.lower(), (pa.hostname or "").lower(), pa.port) == (
+        pb.scheme.lower(),
+        (pb.hostname or "").lower(),
+        pb.port,
+    )
+
+
+class RecipeTokenStep(BaseModel):
+    """Fetch a short public token before the listing request.
+
+    Some event APIs only answer when the request carries a short-lived public
+    token that the site's own page first asks for from a small endpoint on the
+    same site. The token itself is never stored: only *where* to fetch it and
+    *which* query parameter receives it. The URL must be on the same origin as
+    the recipe's endpoint, the request goes through the ordinary SSRF-safe
+    fetch layer, and the response must be a short token (see
+    app.extraction.request_recipe.parse_token) or the run stops as blocked.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    url: str
+    query_param: str
+
+    @field_validator("url")
+    @classmethod
+    def _validate_url(cls, v: str) -> str:
+        if not v or not v.strip():
+            raise ValueError("a token step requires a url")
+        try:
+            return validate_public_url(v)
+        except UnsafeURLError as exc:
+            raise ValueError(str(exc)) from exc
+
+    @field_validator("query_param")
+    @classmethod
+    def _validate_param(cls, v: str) -> str:
+        if not _PARAM_NAME_RE.match(v or ""):
+            raise ValueError("query_param must be a short plain parameter name")
+        return v
+
+
 class RequestRecipe(BaseModel):
     """The complete reusable request for a structured event endpoint."""
 
@@ -129,6 +180,7 @@ class RequestRecipe(BaseModel):
     source_page_url: str | None = None
     window: RecipeWindow = RecipeWindow()
     pagination: RecipePagination = RecipePagination()
+    token_step: RecipeTokenStep | None = None
 
     @field_validator("endpoint", "source_page_url")
     @classmethod
@@ -152,4 +204,6 @@ class RequestRecipe(BaseModel):
     def _endpoint_required(self) -> RequestRecipe:
         if not self.endpoint:
             raise ValueError("a request recipe requires an endpoint")
+        if self.token_step is not None and not same_origin(self.token_step.url, self.endpoint):
+            raise ValueError("token_step.url must be on the same site as the endpoint")
         return self

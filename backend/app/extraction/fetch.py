@@ -128,6 +128,12 @@ def describe_block_reason(reason: str | None) -> str | None:
             "request before it reached the site. This response is only obtainable inside a "
             "real browser session, so it cannot be imported via scheduled HTTP requests."
         )
+    if reason.startswith("token_step:"):
+        return (
+            "The site's token step failed, so the event listing was not requested. The "
+            "token URL must answer on the same site with one short token "
+            f"({reason.removeprefix('token_step:')})."
+        )
     if reason == "browser_rendering_disabled":
         return (
             "This configuration requires browser rendering, but restricted browser "

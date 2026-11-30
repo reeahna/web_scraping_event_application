@@ -22,7 +22,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 
 from sqlalchemy.orm import Session
@@ -65,7 +65,12 @@ from app.extraction.normalize import normalize_candidate
 from app.extraction.pagination import build_pagination_strategy
 from app.extraction.recurrence import expand_candidates
 from app.extraction.registry import REGISTRY
-from app.extraction.request_recipe import render_recipe
+from app.extraction.request_recipe import (
+    TOKEN_MAX_BYTES,
+    parse_token,
+    render_recipe,
+    with_token,
+)
 from app.extraction.types import (
     EventCandidate,
     ExtractionResult,
@@ -96,6 +101,7 @@ from app.repositories.unsupported_site_report import (
 )
 from app.schemas.browser import BrowserPlan, NetworkIdleAction, WaitForSelectorAction
 from app.schemas.extraction import FetchConfig, SiteConfiguration
+from app.schemas.request_recipe import same_origin
 from app.services.attendability import candidate_not_attendable_reason
 from app.services.categorization import active_rules_cached, reload_cached_rules
 from app.services.geographic_filter import (
@@ -745,6 +751,38 @@ async def _fetch_legacy_pages(
     return first_response, response, max_events_reached
 
 
+async def _fetch_recipe_token(
+    recipe, fetch: FetchStrategy, config: SiteConfiguration, now: datetime, timezone: str | None
+) -> str | FetchResponse:
+    """Run a recipe's token step: one GET to its same-site token URL through
+    the same fetch strategy (SSRF checks, byte caps) as the listing request,
+    with the recipe's own headers (e.g. Referer). Returns the token, or a
+    blocked FetchResponse that stops the run when the step fails. The token is
+    used for this run only and never stored or logged."""
+    step = recipe.token_step
+    rendered = render_recipe(recipe, now_utc=now, timezone=timezone)
+    headers = {k: v for k, v in rendered.headers.items() if k.lower() != "content-type"}
+    response = await fetch.fetch(FetchRequest(url=step.url, headers=headers), config.fetch)
+    if response.blocked_reason is not None:
+        return replace(response, blocked_reason=f"token_step:{response.blocked_reason}")
+    problem = None
+    if not 200 <= response.status_code < 300:
+        problem = f"http_{response.status_code}"
+    elif not same_origin(response.final_url, recipe.endpoint):
+        problem = "redirected_off_site"
+    elif response.truncated or len(response.body) > TOKEN_MAX_BYTES:
+        problem = "response_too_large"
+    else:
+        token = parse_token(response.body)
+        if token is not None:
+            return token
+        problem = "not_a_token"
+    return replace(
+        response, body=b"", body_hash=hashlib.sha256(b"").hexdigest(),
+        blocked_reason=f"token_step:{problem}",
+    )
+
+
 async def _fetch_recipe_pages(
     config: SiteConfiguration,
     pattern,
@@ -765,6 +803,12 @@ async def _fetch_recipe_pages(
     first_response: FetchResponse | None = None
     response: FetchResponse | None = None
     max_events_reached = False
+    token: str | None = None
+    if recipe.token_step is not None:
+        token_result = await _fetch_recipe_token(recipe, fetch, config, now, timezone)
+        if isinstance(token_result, FetchResponse):
+            return token_result, token_result, False
+        token = token_result
     page_index = 0
     while True:
         offset = page_index * recipe.pagination.limit
@@ -772,6 +816,8 @@ async def _fetch_recipe_pages(
             recipe, now_utc=now, timezone=timezone,
             page_offset=offset, page_number=page_index + 1,
         )
+        if token is not None:
+            rendered = with_token(rendered, recipe.token_step.query_param, token)
         request = FetchRequest(
             url=rendered.endpoint, method=rendered.method,
             headers=rendered.headers, params=rendered.params, json_body=rendered.json_body,

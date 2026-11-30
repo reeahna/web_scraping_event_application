@@ -210,6 +210,20 @@ array (`[{...}, ...]`), which lets the same mapping serve other event APIs of
 that shape, such as library calendars that answer with a bare list. Pair it with
 a `request_recipe` when the API needs a date window in its query.
 
+**Token step.** Some Simpleview sites only answer the `find/` API when the
+request carries a short-lived public token that the site's own page first asks
+for from a small endpoint on the same site. A `request_recipe` can say so with
+`token_step: {"url": "<token URL on the endpoint's site>", "query_param":
+"token"}`. Each run then makes one GET to that URL (same SSRF-safe fetch
+layer, same Referer as the listing request), checks the answer is one short
+URL-safe token (8 to 256 of `A-Z a-z 0-9 _ -`, bare or as a JSON string,
+at most 512 bytes) and puts it in that query parameter on every page. The token
+is used for that run only and is never stored or logged; the admin page shows
+only the URL and the parameter name. The URL must share the endpoint's scheme,
+host and port, and a redirect off the site, an error status, or anything that
+isn't a token stops the run as blocked (`token_step:...`) before the listing is
+requested. Nothing in the code names a site: the token URL is configuration.
+
 **`paged_json_events`.** First-party event APIs shaped like a Spring Data
 page: records in a top-level `content` array (or `items`/`results`/`records`/
 `data` beside page metadata such as `totalPages`, `number`, `last`). Record key
