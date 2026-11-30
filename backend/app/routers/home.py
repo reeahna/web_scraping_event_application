@@ -421,6 +421,7 @@ def _listings_checked(db, city, current_user=None) -> dict:
     if freshness is None:
         return {"checked": "", "checked_iso": "", "checked_notes": [], "checked_holder": None}
     notes = []
+    unchecked = _never_checked_note(freshness.never_checked_failing)
     holder = None
     other_failing = freshness.failing
     if freshness.held_back:
@@ -458,6 +459,8 @@ def _listings_checked(db, city, current_user=None) -> dict:
             f"{_sources(freshness.overdue, other)} {_is_are(freshness.overdue)} overdue "
             "for a check"
         )
+    if unchecked and freshness.checked_at is not None:
+        notes.append(unchecked)
     if freshness.pending:
         has = "has" if freshness.pending == 1 else "have"
         notes.append(f"{_sources(freshness.pending)} {has} not completed a first check yet")
@@ -466,12 +469,37 @@ def _listings_checked(db, city, current_user=None) -> dict:
             f"{_sources(freshness.paused)} updated by hand {_is_are(freshness.paused)} "
             "not included in this time"
         )
+    if freshness.checked_at is None:
+        # Nothing has been checked successfully, so there is no time to give;
+        # the sources that keep failing are still named.
+        return {
+            "checked": "",
+            "checked_iso": "",
+            "checked_unchecked": unchecked,
+            "checked_notes": notes,
+            "checked_holder": None,
+        }
     return {
         "checked": local_timestamp(freshness.checked_at, city.timezone),
         "checked_iso": freshness.checked_at.isoformat(timespec="seconds"),
         "checked_notes": notes,
         "checked_holder": holder,
     }
+
+
+def _never_checked_note(names: tuple[str, ...]) -> str:
+    """Failing sources with no successful check at all, named when there are
+    up to three of them."""
+    if not names:
+        return ""
+    if len(names) > 3:
+        subject = f"{len(names)} sources"
+    elif len(names) == 1:
+        subject = names[0]
+    else:
+        subject = ", ".join(names[:-1]) + " and " + names[-1]
+    verb = "has" if len(names) == 1 else "have"
+    return f"{subject} could not be checked and {verb} not completed a successful check yet"
 
 
 def _is_are(count: int) -> str:

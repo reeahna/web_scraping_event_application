@@ -363,8 +363,12 @@ def test_no_sources_or_no_successful_check_means_no_timestamp(
 ):
     assert town_listings_checked(db_session, town.id) is None
     site = _source(make_website, town, "a")
+    assert town_listings_checked(db_session, town.id) is None  # waiting for a first check
     _run(db_session, site, T0, status="failed")
-    assert town_listings_checked(db_session, town.id) is None
+    # A source whose only checks failed has no time to give, but is named.
+    freshness = town_listings_checked(db_session, town.id)
+    assert freshness.checked_at is None
+    assert freshness.never_checked_failing == ("a",)
 
 
 def test_single_source_uses_its_latest_successful_check(db_session, make_website, town):
@@ -540,7 +544,7 @@ def test_event_page_with_unknown_change_time_says_nothing(
     assert "last updated" not in page.text
 
 
-def test_new_source_without_a_first_check_is_counted_not_ignored(
+def test_new_source_whose_first_check_failed_is_named_not_ignored(
     client, db_session, make_website, town
 ):
     established = _source(make_website, town, "established")
@@ -550,12 +554,15 @@ def test_new_source_without_a_first_check_is_counted_not_ignored(
 
     freshness = town_listings_checked(db_session, town.id, now=T0 + timedelta(hours=1))
     assert freshness.checked_at == T0  # dated by the established source only
-    assert (freshness.sources, freshness.failing, freshness.pending) == (1, 0, 1)
+    # Its first check failed, so it is named as failing, not counted as
+    # merely waiting for a first check.
+    assert (freshness.sources, freshness.failing, freshness.pending) == (1, 0, 0)
+    assert freshness.never_checked_failing == ("new",)
 
     text = _text(client.get("/city/bloomington").text)
     assert "Listings checked November 19, 2026 at 8:45 PM EST" in text
-    assert "1 source has not completed a first check yet" in text
-    assert "could not be checked" not in text
+    assert "new could not be checked and has not completed a successful check yet" in text
+    assert "first check yet" not in text
 
 
 def test_town_page_lists_every_note(client, db_session, make_website, town):

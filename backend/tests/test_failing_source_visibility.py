@@ -285,3 +285,69 @@ def test_paused_and_failing_sources_are_told_apart(
     assert "Broken could not be checked" in text
     assert "1 source updated by hand is not included in this time" in text
     assert "By Hand" not in text
+
+
+# --- Failing before any successful check -------------------------------------------
+
+
+def test_only_source_failing_before_any_success_is_named_without_a_time(
+    client, db_session, make_website, make_event, make_super_admin, town
+):
+    make_super_admin()
+    site = _source(db_session, make_website, town, display="Public Library")
+    event = _event(make_event, town, site, "e1")
+    _fail_until_failing(db_session, site)
+    assert site.onboarding_status == FAILING
+
+    freshness = town_listings_checked(db_session, town.id)
+    assert freshness is not None and freshness.checked_at is None
+    assert freshness.never_checked_failing == ("Public Library",)
+    assert freshness.pending == 0
+    page = client.get("/city/tuscaloosa").text
+    text = _text(page)
+    assert (
+        "Public Library could not be checked and has not completed a successful check yet"
+        in text
+    )
+    assert "Listings checked" not in text and "<time" not in page.split("listings-checked")[1][:200]
+    # Its events are public and labelled.
+    assert event.id in _public_ids(db_session, town)
+    assert "May be out of date" in text
+
+
+def test_first_check_failure_beside_a_healthy_source_is_named(
+    client, db_session, make_website, make_event, town
+):
+    now = datetime.now(UTC)
+    good = _source(db_session, make_website, town, "city")
+    _run(db_session, good, now - timedelta(hours=1))
+    failing = _source(db_session, make_website, town, "library", status=FAILING,
+                      display="Public Library")
+    for minutes in (30, 20, 10):
+        _run(db_session, failing, now - timedelta(minutes=minutes), status="blocked")
+    waiting = _source(db_session, make_website, town, "new")  # approved, no runs yet
+    paused = _source(db_session, make_website, town, "paused", schedule=OFF)
+    _run(db_session, paused, now - timedelta(days=5))
+
+    freshness = town_listings_checked(db_session, town.id)
+    assert freshness.oldest_website_id == good.id and not freshness.held_back
+    assert freshness.never_checked_failing == ("Public Library",)
+    assert freshness.pending == 1
+    assert freshness.paused == 1
+    text = _text(client.get("/city/tuscaloosa").text)
+    assert "Listings checked" in text
+    assert (
+        "Public Library could not be checked and has not completed a successful check yet"
+        in text
+    )
+    assert "1 source has not completed a first check yet" in text
+    assert "1 source updated by hand is not included in this time" in text
+    assert waiting.id not in stale_source_ids(db_session, [waiting.id])
+
+
+def test_sources_only_waiting_for_a_first_check_still_show_no_line(
+    client, db_session, make_website, town
+):
+    _source(db_session, make_website, town, "new")
+    assert town_listings_checked(db_session, town.id) is None
+    assert "listings-checked" not in client.get("/city/tuscaloosa").text

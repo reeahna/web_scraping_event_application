@@ -196,7 +196,10 @@ class TownFreshness:
     ``checked_at`` so a source nobody runs cannot pin the town to an old
     date, and the page says they were left out."""
 
-    checked_at: datetime
+    # None only when no counted source has completed a successful check but
+    # at least one of them is failing: the page then names those sources
+    # without a time, rather than saying nothing.
+    checked_at: datetime | None
     sources: int
     failing: int
     pending: int = 0
@@ -217,6 +220,11 @@ class TownFreshness:
     # Counted sources other than the oldest that are overdue.
     overdue: int = 0
     paused: int = 0
+    # Names of counted sources that are failing and have never completed a
+    # successful check: there is no time to give for them, but the page must
+    # still say they could not be checked. Not part of ``pending``, which is
+    # for sources simply waiting for their first check.
+    never_checked_failing: tuple[str, ...] = ()
 
     @property
     def held_back(self) -> bool:
@@ -239,7 +247,10 @@ def town_listings_checked(
     db: Session, city_id: int, *, now: datetime | None = None
 ) -> TownFreshness | None:
     """When the town's listings were last checked, or None when no counted
-    source has completed a successful check yet.
+    source has completed a successful check yet and none is failing. When
+    none has succeeded but some are failing, ``checked_at`` is None and
+    ``never_checked_failing`` names them, so the page never goes quiet about
+    a source it could not check.
 
     Defined as the time by which every expected source had completed a
     successful check: the oldest of each source's latest successful completed
@@ -265,8 +276,25 @@ def town_listings_checked(
         for site in counted
         if health[site.id].last_success_at is not None
     }
+    never_checked_failing = tuple(
+        sorted(
+            health[site.id].name
+            for site in counted
+            if site.id not in successes and health[site.id].failing
+        )
+    )
+    pending = len(counted) - len(successes) - len(never_checked_failing)
     if not successes:
-        return None
+        if not never_checked_failing:
+            return None
+        return TownFreshness(
+            checked_at=None,
+            sources=0,
+            failing=0,
+            pending=pending,
+            paused=paused,
+            never_checked_failing=never_checked_failing,
+        )
     failing_ids = {key for key in successes if health[key].failing}
     # A clock skew between the scheduler and the web process must never show a
     # check that has not happened yet.
@@ -282,7 +310,7 @@ def town_listings_checked(
         checked_at=checked_at,
         sources=len(successes),
         failing=len(failing_ids),
-        pending=len(counted) - len(successes),
+        pending=pending,
         oldest_website_id=oldest_id,
         oldest_source_name=health[oldest_id].name,
         others_checked_at=min(min(others), now) if others else None,
@@ -293,6 +321,7 @@ def town_listings_checked(
             if key != oldest_id and health[key].overdue and key not in failing_ids
         ),
         paused=paused,
+        never_checked_failing=never_checked_failing,
     )
 
 

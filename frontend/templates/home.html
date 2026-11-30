@@ -187,6 +187,10 @@
       time every other source was checked by. -#}
   {% if town.checked %}
   <p class="listings-checked">Listings checked <time datetime="{{ town.checked_iso }}">{{ town.checked }}</time>{% if town.checked_holder %}{% set holder = town.checked_holder %}<span class="listings-checked-note listings-checked-holder">. {% if holder.admin_url %}<a href="{{ holder.admin_url }}">{{ holder.name }}</a>{% else %}{{ holder.name }}{% endif %} {{ holder.rest }}{% if holder.others %}. {{ holder.others }}{% endif %}</span>{% endif %}{% for note in town.checked_notes %}<span class="listings-checked-note">. {{ note }}</span>{% endfor %}</p>
+  {% elif town.checked_unchecked %}
+  {#- No source has a successful check, but some keep failing: name them,
+      with no time, rather than saying nothing. -#}
+  <p class="listings-checked">{{ town.checked_unchecked }}{% for note in town.checked_notes %}<span class="listings-checked-note">. {{ note }}</span>{% endfor %}</p>
   {% endif %}
   {% if events %}
   {#- Events already running (shown as "Until" a date) sort ahead of the rest.
