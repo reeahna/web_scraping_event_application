@@ -518,13 +518,21 @@ def organization_structured_data() -> str:
     )
 
 
+# Venue values that say nothing in a post; the post simply leaves the venue out.
+_NO_VENUE = {"venue tbd", "tbd", "tba"}
+
+
 def event_share_text(event: Event) -> str:
-    """One line describing an event for a social post: its title, and the day
-    (and town) when known, so the post reads on its own before anyone opens
-    the link."""
+    """One line describing an event for a social post: its title, and the day,
+    venue and town when known, so the post reads on its own before anyone
+    opens the link. The venue is the public one (an administrator's
+    correction wins over the scraped value)."""
     parts = [event.title]
     if event.start_date is not None:
         parts.append(human_date_long(event.start_date))
+    venue = (event.public_venue or "").strip()
+    if venue and venue.lower() not in _NO_VENUE:
+        parts.append(venue)
     if event.city is not None:
         parts.append(event.city.name)
     return " · ".join(parts)

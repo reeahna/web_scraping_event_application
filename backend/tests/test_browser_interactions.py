@@ -284,6 +284,8 @@ def test_copy_link_copies_the_event_address(open_page, site):
     expect(copy).to_contain_text("Link copied")
     expect(share.locator(".share-status")).to_have_text("Link copied to clipboard")
     assert page.evaluate("window.__copied") == [address]
+    assert share.get_attribute("data-share-title") == event.title
+    assert "Michigan League" in share.get_attribute("data-share-text")
     # The label goes back after a moment, ready for another copy.
     expect(copy).to_contain_text("Copy link", timeout=5000)
 
@@ -298,7 +300,29 @@ def test_share_button_uses_the_device_share_sheet(open_page, site):
     page.wait_for_function("window.__shared.length === 1")
     shared = page.evaluate("window.__shared[0]")
     assert shared["url"] == page.locator(".event-share").get_attribute("data-share-url")
+    assert shared["url"].endswith(f"/events/{event.id}")
     assert shared["title"] == event.title
+    # The post reads on its own: title, day, venue and town.
+    parts = shared["text"].split(" · ")
+    assert parts[0] == event.title
+    assert parts[2:] == ["Michigan League", "Ann Arbor"]
+
+
+def test_add_to_calendar_downloads_this_event(open_page, site):
+    event = site["events"][0]
+    page = open_page()
+    page.goto(f"/events/{event.id}")
+    link = page.locator(".event-add-calendar")
+    expect(link).to_be_visible()
+    with page.expect_download() as info:
+        link.click()
+    download = info.value
+    assert download.suggested_filename == f"event-{event.id}.ics"
+    with open(download.path(), encoding="utf-8") as saved:
+        body = saved.read()
+    assert body.count("BEGIN:VEVENT") == 1
+    assert f"SUMMARY:{event.title}" in body
+    assert "Michigan League" in body
 
 
 def test_share_button_is_hidden_where_the_browser_cannot_share(open_page, site):

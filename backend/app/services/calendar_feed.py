@@ -23,6 +23,7 @@ from app.services.seo import absolute_url
 # about four times a day, which is as often as sources are re-imported.
 REFRESH_INTERVAL = timedelta(hours=6)
 _MAX_DESCRIPTION = 1000
+_TIME_TBD_NOTE = "Start time not announced yet."
 
 
 def _zone(name: str | None, fallback: str | None = None) -> ZoneInfo:
@@ -74,6 +75,10 @@ def _event_component(event: Event, *, host: str, tz: ZoneInfo, now: datetime) ->
     description = (event.description or "").strip()
     if len(description) > _MAX_DESCRIPTION:
         description = description[:_MAX_DESCRIPTION].rstrip() + "…"
+    if event.start_time is None and not event.all_day:
+        # iCalendar has no "time not announced yet": the entry sits on its day
+        # like an all-day one, so say plainly that the time is still unknown.
+        description = f"{_TIME_TBD_NOTE}\n\n{description}" if description else _TIME_TBD_NOTE
     details = f"Details: {page}"
     if event.canonical_url:
         details += f"\nFrom {event.source}: {event.canonical_url}"
@@ -81,9 +86,33 @@ def _event_component(event: Event, *, host: str, tz: ZoneInfo, now: datetime) ->
     return item
 
 
+def _host() -> str:
+    return urlsplit(get_settings().public_base_url).hostname or "localhost"
+
+
+def single_event_calendar(event: Event) -> bytes:
+    """One event as an .ics file for "Add to calendar": the same entry the
+    town feed holds for it (same times, zone, place and corrections), alone,
+    and with METHOD:PUBLISH so calendar apps offer to add it once rather than
+    subscribe."""
+    settings = get_settings()
+    town_zone = event.city.timezone if event.city is not None else None
+    calendar = Calendar()
+    calendar.add("prodid", f"-//{settings.app_name}//Event//EN")
+    calendar.add("version", "2.0")
+    calendar.add("method", "PUBLISH")
+    calendar.add_component(
+        _event_component(
+            event, host=_host(), tz=_zone(event.timezone, town_zone), now=datetime.now(UTC)
+        )
+    )
+    calendar.add_missing_timezones()
+    return calendar.to_ical()
+
+
 def town_calendar(city: City, events: list[Event]) -> bytes:
     settings = get_settings()
-    host = urlsplit(settings.public_base_url).hostname or "localhost"
+    host = _host()
     now = datetime.now(UTC)
 
     calendar = Calendar()
