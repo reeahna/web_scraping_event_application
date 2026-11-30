@@ -106,7 +106,7 @@ class TestImageFallback:
         assert f'<img src="{event.image_url}" alt=""' in resp.text
         assert "event-card-image-fallback" not in resp.text.split("Image Event")[0][-600:]
 
-    def test_event_without_image_renders_fallback(
+    def test_event_without_image_shows_no_picture(
         self, client, make_city, make_website, make_event
     ):
         city, _, event = _visible_event(
@@ -114,8 +114,12 @@ class TestImageFallback:
         )
         resp = client.get(_listing(city))
         assert "No Image Event" in resp.text
-        assert "event-card-image-fallback" in resp.text
-        assert "<svg" in resp.text
+        card = resp.text.split("No Image Event")[1].split("</a>")[0]
+        assert "event-card-image" not in card
+
+        detail = client.get(f"/events/{event.id}")
+        assert "event-feature-noimage" in detail.text
+        assert "event-detail-image" not in detail.text
 
 
 class TestFilterValuesPreserved:
