@@ -4,8 +4,8 @@
 {% block meta_description %}{{ meta_description }}{% endblock %}
 {% block og_type %}article{% endblock %}
 {% block og_image %}
-  {# A shared link shows a picture: the event's own image, or else the same
-     category photo the page displays, or else the site card. #}
+  {# A shared link shows a picture: the event's own image, or else a category
+     photo (the page itself shows none), or else the site card. #}
   {% set og_ph = category_photo(event) %}
   {% if event.image_url %}<meta property="og:image" content="{{ event.image_url }}" />
   {% elif og_ph %}<meta property="og:image" content="{{ og_ph.image_url }}" />
