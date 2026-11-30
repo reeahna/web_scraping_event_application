@@ -13,9 +13,11 @@
    guesses left) that must change exactly one row, so two requests racing with
    the same code cannot both sign in.
 
-Limits (codes per address and per IP address per hour, wrong codes per IP
-address per 15 minutes) are counted from the database, so they hold across
-web workers, instances and restarts.
+Limits (codes per address and per IP address per hour, code checks per IP
+address per 15 minutes) are fixed time windows counted in the database
+(`SignInRateCounter`), so they hold across web workers, instances and
+restarts. Each request takes a slot with one conditional UPDATE
+(`count < limit`), so simultaneous requests cannot exceed a limit either.
 
 The person sees the same thing whether or not the address has an account,
 whether it is disabled, and whether it has hit its hourly limit, so the form
@@ -37,13 +39,14 @@ import secrets
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
-from sqlalchemy import delete, func, select, update
+from sqlalchemy import delete, select, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.core.email import normalize_email
 from app.core.permissions import REGISTERED_USER
 from app.models.base import as_aware_utc
-from app.models.email_sign_in import EmailSignInCode, SignInHistory
+from app.models.email_sign_in import EmailSignInCode, SignInHistory, SignInRateCounter
 from app.models.role import Role
 from app.models.user import User
 from app.models.user_role import UserRole
@@ -60,9 +63,6 @@ CODE_TTL = timedelta(minutes=10)
 CODE_RETENTION = timedelta(days=1)
 HOUR = timedelta(hours=1)
 QUARTER_HOUR = timedelta(minutes=15)
-# History outcomes written once per accepted request, whatever happens next;
-# the per-IP request limit counts these.
-REQUEST_OUTCOMES = ("code_issued", "refused")
 
 # Deliberately loose: one @, no spaces, a dot in the domain. The real check is
 # whether the person can read the code we send.
@@ -173,17 +173,64 @@ def _email_body(settings, code: str) -> str:
     )
 
 
-def _count_history(
-    db: Session, *, ip_address: str, outcomes: tuple[str, ...], since: datetime
-) -> int:
-    return db.scalar(
-        select(func.count(SignInHistory.id)).where(
-            SignInHistory.method == METHOD,
-            SignInHistory.ip_address == ip_address[:64],
-            SignInHistory.outcome.in_(outcomes),
-            SignInHistory.created_at > since,
+def _counter_key(kind: str, value: str, window_start: datetime) -> str:
+    digest = hashlib.sha256(value.encode()).hexdigest()[:40]
+    return f"{kind}:{digest}:{int(window_start.timestamp())}"
+
+
+def reserve_slot(
+    db: Session, kind: str, value: str, *, limit: int, window: timedelta, now: datetime
+) -> str | None:
+    """Take one slot of `limit` in the current fixed window of length `window`
+    for `value` (an IP or email address). Returns the counter's key, for
+    `release_slot`, or None when the window is full.
+
+    Atomic: the count only rises through `UPDATE ... SET count = count + 1
+    WHERE key = :key AND count < :limit`, which PostgreSQL row locks and
+    SQLite's single writer apply one at a time, so concurrent requests can
+    never take more than `limit` slots. When two requests both create the
+    window's row, the unique key lets one insert win and the other retries
+    the UPDATE. Commits; call it with no other pending changes."""
+    if limit <= 0:
+        return None
+    seconds = int(window.total_seconds())
+    start = datetime.fromtimestamp(int(now.timestamp()) // seconds * seconds, UTC)
+    key = _counter_key(kind, value, start)
+    for _ in range(3):
+        taken = db.execute(
+            update(SignInRateCounter)
+            .where(SignInRateCounter.key == key, SignInRateCounter.count < limit)
+            .values(count=SignInRateCounter.count + 1)
+            .execution_options(synchronize_session=False)
         )
-    ) or 0
+        if taken.rowcount == 1:
+            db.commit()
+            return key
+        if db.scalar(select(SignInRateCounter.id).where(SignInRateCounter.key == key)):
+            db.commit()
+            return None
+        db.add(SignInRateCounter(key=key, window_start=start, count=1))
+        try:
+            db.commit()
+            return key
+        except IntegrityError:
+            # Another request created the row first; count against it.
+            db.rollback()
+    return None
+
+
+def release_slot(db: Session, key: str | None) -> None:
+    """Give back a slot taken by `reserve_slot` (a correct code is not counted
+    against the checks limit). Commits."""
+    if key is None:
+        return
+    db.execute(
+        update(SignInRateCounter)
+        .where(SignInRateCounter.key == key, SignInRateCounter.count > 0)
+        .values(count=SignInRateCounter.count - 1)
+        .execution_options(synchronize_session=False)
+    )
+    db.commit()
 
 
 def prepare_code(
@@ -201,9 +248,10 @@ def prepare_code(
     now = now or datetime.now(UTC)
     email = clean_email(raw_email)
 
-    if ip_address and _count_history(
-        db, ip_address=ip_address, outcomes=REQUEST_OUTCOMES, since=now - HOUR
-    ) >= settings.email_codes_per_ip_per_hour:
+    if ip_address and reserve_slot(
+        db, "request-ip", ip_address,
+        limit=settings.email_codes_per_ip_per_hour, window=HOUR, now=now,
+    ) is None:
         raise EmailSignInError(
             "too_many_codes",
             "Too many codes have been requested. Wait a while, then try again.",
@@ -213,6 +261,9 @@ def prepare_code(
     # Housekeeping: no code this old can still work, and history is kept only
     # for its retention period.
     db.execute(delete(EmailSignInCode).where(EmailSignInCode.created_at < now - CODE_RETENTION))
+    db.execute(
+        delete(SignInRateCounter).where(SignInRateCounter.window_start < now - CODE_RETENTION)
+    )
     db.execute(
         delete(SignInHistory).where(
             SignInHistory.created_at
@@ -228,13 +279,12 @@ def prepare_code(
     elif not _registration_allows(settings, email, existing):
         refusal = "registration closed"
     else:
-        recent = db.scalar(
-            select(func.count(EmailSignInCode.id)).where(
-                EmailSignInCode.email == email,
-                EmailSignInCode.created_at > now - HOUR,
-            )
-        )
-        if (recent or 0) >= settings.email_codes_per_address_per_hour:
+        # Commit the housekeeping first: reserve_slot commits on its own.
+        db.commit()
+        if reserve_slot(
+            db, "request-address", email,
+            limit=settings.email_codes_per_address_per_hour, window=HOUR, now=now,
+        ) is None:
             refusal = "hourly limit for the address"
     if refusal:
         # Send nothing, and answer exactly as if a code had gone out.
@@ -391,9 +441,17 @@ def verify_code(
     now = now or datetime.now(UTC)
     email = clean_email(raw_email)
     code = clean_code(raw_code)
-    if ip_address and _count_history(
-        db, ip_address=ip_address, outcomes=("code_rejected",), since=now - QUARTER_HOUR
-    ) >= settings.email_code_failures_per_ip_per_15_minutes:
+    # Every check takes a slot before the code is looked at, so simultaneous
+    # guesses cannot get past the limit; a correct code gives its slot back,
+    # so in effect only wrong codes count.
+    slot = None
+    if ip_address:
+        slot = reserve_slot(
+            db, "check-ip", ip_address,
+            limit=settings.email_code_failures_per_ip_per_15_minutes,
+            window=QUARTER_HOUR, now=now,
+        )
+    if ip_address and slot is None:
         raise EmailSignInError(
             "too_many_checks",
             "Too many codes tried. Wait a few minutes, then try again.",
@@ -438,6 +496,7 @@ def verify_code(
     if not claim_code(db, code_id, now, max_attempts):
         _reject(db, email, user_id, "code already used", ip_address, user_agent)
         raise EmailSignInError("expired", _EXPIRED)
+    release_slot(db, slot)
 
     if existing is not None and not existing.is_active:
         _reject(db, email, user_id, "account disabled", ip_address, user_agent)
@@ -451,14 +510,12 @@ def verify_code(
             status_code=403,
         )
 
-    user = existing
-    if user is None:
-        user = create_user(db, email=email)
-        role = db.scalar(
-            select(Role).where(Role.name == REGISTERED_USER, Role.is_active.is_(True))
+    user = existing or _create_account(db, email)
+    if not user.is_active:
+        _reject(db, email, user.id, "account disabled", ip_address, user_agent)
+        raise EmailSignInError(
+            "account_disabled", "This account has been disabled.", status_code=403
         )
-        if role is not None:
-            db.add(UserRole(user_id=user.id, role_id=role.id))
     if user.email_verified_at is None:
         user.email_verified_at = now
     evict_unverified_identities(db, user)
@@ -469,6 +526,29 @@ def verify_code(
     if configured and normalize_email(configured) == email:
         grant_superadmin(db, user, detail="Signed in with a code sent to SUPERADMIN_EMAIL.")
     return user
+
+
+def _create_account(db: Session, email: str) -> User:
+    """A new Registered User for `email`, created and committed with its role
+    as one unit. If another sign-in (a social provider, say) created the same
+    address in the meantime, the unique email makes this insert fail; that
+    account is used instead, so the person is signed in rather than shown an
+    error."""
+    try:
+        user = create_user(db, email=email)
+        role = db.scalar(
+            select(Role).where(Role.name == REGISTERED_USER, Role.is_active.is_(True))
+        )
+        if role is not None:
+            db.add(UserRole(user_id=user.id, role_id=role.id))
+        db.commit()
+        return user
+    except IntegrityError:
+        db.rollback()
+        user = get_user_by_email(db, email)
+        if user is None:
+            raise
+        return user
 
 
 def delete_for_account(db: Session, user_id: int, email: str) -> None:

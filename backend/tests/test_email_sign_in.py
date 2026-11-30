@@ -680,3 +680,184 @@ def test_privacy_policy_describes_sign_in_history(client):
     assert "user agent" in page
     assert "180 days" in page
     assert "sign-in history" in page  # in what account deletion removes
+
+
+# --- concurrency: limits and account creation under simultaneous requests ------------
+# These run on whichever database the suite uses: SQLite locally, and PostgreSQL in
+# CI's postgres job (TEST_DATABASE_URL). Each thread has its own database session,
+# as each web request does.
+
+
+def _all_at_once(jobs):
+    """Run each job in its own thread with its own session, released together."""
+    import threading
+
+    from app.database import SessionLocal
+
+    barrier = threading.Barrier(len(jobs))
+    results: list = [None] * len(jobs)
+
+    def run(index, job):
+        db = SessionLocal()
+        try:
+            barrier.wait()
+            try:
+                results[index] = job(db)
+            except email_sign_in.EmailSignInError as exc:
+                results[index] = exc.code
+            except Exception as exc:  # any database error fails the test below
+                results[index] = f"error: {type(exc).__name__}: {exc}"
+        finally:
+            db.close()
+
+    threads = [threading.Thread(target=run, args=(i, job)) for i, job in enumerate(jobs)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    return results
+
+
+@pytest.fixture
+def code_settings(monkeypatch):
+    settings = get_settings()
+    monkeypatch.setattr(settings, "email_code_secret", SECRET)
+    return settings
+
+
+def test_simultaneous_requests_from_one_ip_stay_within_the_limit(code_settings, db_session):
+    code_settings.email_codes_per_ip_per_hour = 3
+    try:
+        results = _all_at_once([
+            (lambda db, i=i: email_sign_in.prepare_code(
+                db, code_settings, f"p{i}@example.com", ip_address="203.0.113.9"
+            ).email)
+            for i in range(12)
+        ])
+    finally:
+        code_settings.email_codes_per_ip_per_hour = 10
+    assert not [r for r in results if str(r).startswith("error")], results
+    assert sum(1 for r in results if r != "too_many_codes") == 3
+    assert results.count("too_many_codes") == 9
+    assert db_session.query(EmailSignInCode).count() == 3
+
+
+def test_simultaneous_requests_for_one_address_stay_within_its_limit(
+    code_settings, db_session
+):
+    code_settings.email_codes_per_address_per_hour = 2
+    try:
+        results = _all_at_once([
+            (lambda db, i=i: email_sign_in.prepare_code(
+                db, code_settings, "busy@example.com", ip_address=f"198.51.100.{i}"
+            ).pending is not None)
+            for i in range(8)
+        ])
+    finally:
+        code_settings.email_codes_per_address_per_hour = 5
+    # Every request gets the ordinary answer; only two codes are issued.
+    assert results.count(True) == 2 and results.count(False) == 6, results
+    assert db_session.query(EmailSignInCode).filter_by(email="busy@example.com").count() == 2
+
+
+def test_simultaneous_wrong_codes_from_one_ip_stay_within_the_limit(
+    code_settings, db_session
+):
+    pendings = [
+        email_sign_in.prepare_code(db_session, code_settings, f"g{i}@example.com").pending
+        for i in range(10)
+    ]
+    code_settings.email_code_failures_per_ip_per_15_minutes = 3
+
+    def guess(pending):
+        wrong = f"{(int(pending.code) + 1) % 1_000_000:06d}"
+        return lambda db: email_sign_in.verify_code(
+            db, code_settings, pending.email, wrong, ip_address="192.0.2.7"
+        )
+
+    try:
+        results = _all_at_once([guess(p) for p in pendings])
+    finally:
+        code_settings.email_code_failures_per_ip_per_15_minutes = 30
+    assert not [r for r in results if str(r).startswith("error")], results
+    assert results.count("wrong_code") == 3
+    assert results.count("too_many_checks") == 7
+    db_session.expire_all()
+    assert sum(r.failed_attempts for r in db_session.query(EmailSignInCode)) == 3
+
+
+def test_a_correct_code_does_not_use_up_a_check(code_settings, db_session):
+    code_settings.email_code_failures_per_ip_per_15_minutes = 1
+    try:
+        for i in range(3):
+            pending = email_sign_in.prepare_code(
+                db_session, code_settings, f"ok{i}@example.com"
+            ).pending
+            email_sign_in.verify_code(
+                db_session, code_settings, pending.email, pending.code,
+                ip_address="192.0.2.8",
+            )
+    finally:
+        code_settings.email_code_failures_per_ip_per_15_minutes = 30
+    assert db_session.query(User).filter(User.email.like("ok%")).count() == 3
+
+
+def test_limit_counters_hold_no_raw_addresses(code_settings, db_session):
+    from app.models.email_sign_in import SignInRateCounter
+
+    email_sign_in.prepare_code(
+        db_session, code_settings, "private@example.com", ip_address="203.0.113.50"
+    )
+    keys = [c.key for c in db_session.query(SignInRateCounter)]
+    assert len(keys) == 2
+    assert not any("private" in k or "203.0.113" in k for k in keys)
+
+
+@pytest.mark.parametrize("round_", range(5))
+def test_two_new_accounts_signing_in_at_once(code_settings, db_session, round_):
+    pendings = [
+        email_sign_in.prepare_code(
+            db_session, code_settings, f"new{round_}-{i}@example.com"
+        ).pending
+        for i in range(2)
+    ]
+    results = _all_at_once([
+        (lambda db, p=p: email_sign_in.verify_code(db, code_settings, p.email, p.code).id)
+        for p in pendings
+    ])
+    assert all(isinstance(r, int) for r in results), results
+    db_session.expire_all()
+    for pending in pendings:
+        users = db_session.query(User).filter_by(email=pending.email).all()
+        assert len(users) == 1
+        assert _roles(users[0]) == {REGISTERED_USER}
+        assert users[0].email_verified_at is not None
+        code = db_session.get(EmailSignInCode, pending.code_id)
+        assert code.used_at is not None
+
+
+def test_an_account_created_elsewhere_mid_sign_in_is_used_not_an_error(
+    code_settings, db_session, monkeypatch
+):
+    """A social sign-in creates the same address between the code check and
+    the account insert: the unique email rejects the second insert, and the
+    code sign-in uses the account that now exists."""
+    from app.database import SessionLocal
+    from app.repositories import user as user_repo
+
+    pending = email_sign_in.prepare_code(db_session, code_settings, "both@example.com").pending
+    real_create = user_repo.create_user
+
+    def create_after_a_rival(db, *, email, full_name=None):
+        rival = SessionLocal()
+        try:
+            real_create(rival, email=email)
+            rival.commit()
+        finally:
+            rival.close()
+        return real_create(db, email=email, full_name=full_name)
+
+    monkeypatch.setattr(email_sign_in, "create_user", create_after_a_rival)
+    user = email_sign_in.verify_code(db_session, code_settings, pending.email, pending.code)
+    assert user.email == "both@example.com"
+    assert db_session.query(User).filter_by(email="both@example.com").count() == 1

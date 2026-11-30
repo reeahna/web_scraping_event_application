@@ -293,12 +293,15 @@ class Settings(BaseSettings):
     email_code_secret: str | None = None
     # Codes one address can be sent per hour, and codes one IP address can ask
     # for (to any addresses) per hour. Each new code invalidates the last.
-    # These limits are counted in the database, so they hold across workers,
-    # instances and restarts without a shared rate-limit store.
+    # These limits are fixed windows (each clock hour, each quarter hour)
+    # counted in the database with an atomic conditional update, so they hold
+    # across workers, instances, restarts and simultaneous requests without a
+    # shared rate-limit store.
     email_codes_per_address_per_hour: int = 5
     email_codes_per_ip_per_hour: int = 10
     # Wrong guesses allowed on one code before it stops working, and wrong
-    # codes one IP address may enter in 15 minutes.
+    # codes one IP address may enter per 15-minute window (every check takes
+    # a slot up front; a correct code gives it back).
     email_code_max_attempts: int = 5
     email_code_failures_per_ip_per_15_minutes: int = 30
     # Sign-in history rows older than this are deleted.

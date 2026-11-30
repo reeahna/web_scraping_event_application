@@ -15,7 +15,7 @@ deleted with the account and after SIGN_IN_HISTORY_RETENTION_DAYS.
 
 from datetime import datetime
 
-from sqlalchemy import DateTime, ForeignKey, Integer, String
+from sqlalchemy import DateTime, ForeignKey, Integer, String, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.database import Base
@@ -63,3 +63,21 @@ class SignInHistory(Base):
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utcnow, index=True
     )
+
+
+class SignInRateCounter(Base):
+    """One fixed time window's count for one email-code limit (requests per
+    IP address, requests per email address, code checks per IP address).
+
+    Counted with a conditional UPDATE (`count < limit`), so simultaneous
+    requests can never push a window past its limit. `key` holds the limit's
+    name, a SHA-256 of the IP or email address (never the address itself) and
+    the window's start. Rows are deleted a day after their window."""
+
+    __tablename__ = "sign_in_rate_counters"
+    __table_args__ = (UniqueConstraint("key", name="uq_sign_in_rate_counters_key"),)
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    key: Mapped[str] = mapped_column(String(128))
+    window_start: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+    count: Mapped[int] = mapped_column(Integer, default=0)

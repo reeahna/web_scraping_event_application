@@ -81,9 +81,11 @@ the newest works. Only an HMAC-SHA256 of each code is stored
 the database; email sign-in stays off without it). A correct code is claimed with
 one conditional database update, so two requests racing with the same code
 cannot both sign in. Limits: 5 codes per address per hour, 10 code requests per
-IP address per hour, 5 wrong guesses per code, 30 wrong codes per IP address in
-15 minutes. They are counted in the database, so they hold across workers,
-instances and restarts without Redis. The page looks the same, and the email is
+IP address per hour, 5 wrong guesses per code, 30 wrong codes per IP address per
+15 minutes. They are fixed windows counted in the database (`sign_in_rate_counters`,
+keyed by a hash of the address, never the address itself), and each request takes
+its slot with one conditional update (`count < limit`), so they hold across
+workers, instances, restarts and simultaneous requests without Redis. The page looks the same, and the email is
 sent after the response, whether the address has an account, is disabled, has
 hit its hourly limit or (with `REGISTRATION_ENABLED=false`) is new. Every sign-in
 (any method), code request and code rejected goes in `sign_in_history`, which is

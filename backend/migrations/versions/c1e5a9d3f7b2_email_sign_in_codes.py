@@ -7,8 +7,9 @@ Adds two tables for signing in with a code sent by email:
 email_sign_in_codes (one row per code sent, holding an HMAC of the code keyed
 with a server secret that is not in the database, its expiry, wrong-guess
 count and used/invalidated state) and sign_in_history
-(codes sent and rejected, and every successful sign-in by any method). Both
-start empty; no existing row changes.
+(codes sent and rejected, and every successful sign-in by any method), plus
+sign_in_rate_counters (fixed-window counts for the email-code limits, keyed by
+a hash of the IP or email address). All start empty; no existing row changes.
 """
 
 from collections.abc import Sequence
@@ -61,8 +62,24 @@ def upgrade() -> None:
     op.create_index("ix_sign_in_history_created_at", "sign_in_history", ["created_at"])
     op.create_index("ix_sign_in_history_ip_address", "sign_in_history", ["ip_address"])
 
+    op.create_table(
+        "sign_in_rate_counters",
+        sa.Column("id", sa.Integer(), primary_key=True),
+        sa.Column("key", sa.String(128), nullable=False),
+        sa.Column("window_start", sa.DateTime(timezone=True), nullable=False),
+        sa.Column("count", sa.Integer(), nullable=False, server_default="0"),
+        sa.UniqueConstraint("key", name="uq_sign_in_rate_counters_key"),
+    )
+    op.create_index(
+        "ix_sign_in_rate_counters_window_start", "sign_in_rate_counters", ["window_start"]
+    )
+
 
 def downgrade() -> None:
+    op.drop_index(
+        "ix_sign_in_rate_counters_window_start", table_name="sign_in_rate_counters"
+    )
+    op.drop_table("sign_in_rate_counters")
     op.drop_index("ix_sign_in_history_ip_address", table_name="sign_in_history")
     op.drop_index("ix_sign_in_history_created_at", table_name="sign_in_history")
     op.drop_index("ix_sign_in_history_email", table_name="sign_in_history")

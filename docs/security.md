@@ -25,9 +25,15 @@
   single conditional UPDATE (unused, not invalidated, unexpired, guesses left) that
   must change exactly one row; wrong guesses are counted with an atomic increment.
   5 wrong guesses end a code. Requests are limited per address (5/hour) and per IP
-  (10/hour), wrong codes per IP (30 per 15 minutes); all counted in the database,
-  so they are shared across workers and survive restarts (no dependence on the
-  process-local rate limiter). The reply, and its timing (the email is sent after
+  (10/hour), wrong codes per IP (30 per 15 minutes). These are fixed windows in
+  `sign_in_rate_counters` (keys hold a SHA-256 of the IP or email address), taken
+  with one conditional `UPDATE ... SET count = count + 1 WHERE count < limit`, so
+  they are shared across workers, survive restarts and cannot be exceeded by
+  simultaneous requests (no dependence on the process-local rate limiter). A code
+  check takes its slot before the code is examined and a correct code returns it.
+  Creating an account on a correct code is one transaction with its role; if the
+  same address is created at the same moment by another sign-in, the unique email
+  rejects the duplicate and the existing account is used. The reply, and its timing (the email is sent after
   the response), are the same whether the address has an account, is disabled, is
   over its hourly limit or is new while registration is closed. A correct code
   counts as a verified address: it marks the email verified and unlinks unverified
