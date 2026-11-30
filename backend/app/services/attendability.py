@@ -197,6 +197,10 @@ _AUDIENCE_TITLE = _rx(
     r"^\s*little sparks|read dog|kids zone|(breakfast|photos) with santa|"
     # "Girl Scout Troop 3780", "Arts & Crafts Fun with Brown Alumni in Palo Alto".
     r"scout troop|with (\w+ )?alumni in|"
+    # "Junior Readers Book Club", "Sequoya Kids' Chess Club", "Messy Sensory Play",
+    # "Dementia Program: Journeys & Stories", "Midlife Women's Wellness Collective".
+    r"junior readers|kids['’]? (chess|lego|art|book|coding) club|sensory play|"
+    r"^\s*dementia program|midlife women|"
     r"(trunk|trick)[- ]or[- ]treats?|prospective (\w+ )?students?|"
     r"senior (expo|citizens?|center)|seniors (55|60|62|65)|older adults|retirees|"
     r"(50|55|60|62|65)\s*(\+|and (up|over|older))|teens?|tots?|emeriti|"
@@ -267,7 +271,7 @@ _SERVICE_TITLE = _rx(
     # "Math Tutoring with New Haven Math Partners", "Tutoring session", "Resume, Job
     # Application, and Tech Support", "Business Recycling Drive-Thru".
     # "Community Notary Day", "Drop-in Support at Let's Talk".
-    r"\bnotary\b|\bdrop[- ]in support at\b|"
+    r"\bnotary\b|\bdrop[- ]in support at\b|\bmobile pantry\b|"
     r"\bmath tutoring\b|^\s*tutoring sessions?\s*$|\btech support\s*$|\brecycling drive-?thru\b|"
     # "ELL - Conversation Practice at the Library", "Project READ Tutoring".
     r"^\s*ell\s+-\s|\b(project read|literacy) tutoring\b|"
@@ -350,6 +354,8 @@ _DEADLINE_TITLE = _rx(
     r"\bearly registration\s*$|^\s*donations accepted\b|\bleader registration\s*$|"
     # "Seller Item Drop-Off: Hoofer Ski Resale", "Open for Recreational Play from 11am-5pm".
     r"\bitem drop-?off\b|^\s*open for recreational play\b|"
+    # An academic calendar line: "WCAS Reading Period begins", "Reading/Review/Recitation Week".
+    r"\breading period (begins|ends)\b|^\s*reading/review/recitation week\b|"
     r"^\s*closed\b|^[\w .'’-]{0,40}\bclosed\s*$|\b(early )?closures?\b|"
     r"\bclos(e|es|ing) early\b|^\s*close at [\w:. ]+ for\b|"
     r"\b(library|center|building|office) closes\b|"
