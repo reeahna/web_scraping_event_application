@@ -2660,15 +2660,9 @@ a.metric-tile-link:hover .metric-label {
   object-fit: cover;
 }
 
-/* No photo: a quiet paper square, so the column of rows stays even. */
-.event-card-image-fallback,
-.event-detail-image-fallback,
-.saved-item-thumb-fallback {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  color: var(--border-input);
-  background: var(--surface-soft);
+/* No picture from the source: no picture column, and the text runs across it. */
+.event-card > .event-card-body:last-child {
+  grid-column: 2 / -1;
 }
 
 @media (max-width: 480px) {
@@ -2877,9 +2871,15 @@ a.metric-tile-link:hover .metric-label {
   }
 
   .event-feature > .event-detail-grid,
-  .event-feature > .admin-diagnostic {
+  .event-feature > .admin-diagnostic,
+  .event-feature-noimage > .event-detail-header {
     grid-column: 1 / -1;
   }
+}
+
+/* No picture from the source: the title gets the width, kept to a readable measure. */
+.event-feature-noimage .event-detail-header h1 {
+  max-width: 24ch;
 }
 
 .event-detail-header h1 {
@@ -3553,8 +3553,7 @@ a.wf-danger, button.wf-danger {
   overflow: hidden;
   background: var(--bg);
 }
-.saved-item-thumb img,
-.saved-item-thumb-fallback {
+.saved-item-thumb img {
   width: 100%;
   height: 100%;
   object-fit: cover;
@@ -3562,6 +3561,10 @@ a.wf-danger, button.wf-danger {
   align-items: center;
   justify-content: center;
   color: var(--on-photo);
+}
+/* No picture from the source: the text takes the picture's place. */
+.saved-item > .saved-item-body:first-child {
+  grid-column: 1 / span 2;
 }
 .saved-item-body {
   min-width: 0;
@@ -3688,8 +3691,7 @@ a.wf-danger, button.wf-danger {
   box-shadow: none;
   border-style: dashed;
 }
-.saved-item-finished .saved-item-thumb img,
-.saved-item-finished .saved-item-thumb-fallback {
+.saved-item-finished .saved-item-thumb img {
   filter: grayscale(1);
   opacity: 0.55;
 }
