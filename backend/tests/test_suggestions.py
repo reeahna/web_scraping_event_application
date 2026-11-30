@@ -314,42 +314,6 @@ def test_honeypot_is_thanked_but_dropped(client, make_user, db_session):
     assert db_session.query(Notification).count() == 0
 
 
-def test_anonymous_per_address_limit(client, db_session, monkeypatch):
-    from app.dependencies import get_client_ip
-    from app.main import app
-
-    monkeypatch.setattr(svc, "ANONYMOUS_PER_IP_PER_HOUR", 2)
-    address = {"ip": "203.0.113.9"}
-    app.dependency_overrides[get_client_ip] = lambda: address["ip"]
-    try:
-        client.get("/feedback")
-        token = client.cookies.get("csrf_token")
-
-        def send(forged=None):
-            headers = {"x-forwarded-for": forged} if forged else {}
-            return client.post(
-                "/feedback",
-                data={"csrf_token": token, "kind": "bug", "title": "t", "details": "d"},
-                headers=headers,
-                follow_redirects=False,
-            )
-
-        assert send().status_code == 303
-        assert send().status_code == 303
-        blocked = send()
-        assert blocked.status_code == 429
-        assert "in the last hour" in blocked.text
-        # A made-up X-Forwarded-For does not buy a fresh allowance: the limit
-        # follows the trusted client address, not a header the sender writes.
-        assert send(forged="198.51.100.77").status_code == 429
-        # Another real address is not held back by the first one.
-        address["ip"] = "198.51.100.4"
-        assert send().status_code == 303
-    finally:
-        app.dependency_overrides.pop(get_client_ip, None)
-    assert db_session.query(Suggestion).count() == 3
-
-
 def test_anonymous_daily_ceiling(client, db_session, monkeypatch):
     monkeypatch.setattr(svc, "ANONYMOUS_DAILY_LIMIT", 1)
     assert _anonymous_feedback(client, kind="bug", title="a", details="b").status_code == 303

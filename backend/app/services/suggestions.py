@@ -62,11 +62,10 @@ EMAIL_MAX = 320
 DAILY_LIMIT = 10
 # Every message from visitors who are not signed in, together, per UTC day.
 # Claimed atomically in the database (claim_anonymous_slot), so it holds across
-# every worker and concurrent request: the per-address limit in the router is a
-# first line, this is the ceiling however many addresses a sender uses.
+# every worker and concurrent request. There is no per-address limit yet: in
+# production the app sees Render's proxy address rather than the visitor's, so
+# such a limit would be shared by unrelated visitors.
 ANONYMOUS_DAILY_LIMIT = 50
-# Per address, per hour, for visitors who are not signed in.
-ANONYMOUS_PER_IP_PER_HOUR = 5
 
 # Deliberately loose: something@something.something with no spaces. The
 # address is only shown to admins so they can reply; it is never mailed to

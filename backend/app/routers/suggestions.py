@@ -19,7 +19,6 @@ from app.models.suggestion import Suggestion
 from app.models.user import User
 from app.services import suggestions as svc
 from app.services.audit import record_audit
-from app.services.rate_limit import get_rate_limit_backend
 from app.services.rbac import require_permission, user_has_permission
 
 router = APIRouter(tags=["suggestions"])
@@ -69,10 +68,6 @@ def _render_suggest(
 HONEYPOT_FIELD = "website"
 
 _LIMIT_MESSAGE = "You've sent a lot of suggestions today. Thank you! Please try again tomorrow."
-_ANON_IP_LIMIT_MESSAGE = (
-    "You've sent a lot of messages in the last hour. Thank you! Please try again a "
-    "little later, or sign in to send more."
-)
 
 
 def _render_feedback(
@@ -168,7 +163,6 @@ def submit_feedback(
     current_user: OptionalCurrentUser,
     db: DbSession,
     correlation_id: CorrelationId,
-    ip_address: ClientIp,
     kind: str = Form(svc.KIND_FEATURE),
     title: str = Form(""),
     details: str = Form(""),
@@ -199,20 +193,6 @@ def submit_feedback(
     if not form.is_valid:
         return _render_feedback(request, current_user, db, form=form, status_code=422)
 
-    # Per address for visitors without an account: the connection's address as
-    # the rest of the app sees it (ClientIp), never a raw X-Forwarded-For value
-    # a sender can write themselves.
-    if (
-        current_user is None
-        and ip_address
-        and not get_rate_limit_backend().allow(
-            f"feedback:{ip_address}",
-            limit=svc.ANONYMOUS_PER_IP_PER_HOUR,
-            window_seconds=60 * 60,
-        )
-    ):
-        form.errors["form"] = _ANON_IP_LIMIT_MESSAGE
-        return _render_feedback(request, current_user, db, form=form, status_code=429)
     try:
         svc.create_suggestion(db, current_user, form, correlation_id=correlation_id)
     except svc.SuggestionLimitError:
