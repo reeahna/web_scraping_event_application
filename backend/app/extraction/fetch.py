@@ -17,6 +17,7 @@ from urllib.parse import urljoin
 
 import httpx
 
+from app.core.url_safety import same_origin
 from app.extraction.challenge import find_marker
 from app.extraction.network_safety import (
     BlockedHostError,
@@ -204,6 +205,10 @@ class HttpFetchStrategy:
             except BlockedHostError as exc:
                 return _blocked_response(
                     request.url, current_url, f"ssrf_blocked:{exc}", time.monotonic() - start
+                )
+            if request.same_origin_as and not same_origin(safe_url, request.same_origin_as):
+                return _blocked_response(
+                    request.url, request.url, "cross_origin_redirect", time.monotonic() - start
                 )
 
             outcome = await self._attempt_with_retries(

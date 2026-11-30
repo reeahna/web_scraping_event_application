@@ -36,6 +36,7 @@ import traceback
 from typing import Any
 
 from app.core.logging import get_logger
+from app.core.redaction import redact_data
 
 logger = get_logger("monitoring")
 
@@ -93,6 +94,7 @@ def init_monitoring(settings, *, component: str) -> bool:
         integrations=[LoggingIntegration(level=logging.INFO, event_level=logging.ERROR)],
         traces_sampler=_make_traces_sampler(traces_rate if component == "web" else 0.0),
         before_send=_before_send,
+        before_breadcrumb=_before_breadcrumb,
         # Personal data stays off: the SDK's default sends no IP addresses,
         # cookies or signed-in user details, and nothing here turns that on.
     )
@@ -165,8 +167,16 @@ def _repeat_key(event: dict[str, Any], hint: dict[str, Any]) -> str:
     return f"log|{job}|{event.get('logger', '')}|{message}"
 
 
+def _before_breadcrumb(crumb: dict[str, Any], hint: dict[str, Any]) -> dict[str, Any] | None:
+    """Scrub a run's short-lived token (app.core.redaction) from a breadcrumb,
+    e.g. the URL and query of an outgoing HTTP request, when it is recorded."""
+    return redact_data(crumb)
+
+
 def _before_send(event: dict[str, Any], hint: dict[str, Any]) -> dict[str, Any] | None:
-    """Drop an event when the same error was sent within the repeat window."""
+    """Drop an event when the same error was sent within the repeat window,
+    and scrub any short-lived token (stack-frame variables, messages) first."""
+    event = redact_data(event)
     key = _repeat_key(event, hint)
     now = time.monotonic()
     with _lock:

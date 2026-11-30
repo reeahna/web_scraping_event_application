@@ -19,11 +19,10 @@ from __future__ import annotations
 
 import re
 from typing import Any, Literal
-from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, field_validator, model_validator
 
-from app.core.url_safety import UnsafeURLError, validate_public_url
+from app.core.url_safety import UnsafeURLError, same_origin, validate_public_url
 from app.schemas.http_safety import FORBIDDEN_HEADERS, reject_env_var_reference
 
 # Placeholder kinds that may appear inside a `json_template` value (as a bare
@@ -119,16 +118,6 @@ class RecipePagination(BaseModel):
 
 # A query-parameter name the token step may fill: short, plain ASCII.
 _PARAM_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.-]{0,63}$")
-
-
-def same_origin(a: str, b: str) -> bool:
-    """True when two absolute URLs share scheme, host and port."""
-    pa, pb = urlsplit(a), urlsplit(b)
-    return (pa.scheme.lower(), (pa.hostname or "").lower(), pa.port) == (
-        pb.scheme.lower(),
-        (pb.hostname or "").lower(),
-        pb.port,
-    )
 
 
 class RecipeTokenStep(BaseModel):

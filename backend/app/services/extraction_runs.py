@@ -39,7 +39,9 @@ from app.core.onboarding import (
     UNSUPPORTED,
 )
 from app.core.onboarding import can_transition as _can_transition
+from app.core.redaction import REDACTED, ephemeral_secret
 from app.core.timezones import local_date, resolve_zone_name
+from app.core.url_safety import same_origin
 from app.extraction.browser import (
     BrowserRenderFetchStrategy,
     BrowserStructuredResponseFetchStrategy,
@@ -101,7 +103,6 @@ from app.repositories.unsupported_site_report import (
 )
 from app.schemas.browser import BrowserPlan, NetworkIdleAction, WaitForSelectorAction
 from app.schemas.extraction import FetchConfig, SiteConfiguration
-from app.schemas.request_recipe import same_origin
 from app.services.attendability import candidate_not_attendable_reason
 from app.services.categorization import active_rules_cached, reload_cached_rules
 from app.services.geographic_filter import (
@@ -751,35 +752,62 @@ async def _fetch_legacy_pages(
     return first_response, response, max_events_reached
 
 
+def _token_step_blocked(response: FetchResponse, problem: str) -> FetchResponse:
+    """A failed token step as the run's response: blocked, with the body (which
+    could hold a token-like value) dropped."""
+    return replace(
+        response, body=b"", body_hash=hashlib.sha256(b"").hexdigest(),
+        headers={}, blocked_reason=f"token_step:{problem}",
+    )
+
+
 async def _fetch_recipe_token(
     recipe, fetch: FetchStrategy, config: SiteConfiguration, now: datetime, timezone: str | None
 ) -> str | FetchResponse:
     """Run a recipe's token step: one GET to its same-site token URL through
-    the same fetch strategy (SSRF checks, byte caps) as the listing request,
-    with the recipe's own headers (e.g. Referer). Returns the token, or a
-    blocked FetchResponse that stops the run when the step fails. The token is
-    used for this run only and never stored or logged."""
+    the same fetch strategy as every other request (SSRF checks on every hop),
+    with every hop held to the endpoint's origin before it connects, the body
+    capped just above TOKEN_MAX_BYTES, and the recipe's own headers (e.g.
+    Referer). Returns the token, or a blocked FetchResponse that stops the run.
+    The token lives only in the caller's run; it is never stored or logged."""
     step = recipe.token_step
     rendered = render_recipe(recipe, now_utc=now, timezone=timezone)
     headers = {k: v for k, v in rendered.headers.items() if k.lower() != "content-type"}
-    response = await fetch.fetch(FetchRequest(url=step.url, headers=headers), config.fetch)
+    token_fetch_config = config.fetch.model_copy(
+        update={"max_response_bytes": TOKEN_MAX_BYTES}
+    )
+    response = await fetch.fetch(
+        FetchRequest(url=step.url, headers=headers, same_origin_as=recipe.endpoint),
+        token_fetch_config,
+    )
     if response.blocked_reason is not None:
-        return replace(response, blocked_reason=f"token_step:{response.blocked_reason}")
-    problem = None
+        return _token_step_blocked(response, response.blocked_reason)
     if not 200 <= response.status_code < 300:
-        problem = f"http_{response.status_code}"
-    elif not same_origin(response.final_url, recipe.endpoint):
-        problem = "redirected_off_site"
-    elif response.truncated or len(response.body) > TOKEN_MAX_BYTES:
-        problem = "response_too_large"
-    else:
-        token = parse_token(response.body)
-        if token is not None:
-            return token
-        problem = "not_a_token"
+        return _token_step_blocked(response, f"http_{response.status_code}")
+    if not same_origin(response.final_url, recipe.endpoint):
+        # Unreachable through HttpFetchStrategy (same_origin_as stops earlier);
+        # kept for any other FetchStrategy.
+        return _token_step_blocked(response, "cross_origin_redirect")
+    if response.truncated or len(response.body) > TOKEN_MAX_BYTES:
+        return _token_step_blocked(response, "response_too_large")
+    token = parse_token(response.body)
+    if token is None:
+        return _token_step_blocked(response, "not_a_token")
+    return token
+
+
+def _scrub_token(response: FetchResponse, token: str) -> FetchResponse:
+    """`response` with `token` removed from every URL and header it carries,
+    so nothing the run records (final URL, redirects, diagnostics) holds it."""
+    def scrub(text: str) -> str:
+        return text.replace(token, REDACTED) if text else text
+
     return replace(
-        response, body=b"", body_hash=hashlib.sha256(b"").hexdigest(),
-        blocked_reason=f"token_step:{problem}",
+        response,
+        request_url=scrub(response.request_url),
+        final_url=scrub(response.final_url),
+        redirect_history=tuple(scrub(u) for u in response.redirect_history),
+        headers={k: scrub(v) for k, v in response.headers.items()},
     )
 
 
@@ -799,16 +827,41 @@ async def _fetch_recipe_pages(
     recipe = config.request_recipe
     timezone = resolve_zone_name(config.timezone, fallback_timezone)
     now = datetime.now(UTC)
+    if recipe.token_step is None:
+        return await _walk_recipe_pages(
+            config, pattern, fetch, all_candidates, warnings, response_hash_by_page,
+            now=now, timezone=timezone, token=None,
+        )
+    token_result = await _fetch_recipe_token(recipe, fetch, config, now, timezone)
+    if isinstance(token_result, FetchResponse):
+        return token_result, token_result, False
+    with ephemeral_secret(token_result):
+        return await _walk_recipe_pages(
+            config, pattern, fetch, all_candidates, warnings, response_hash_by_page,
+            now=now, timezone=timezone, token=token_result,
+        )
+
+
+async def _walk_recipe_pages(
+    config: SiteConfiguration,
+    pattern,
+    fetch: FetchStrategy,
+    all_candidates: list[EventCandidate],
+    warnings: list[str],
+    response_hash_by_page: dict[str, str],
+    *,
+    now: datetime,
+    timezone: str | None,
+    token: str | None,
+) -> tuple[FetchResponse | None, FetchResponse | None, bool]:
+    """The page walk behind _fetch_recipe_pages. With a token (from the
+    recipe's token step) each request carries it, every hop must stay on the
+    endpoint's origin, and each response is scrubbed of it before use."""
+    recipe = config.request_recipe
     seen_hashes: set[str] = set()
     first_response: FetchResponse | None = None
     response: FetchResponse | None = None
     max_events_reached = False
-    token: str | None = None
-    if recipe.token_step is not None:
-        token_result = await _fetch_recipe_token(recipe, fetch, config, now, timezone)
-        if isinstance(token_result, FetchResponse):
-            return token_result, token_result, False
-        token = token_result
     page_index = 0
     while True:
         offset = page_index * recipe.pagination.limit
@@ -821,8 +874,11 @@ async def _fetch_recipe_pages(
         request = FetchRequest(
             url=rendered.endpoint, method=rendered.method,
             headers=rendered.headers, params=rendered.params, json_body=rendered.json_body,
+            same_origin_as=recipe.endpoint if token is not None else None,
         )
         response = await fetch.fetch(request, config.fetch)
+        if token is not None:
+            response = _scrub_token(response, token)
         if first_response is None:
             first_response = response
         if response.blocked_reason is not None:
