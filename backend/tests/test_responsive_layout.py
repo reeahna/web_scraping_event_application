@@ -3,7 +3,15 @@
 Starts the app on a local port, fills it with realistic data (long titles,
 several events, a signed-in member with saved events and alerts, an admin),
 then opens each page at several screen sizes and fails if anything makes the
-page scroll sideways, the most common way a layout breaks on a phone.
+page scroll sideways, the most common way a layout breaks on a phone, or is
+cut off at the right edge (style.css clips sideways overflow on html and
+body, so a too-wide element is hidden rather than scrollable).
+
+On phone and tablet sizes it also checks what a finger has to hit: every link,
+button and form field is at least 24 by 24 CSS pixels or has room around it
+(WCAG 2.2 AA, 2.5.8 Target Size), and no two of them overlap. It repeats the
+checks with the menus and filter panels open, since an open menu is where a
+phone layout usually breaks.
 
 Browsers: Chromium by default. LAYOUT_BROWSERS="chromium,firefox,webkit" runs
 the same checks in Firefox and WebKit (Safari's engine), which CI does in its
@@ -134,6 +142,9 @@ def layout_data(make_city, make_website, make_event, make_user, db_session):
 
 
 # Reports what pokes past the right edge, so a failure names the element.
+# Run on every page, not only when the page is wider than the screen: with
+# overflow-x: clip on html and body, a too-wide element is cut off without
+# making the page scroll.
 _OVERFLOW_JS = """
 () => {
   const width = document.documentElement.clientWidth;
@@ -141,7 +152,7 @@ _OVERFLOW_JS = """
   const culprits = [];
   const sticksOut = (el) => {
     const r = el.getBoundingClientRect();
-    return r.width > 0 && r.right > width + 1;
+    return r.width > 2 && r.height > 2 && r.right > width + 1;
   };
   const scrollsInOwnBox = (el) => {
     for (let p = el.parentElement; p && p !== document.body; p = p.parentElement) {
@@ -155,21 +166,170 @@ _OVERFLOW_JS = """
       ? '.' + el.className.trim().split(/\\s+/).join('.') : '';
     return el.tagName.toLowerCase() + cls;
   };
-  if (scroll > width + 1) {
-    for (const el of document.querySelectorAll('body *')) {
-      if (!sticksOut(el) || scrollsInOwnBox(el)) continue;
-      if (getComputedStyle(el).position === 'fixed') continue;
-      // Name the innermost things that stick out, with two ancestors for context.
-      if ([...el.children].some(sticksOut)) continue;
-      const path = [el.parentElement?.parentElement, el.parentElement, el]
-        .filter((e) => e && e !== document.body).map(name).join(' > ');
-      culprits.push(`${path} (right edge ${Math.round(el.getBoundingClientRect().right)}px)`);
-      if (culprits.length >= 4) break;
-    }
+  // Content of a closed <details> still reports a layout box in some
+  // engines; checkVisibility() says whether it is actually shown.
+  const shown = (el) => !el.checkVisibility || el.checkVisibility({visibilityProperty: true});
+  for (const el of document.querySelectorAll('body *')) {
+    if (!sticksOut(el) || scrollsInOwnBox(el) || !shown(el)) continue;
+    const style = getComputedStyle(el);
+    if (style.position === 'fixed' || style.visibility === 'hidden') continue;
+    // Name the innermost things that stick out, with two ancestors for context.
+    if ([...el.children].some(sticksOut)) continue;
+    const path = [el.parentElement?.parentElement, el.parentElement, el]
+      .filter((e) => e && e !== document.body).map(name).join(' > ');
+    culprits.push(`${path} (right edge ${Math.round(el.getBoundingClientRect().right)}px)`);
+    if (culprits.length >= 4) break;
   }
   return {width, scroll, culprits};
 }
 """
+
+# Everything a finger has to hit, measured on the page as it stands. A target
+# smaller than 24 by 24 passes if a 24px circle around its centre touches no
+# other target (the spacing exception of WCAG 2.5.8). A link inside a line of
+# text is exempt, as WCAG allows. A checkbox or radio inside its label is
+# measured as the label, since a tap anywhere on the label works.
+_TAP_JS = """
+() => {
+  const MIN = 24;
+  const selector = 'a[href], button, input:not([type=hidden]), select, textarea, '
+    + 'summary, [role=button], [role=option]';
+  const name = (el) => {
+    const text = (el.getAttribute('aria-label') || el.textContent || el.value || '')
+      .trim().replace(/\\s+/g, ' ').slice(0, 30);
+    const cls = typeof el.className === 'string' && el.className.trim()
+      ? '.' + el.className.trim().split(/\\s+/)[0] : '';
+    return `${el.tagName.toLowerCase()}${cls}${text ? ` "${text}"` : ''}`;
+  };
+  const targets = [];
+  const seen = new Set();
+  for (const raw of document.querySelectorAll(selector)) {
+    let el = raw;
+    if (raw.matches('input[type=checkbox], input[type=radio]')) {
+      const label = raw.closest('label');
+      if (label) el = label;
+    }
+    if (seen.has(el)) continue;
+    seen.add(el);
+    if (el.checkVisibility && !el.checkVisibility({visibilityProperty: true})) continue;
+    const style = getComputedStyle(el);
+    if (style.pointerEvents === 'none') continue;
+    if (el.closest('[inert], [aria-hidden=true]')) continue;
+    const r = el.getBoundingClientRect();
+    // Not rendered, or visually hidden for screen readers only.
+    if (r.width <= 2 || r.height <= 2) continue;
+    if (el.tagName === 'A' && style.display === 'inline') continue;
+    targets.push({el, r, small: r.width < MIN - 0.5 || r.height < MIN - 0.5});
+  }
+  const related = (a, b) => a.el.contains(b.el) || b.el.contains(a.el);
+  // An open menu, and the header stuck to the top of a scrolled page, are
+  // layers drawn over the page on purpose: they cover what lies under them.
+  // Only targets in the same layer are compared for overlap.
+  const layer = (el) => {
+    for (let p = el; p && p !== document.body; p = p.parentElement) {
+      const pos = getComputedStyle(p).position;
+      if (pos === 'absolute' || pos === 'fixed' || pos === 'sticky') return p;
+    }
+    return null;
+  };
+  const centre = (t) => [t.r.left + t.r.width / 2, t.r.top + t.r.height / 2];
+  const distToRect = ([x, y], r) => Math.hypot(
+    Math.max(r.left - x, 0, x - r.right), Math.max(r.top - y, 0, y - r.bottom));
+  const small = [];
+  const overlaps = [];
+  for (const t of targets) {
+    if (!t.small) continue;
+    const c = centre(t);
+    const crowded = targets.find((o) => o !== t && !related(t, o) && (o.small
+      ? Math.hypot(c[0] - centre(o)[0], c[1] - centre(o)[1]) < MIN - 0.5
+      : distToRect(c, o.r) < MIN / 2 - 0.5));
+    if (crowded) {
+      small.push(`${name(t.el)} is ${Math.round(t.r.width)}x${Math.round(t.r.height)}px, `
+        + `too close to ${name(crowded.el)}`);
+    }
+  }
+  for (let i = 0; i < targets.length; i++) {
+    for (let j = i + 1; j < targets.length; j++) {
+      const a = targets[i], b = targets[j];
+      if (related(a, b) || layer(a.el) !== layer(b.el)) continue;
+      const w = Math.min(a.r.right, b.r.right) - Math.max(a.r.left, b.r.left);
+      const h = Math.min(a.r.bottom, b.r.bottom) - Math.max(a.r.top, b.r.top);
+      if (w > 2 && h > 2) overlaps.push(`${name(a.el)} overlaps ${name(b.el)}`);
+    }
+  }
+  return {small: small.slice(0, 6), overlaps: overlaps.slice(0, 6)};
+}
+"""
+
+# Opens the folded-away panels a page has: the account menu, the town filters
+# and the hide-categories panel inside them.
+_OPEN_PANELS_JS = """
+() => {
+  const panels = document.querySelectorAll(
+    'details.account-menu, details.filter-more, details.filter-exclude');
+  panels.forEach((d) => { d.open = true; });
+  return panels.length;
+}
+"""
+
+_STUCK_HEADER_JS = """
+() => {
+  const header = document.querySelector('.site-header');
+  if (!header) return null;
+  const pos = getComputedStyle(header).position;
+  const tall = header.getBoundingClientRect().height;
+  if ((pos === 'sticky' || pos === 'fixed') && tall > window.innerHeight) {
+    return `the header is ${Math.round(tall)}px tall and stuck to the top of a `
+      + `${window.innerHeight}px screen, so its last links cannot be reached`;
+  }
+  return null;
+}
+"""
+
+# Touch screens, where tap size matters: every phone and iPad size.
+TOUCH = tuple(name for name in VIEWPORTS if name.startswith(("phone", "ipad")))
+
+
+def _check(page, label: str, touch: bool) -> list[str]:
+    problems = []
+    result = page.evaluate(_OVERFLOW_JS)
+    if result["scroll"] > result["width"] + 1:
+        problems.append(
+            f"{label}: page is {result['scroll']}px wide in a "
+            f"{result['width']}px screen ({'; '.join(result['culprits'])})"
+        )
+    elif result["culprits"]:
+        problems.append(
+            f"{label}: cut off at the right edge of a {result['width']}px screen "
+            f"({'; '.join(result['culprits'])})"
+        )
+    if touch:
+        taps = page.evaluate(_TAP_JS)
+        problems.extend(f"{label}: tap target {p}" for p in taps["small"])
+        problems.extend(f"{label}: {p}" for p in taps["overlaps"])
+    return problems
+
+
+def _check_admin_menus(page, label: str, touch: bool) -> list[str]:
+    """Open each admin menu in turn (behind the Menu button on a phone) and
+    check the page with it open."""
+    problems = []
+    toggle = page.locator(".admin-nav-toggle")
+    if toggle.is_visible():
+        toggle.click()
+        problems += _check(page, f"{label} [Menu open]", touch)
+        # A header stuck to the top that is taller than the screen can never
+        # show its last links, however far the page scrolls.
+        stuck = page.evaluate(_STUCK_HEADER_JS)
+        if stuck:
+            problems.append(f"{label} [Menu open]: {stuck}")
+    triggers = page.locator(".admin-nav-trigger")
+    for i in range(triggers.count()):
+        trigger = triggers.nth(i)
+        trigger.click()
+        problems += _check(page, f"{label} [{trigger.inner_text().strip()} menu open]", touch)
+        page.keyboard.press("Escape")
+    return problems
 
 
 @pytest.mark.parametrize("browser_name", BROWSERS)
@@ -215,15 +375,15 @@ def test_pages_fit_every_screen(browser_name, live_server, layout_data, client, 
                     page = context.new_page()
                     errors: list[str] = []
                     page.on("pageerror", lambda exc, errors=errors: errors.append(str(exc)))
+                    touch = vp_name in TOUCH
                     for _, _, path in (v for v in visits if v[0] == who):
                         page.goto(live_server + path, wait_until="load")
-                        result = page.evaluate(_OVERFLOW_JS)
                         label = f"{browser_name} {vp_name} {who} {path}"
-                        if result["scroll"] > result["width"] + 1:
-                            problems.append(
-                                f"{label}: page is {result['scroll']}px wide in a "
-                                f"{result['width']}px screen ({'; '.join(result['culprits'])})"
-                            )
+                        problems += _check(page, label, touch)
+                        if page.evaluate(_OPEN_PANELS_JS):
+                            problems += _check(page, f"{label} [panels open]", touch)
+                        if path == "/admin":
+                            problems += _check_admin_menus(page, label, touch)
                         if shot_dir:
                             # Query strings become part of the name; "?" and "&" are not
                             # allowed in uploaded CI artifact file names.

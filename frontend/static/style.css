@@ -1153,7 +1153,12 @@ button[aria-disabled="true"] {
   color: var(--accent);
 }
 
+/* As tall as the menu triggers beside them, so each one is a comfortable
+   tap target (WCAG 2.5.8) when the phone menu stacks them. */
 .admin-nav-end a {
+  display: inline-flex;
+  align-items: center;
+  min-height: 36px;
   color: var(--text);
   text-decoration: none;
   font-size: 0.9rem;
@@ -1235,6 +1240,13 @@ button[aria-disabled="true"] {
   .admin-nav-end {
     border-top: 1px solid var(--border);
     margin-top: var(--space-2);
+  }
+
+  /* The open phone menu is taller than a small or sideways phone screen. A
+     header stuck to the top would then hide its last links for good, so it
+     scrolls with the page while the menu is open. */
+  .admin-header:has(.admin-nav.is-expanded) {
+    position: relative;
   }
 }
 
