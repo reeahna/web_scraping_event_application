@@ -240,7 +240,8 @@ _TAP_JS = """
   for (const t of targets) {
     if (!t.small) continue;
     const c = centre(t);
-    const crowded = targets.find((o) => o !== t && !related(t, o) && (o.small
+    const crowded = targets.find((o) => o !== t && !related(t, o)
+      && layer(t.el) === layer(o.el) && (o.small
       ? Math.hypot(c[0] - centre(o)[0], c[1] - centre(o)[1]) < MIN - 0.5
       : distToRect(c, o.r) < MIN / 2 - 0.5));
     if (crowded) {
@@ -329,6 +330,9 @@ def _check_admin_menus(page, label: str, touch: bool) -> list[str]:
         trigger.click()
         problems += _check(page, f"{label} [{trigger.inner_text().strip()} menu open]", touch)
         page.keyboard.press("Escape")
+    # Park the pointer away from the menus: otherwise it rests on the last
+    # trigger, and a pointer-hover opens that menu on every later page.
+    page.mouse.move(1, page.viewport_size["height"] - 1)
     return problems
 
 
