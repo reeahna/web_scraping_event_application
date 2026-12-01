@@ -11,6 +11,7 @@ from app.core.templating import render
 from app.core.us_states import state_name
 from app.dependencies import DbSession, OptionalCurrentUser
 from app.repositories.city import (
+    active_cities_named_by_short_slug,
     get_city_by_slug,
     get_city_by_slug_ignoring_case,
     list_cities,
@@ -28,7 +29,11 @@ from app.repositories.public_events import (
 )
 from app.services import seo
 from app.services.cities import group_towns_by_state
-from app.services.event_freshness import local_timestamp, town_listings_checked
+from app.services.event_freshness import (
+    local_timestamp,
+    stale_source_ids,
+    town_listings_checked,
+)
 from app.services.rbac import can_access_admin, user_has_permission
 
 router = APIRouter()
@@ -201,6 +206,9 @@ def _render_events(
             "can_access_admin": can_access_admin(db, current_user) if current_user else False,
             "registration_enabled": settings.registration_enabled,
             "events": events,
+            # Sources that are failing or overdue and have gone a day without a
+            # successful check: their events are labelled "May be out of date".
+            "stale_sources": stale_source_ids(db, {event.website_id for event in events}),
             # So the list can show a long-running event by when it ends.
             "today": today if isinstance(today, date) else today.default,
             "total": total,
@@ -328,11 +336,18 @@ def _town_page(
     city = get_city_by_slug(db, slug)
     if city is None:
         canonical = get_city_by_slug_ignoring_case(db, slug)
+        query = f"?{request.url.query}" if request.url.query else ""
         if canonical is not None and canonical.is_active:
-            # /city/BLOOMINGTON -> /city/bloomington, keeping the filters.
+            # /city/BLOOMINGTON-IN -> /city/bloomington-in, keeping the filters.
             # A relative Location, so the redirect never echoes the Host header.
-            query = f"?{request.url.query}" if request.url.query else ""
             return RedirectResponse(f"/city/{canonical.slug}{suffix}{query}", status_code=301)
+        if canonical is None:
+            # /city/bloomington -> /city/bloomington-in, when only one active
+            # town has that name. Temporary (302): a second Bloomington added
+            # later must not leave browsers sure of the first.
+            named = active_cities_named_by_short_slug(db, slug)
+            if len(named) == 1:
+                return RedirectResponse(f"/city/{named[0].slug}{suffix}{query}", status_code=302)
     if city is None or not city.is_active:
         raise NotFoundError("City not found")
     # For the visitor log: which town this visitor is looking at.
@@ -414,6 +429,7 @@ def _listings_checked(db, city, current_user=None) -> dict:
     if freshness is None:
         return {"checked": "", "checked_iso": "", "checked_notes": [], "checked_holder": None}
     notes = []
+    unchecked = _never_checked_note(freshness.never_checked_failing)
     holder = None
     other_failing = freshness.failing
     if freshness.held_back:
@@ -425,12 +441,17 @@ def _listings_checked(db, city, current_user=None) -> dict:
             )
         else:
             rest = "has not been checked since then"
-        others = local_timestamp(freshness.others_checked_at, city.timezone)
+        others = ""
+        if freshness.others_checked_at is not None:
+            others = (
+                "Every other source was checked by "
+                + local_timestamp(freshness.others_checked_at, city.timezone)
+            )
         can_view = bool(current_user) and user_has_permission(db, current_user, "sites.view")
         holder = {
             "name": freshness.oldest_source_name,
             "rest": rest,
-            "others": f"Every other source was checked by {others}",
+            "others": others,
             "admin_url": (
                 f"/admin/websites/{freshness.oldest_website_id}" if can_view else ""
             ),
@@ -440,15 +461,57 @@ def _listings_checked(db, city, current_user=None) -> dict:
         notes.append(
             f"{_sources(other_failing, other)} could not be checked on the latest try"
         )
+    if freshness.overdue:
+        other = " other" if holder else ""
+        notes.append(
+            f"{_sources(freshness.overdue, other)} {_is_are(freshness.overdue)} overdue "
+            "for a check"
+        )
+    if unchecked and freshness.checked_at is not None:
+        notes.append(unchecked)
     if freshness.pending:
         has = "has" if freshness.pending == 1 else "have"
         notes.append(f"{_sources(freshness.pending)} {has} not completed a first check yet")
+    if freshness.paused:
+        notes.append(
+            f"{_sources(freshness.paused)} updated by hand {_is_are(freshness.paused)} "
+            "not included in this time"
+        )
+    if freshness.checked_at is None:
+        # Nothing has been checked successfully, so there is no time to give;
+        # the sources that keep failing are still named.
+        return {
+            "checked": "",
+            "checked_iso": "",
+            "checked_unchecked": unchecked,
+            "checked_notes": notes,
+            "checked_holder": None,
+        }
     return {
         "checked": local_timestamp(freshness.checked_at, city.timezone),
         "checked_iso": freshness.checked_at.isoformat(timespec="seconds"),
         "checked_notes": notes,
         "checked_holder": holder,
     }
+
+
+def _never_checked_note(names: tuple[str, ...]) -> str:
+    """Failing sources with no successful check at all, named when there are
+    up to three of them."""
+    if not names:
+        return ""
+    if len(names) > 3:
+        subject = f"{len(names)} sources"
+    elif len(names) == 1:
+        subject = names[0]
+    else:
+        subject = ", ".join(names[:-1]) + " and " + names[-1]
+    verb = "has" if len(names) == 1 else "have"
+    return f"{subject} could not be checked and {verb} not completed a successful check yet"
+
+
+def _is_are(count: int) -> str:
+    return "is" if count == 1 else "are"
 
 
 def _sources(count: int, adjective: str = "") -> str:
