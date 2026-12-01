@@ -405,3 +405,31 @@ def test_pages_fit_every_screen(browser_name, live_server, layout_data, client, 
 
     assert not problems, "Layout problems:\n" + "\n".join(problems)
 
+
+
+@pytest.mark.parametrize("browser_name", BROWSERS)
+def test_open_admin_menu_stays_reachable_on_a_small_phone(
+    browser_name, live_server, layout_data, client, login
+):
+    """The admin header (<header class="site-header admin-header">) stops
+    sticking while the phone menu is open, and the stuck-header check would
+    catch it if it did not: forcing the header back to sticky is reported."""
+    cookie = session_cookie(client, login, "admin@example.com")
+    with playwright_api.sync_playwright() as pw:
+        browser = launch(pw, browser_name)
+        try:
+            context = browser.new_context(viewport={"width": 320, "height": 640})
+            context.add_cookies([{**cookie, "url": live_server}])
+            page = context.new_page()
+            page.goto(live_server + "/admin", wait_until="load")
+            page.locator(".admin-nav-toggle").click()
+            header = page.locator("header.site-header.admin-header")
+            assert header.bounding_box()["height"] > 640
+            assert page.evaluate(_STUCK_HEADER_JS) is None
+
+            page.add_style_tag(content=".admin-header { position: sticky !important; }")
+            reported = page.evaluate(_STUCK_HEADER_JS)
+            assert reported and "cannot be reached" in reported
+            context.close()
+        finally:
+            browser.close()
