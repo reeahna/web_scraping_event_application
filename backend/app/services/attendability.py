@@ -201,6 +201,10 @@ _AUDIENCE_TITLE = _rx(
     # "Dementia Program: Journeys & Stories", "Midlife Women's Wellness Collective".
     r"junior readers|kids['’]? (chess|lego|art|book|coding) club|sensory play|"
     r"^\s*dementia program|midlife women|"
+    # "Reading with Rover", "Letters To Santa", "Get to Know Brown Pre-College 2027",
+    # "Young Brunonians in London", "M.S. in Business Analytics Application Strategy Session".
+    r"reading with rover|letters to santa|pre-college (20\d\d|program)|^\s*young brunonians|"
+    r"application strategy session|"
     r"(trunk|trick)[- ]or[- ]treats?|prospective (\w+ )?students?|"
     r"senior (expo|citizens?|center)|seniors (55|60|62|65)|older adults|retirees|"
     r"(50|55|60|62|65)\s*(\+|and (up|over|older))|teens?|tots?|emeriti|"
@@ -272,6 +276,9 @@ _SERVICE_TITLE = _rx(
     # Application, and Tech Support", "Business Recycling Drive-Thru".
     # "Community Notary Day", "Drop-in Support at Let's Talk".
     r"\bnotary\b|\bdrop[- ]in support at\b|\bmobile pantry\b|"
+    # "Nutritious U Food Pantry (West Bank Skyway)", "West Bank Skyway December 8
+    # Clothing Closet", "Pop-up Counselor: Dr. Dylan Harrell".
+    r"\bfood pantry\s*(\([^)]*\))?\s*$|\bclothing closet\s*$|^\s*pop-?up counselor\b|"
     r"\bmath tutoring\b|^\s*tutoring sessions?\s*$|\btech support\s*$|\brecycling drive-?thru\b|"
     # "ELL - Conversation Practice at the Library", "Project READ Tutoring".
     r"^\s*ell\s+-\s|\b(project read|literacy) tutoring\b|"
@@ -370,7 +377,7 @@ _DEADLINE_TITLE = _rx(
     r"\bopen call to artists\b|"
     r"\bcall for (proposals|artists|papers|submissions|entries)\b|^\s*register for\b|"
     r"\[\w+ sign-?ups\]|^\s*apply (to|for)\b|\bmembership application\b|"
-    r"\bapply\b.*\btoday!?\s*$|\border pick ?-?up\b|^\s*\[(class )?full\]"
+    r"\bapply\b.*\btoday!?\s*$|\border pick ?-?up\b|^\s*\[(class )?full\]|^\s*tour full\b"
 )
 # Bare academic-calendar entries: the whole title is the break or exam period,
 # so "Spring Break Bash" or "Finals Week Pancake Breakfast" still get through.
@@ -483,6 +490,10 @@ _INTERNAL_TITLE = _rx(
     # Book Club Fall 2026".
     r"^\s*officer check[- ]in\b|\brotation reports?\b|^\s*faculty entrepreneur\b|"
     r"\bsotl\b|^\s*teaching book club\b|"
+    # Hiring searches and teaching tips: "Dean of the College of Engineering Finalist
+    # Open Forum", "IRIM Executive Director Search Vision Talk: Candidate 1", "Using
+    # Technology to Increase Student Engagement".
+    r"\bfinalist (open )?forum\b|\bsearch vision talk\b|\bincrease student engagement\b|"
     # Staff training: "Academic Leader Learning Series: Team Design",
     # "LARC R3 Facility Basic Orientation-In-Person Training".
     r"\bacademic leader(ship)? learning series\b|\bfacility (basic )?orientation\b|"
