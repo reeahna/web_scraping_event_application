@@ -33,6 +33,22 @@ def _zone(name: str | None, fallback: str | None = None) -> ZoneInfo:
     return zone_info(name, fallback)
 
 
+def _start_clock(event: Event) -> time | None:
+    """The start time a calendar entry should use, or None for a dated entry.
+
+    Several sources give midnight when they have no time at all, and the rest
+    of the app (public visibility, duplicate matching) reads a bare 00:00 that
+    way. So a midnight start counts as "not announced" unless the event also
+    has a real end time (00:00 to 02:00 is a genuine late-night event). An
+    all-day event never has a clock time."""
+    start = event.start_time
+    if event.all_day or start is None:
+        return None
+    if start == time(0, 0) and (event.end_time is None or event.end_time == time(0, 0)):
+        return None
+    return start
+
+
 def _event_component(event: Event, *, host: str, tz: ZoneInfo, now: datetime) -> CalendarEvent:
     page = absolute_url(f"/events/{event.id}")
     item = CalendarEvent()
@@ -41,8 +57,9 @@ def _event_component(event: Event, *, host: str, tz: ZoneInfo, now: datetime) ->
     item.add("summary", event.title)
     item.add("url", page)
 
-    if event.start_time is not None and not event.all_day:
-        start = datetime.combine(event.start_date, event.start_time, tzinfo=tz)
+    start_clock = _start_clock(event)
+    if start_clock is not None:
+        start = datetime.combine(event.start_date, start_clock, tzinfo=tz)
         item.add("dtstart", start)
         end = None
         if event.end_time is not None:
@@ -75,7 +92,7 @@ def _event_component(event: Event, *, host: str, tz: ZoneInfo, now: datetime) ->
     description = (event.description or "").strip()
     if len(description) > _MAX_DESCRIPTION:
         description = description[:_MAX_DESCRIPTION].rstrip() + "…"
-    if event.start_time is None and not event.all_day:
+    if start_clock is None and not event.all_day:
         # iCalendar has no "time not announced yet": the entry sits on its day
         # like an all-day one, so say plainly that the time is still unknown.
         description = f"{_TIME_TBD_NOTE}\n\n{description}" if description else _TIME_TBD_NOTE

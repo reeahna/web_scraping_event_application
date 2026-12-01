@@ -309,3 +309,72 @@ class TestAddToCalendar:
         for key in ("summary", "location", "url", "description"):
             assert str(same[key]) == str(single[key]), key
         assert same["dtstart"].dt == single["dtstart"].dt
+
+
+class TestMidnightMeansTimeUnknown:
+    """Several sources give 00:00 when they have no time; the rest of the app
+    reads it that way, so calendar files do too, in both download paths."""
+
+    def _entries(self, client, event, slug):
+        _, (single,) = _vevents(client.get(f"/events/{event.id}/event.ics").content)
+        _, feed = _vevents(client.get(f"/city/{slug}/events.ics").content)
+        (in_feed,) = [c for c in feed if str(c["uid"]) == str(single["uid"])]
+        return single, in_feed
+
+    def _town(self, make_city, make_website, slug):
+        city = make_city(slug=slug, timezone="America/Indiana/Indianapolis")
+        website = make_website(city, is_active=True, approved_pattern={"pattern_name": "x"})
+        return city, website
+
+    def test_bare_midnight_start_is_a_dated_entry_with_the_note(
+        self, client, make_city, make_website, make_event
+    ):
+        from datetime import date, time
+
+        city, website = self._town(make_city, make_website, "midnight-a")
+        for end_time in (None, time(0, 0)):
+            event = make_event(
+                city, website=website, start_date=TOMORROW, start_time=time(0, 0),
+                end_time=end_time, title=f"Midnight {end_time}",
+            )
+            for item in self._entries(client, event, "midnight-a"):
+                assert type(item["dtstart"].dt) is date, end_time
+                assert item["dtstart"].dt == TOMORROW
+                assert "dtend" not in item
+                assert str(item["description"]).startswith("Start time not announced yet.")
+
+    def test_midnight_with_a_real_end_time_stays_timed(
+        self, client, make_city, make_website, make_event
+    ):
+        from datetime import time
+
+        city, website = self._town(make_city, make_website, "midnight-b")
+        event = make_event(
+            city, website=website, start_date=TOMORROW, start_time=time(0, 0),
+            end_time=time(2, 0), end_date=TOMORROW,
+        )
+        for item in self._entries(client, event, "midnight-b"):
+            assert (item["dtstart"].dt.date(), item["dtstart"].dt.hour) == (TOMORROW, 0)
+            assert item["dtend"].dt.hour == 2
+            assert "not announced" not in str(item["description"])
+
+    def test_genuine_timed_and_all_day_events_are_unchanged(
+        self, client, make_city, make_website, make_event
+    ):
+        from datetime import date, time
+
+        city, website = self._town(make_city, make_website, "midnight-c")
+        timed = make_event(
+            city, website=website, start_date=TOMORROW, start_time=time(0, 30),
+            title="Late show",
+        )
+        all_day = make_event(
+            city, website=website, start_date=TOMORROW, start_time=time(0, 0),
+            all_day=True, title="Festival",
+        )
+        for item in self._entries(client, timed, "midnight-c"):
+            assert (item["dtstart"].dt.hour, item["dtstart"].dt.minute) == (0, 30)
+            assert "not announced" not in str(item["description"])
+        for item in self._entries(client, all_day, "midnight-c"):
+            assert type(item["dtstart"].dt) is date
+            assert "not announced" not in str(item["description"])
