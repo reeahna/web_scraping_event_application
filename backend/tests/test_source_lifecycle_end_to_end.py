@@ -301,6 +301,30 @@ async def test_a_failed_check_is_shown_and_cleared_by_the_next_good_one(
     assert "could not be checked" not in town_page(client)
 
 
+@pytest.mark.asyncio
+async def test_three_failures_pause_imports_but_keep_every_event_listed(
+    client, db_session, site
+):
+    """Three failed checks in a row move the source to Failing, which pauses
+    its imports, but its events stay on the town and event pages and the town
+    line says the source could not be checked."""
+    source = Source(JAZZ, SLAM)
+    await check(db_session, site, source)
+    jazz_id = event_id(db_session, "Jazz Night")
+
+    source.raw = BROKEN_RESPONSES["server error"]
+    for _ in range(3):
+        await check(db_session, site, source)
+
+    db_session.refresh(site)
+    assert site.onboarding_status == "failing"
+    assert not site.is_active  # imports paused
+    listing = town_page(client)
+    assert "Jazz Night" in listing and "Poetry Slam" in listing
+    assert "Buskirk-Chumley could not be checked on the latest try" in listing
+    assert client.get(f"/events/{jazz_id}", headers=HTML).status_code == 200
+
+
 # --- A source that sends hostile or absurd event data ----------------------------
 
 
