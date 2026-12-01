@@ -3,7 +3,7 @@ from urllib.parse import quote, urlsplit
 from fastapi import Request
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse, RedirectResponse, Response
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 from sqlalchemy.exc import DataError
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
@@ -37,6 +37,23 @@ class NotAuthenticatedError(AppError):
 
 def _wants_html(request: Request) -> bool:
     return "text/html" in request.headers.get("accept", "")
+
+
+def _wants_error_page(request: Request) -> bool:
+    """For a malformed request to a page: the HTML error page, unless the
+    client asked for JSON. curl and many link-preview bots send no Accept
+    header, or */*; they should get the same not-found page a browser does on
+    /events/abc, not a raw 422. JSON routes, and any client that asks for
+    application/json, keep the JSON error."""
+    accept = request.headers.get("accept", "")
+    if "text/html" in accept:
+        return True
+    if "application/json" in accept:
+        return False
+    if request.method not in ("GET", "HEAD"):
+        return False
+    response_class = getattr(request.scope.get("route"), "response_class", None)
+    return isinstance(response_class, type) and issubclass(response_class, HTMLResponse)
 
 
 def _safe_next_path(request: Request) -> str | None:
@@ -111,7 +128,7 @@ async def request_validation_handler(request: Request, exc: RequestValidationErr
     gets the friendly page: a malformed id in the path is a page that does not
     exist (404), anything else a bad request (400). API callers keep FastAPI's
     usual 422 with the field details."""
-    if _wants_html(request):
+    if _wants_error_page(request):
         in_path = any(error.get("loc", ())[:1] == ("path",) for error in exc.errors())
         return error_page(request, 404 if in_path else 400)
     return JSONResponse(status_code=422, content={"detail": jsonable_encoder(exc.errors())})
@@ -127,19 +144,27 @@ async def overflow_handler(request: Request, exc: OverflowError) -> Response:
 
 async def data_error_handler(request: Request, exc: DataError) -> Response:
     """PostgreSQL's counterparts of the above: an id past its integer range is
-    not found, and a NUL byte (which text columns cannot hold) is a bad
-    request. Any other DataError is a real bug and is reported as one."""
+    not found, and a NUL byte (which text columns cannot hold) or text longer
+    than its column is a bad request. Any other DataError is a real bug and is
+    reported as one."""
     reason = type(getattr(exc, "orig", None)).__name__
     if reason == "NumericValueOutOfRange":
         return _client_error(request, 404, "Not found")
     if "NUL (0x00)" in str(exc.orig):
         return _client_error(request, 400, "Bad request")
+    if reason == "StringDataRightTruncation":
+        # Text longer than its column allows (SQLite stores it regardless).
+        return _client_error(
+            request, 400, "One of the values entered is too long. Shorten it and try again."
+        )
     return await unhandled_exception_handler(request, exc)
 
 
 def _client_error(request: Request, status_code: int, detail: str) -> Response:
-    if _wants_html(request):
-        return error_page(request, status_code)
+    if _wants_error_page(request):
+        # The not-found page needs no detail; a 400 says what to fix when we know.
+        message = detail if detail not in ("Bad request", "Not found") else None
+        return error_page(request, status_code, message)
     return JSONResponse(status_code=status_code, content={"detail": detail})
 
 

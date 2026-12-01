@@ -1,3 +1,5 @@
+import re
+
 from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
@@ -64,6 +66,24 @@ def get_city_by_slug_ignoring_case(db: Session, slug: str) -> City | None:
         .order_by(City.id)
         .first()
     )
+
+
+def active_cities_named_by_short_slug(db: Session, slug: str) -> list[City]:
+    """Active towns whose slug is `slug` plus a two-letter state, so a link
+    typed as /city/bloomington can find /city/bloomington-in. Two towns of one
+    name in different states (Bloomington IN and IL) both come back, and the
+    caller must not guess between them."""
+    short = slug.strip().lower()
+    # Letters, digits and hyphens only, which also keeps LIKE's % and _ out.
+    if not re.fullmatch(r"[a-z0-9-]{1,200}", short):
+        return []
+    candidates = (
+        db.query(City)
+        .filter(City.is_active.is_(True), func.lower(City.slug).like(f"{short}-__"))
+        .order_by(City.id)
+        .all()
+    )
+    return [c for c in candidates if re.fullmatch(r"[a-z]{2}", c.slug.lower()[len(short) + 1:])]
 
 
 def get_city_by_name(db: Session, name: str) -> City | None:
