@@ -6,24 +6,11 @@
 {% set event = item.event %}
 {% set finished = not item.is_linkable %}
 <li class="saved-item{% if finished %} saved-item-finished{% endif %}">
+  {% if event.image_url %}
   <div class="saved-item-thumb" aria-hidden="true">
-    {% if event.image_url %}
     <img src="{{ event.image_url }}" alt="" loading="lazy" />
-    {% else %}
-    {% set ph = category_photo(event) %}
-    {% if ph %}
-    <img src="{{ ph.thumb_url or ph.image_url }}" alt="" loading="lazy" />
-    {% else %}
-    <div class="saved-item-thumb-fallback">
-      <svg viewBox="0 0 24 24" width="28" height="28" fill="none" stroke="currentColor" stroke-width="1.5">
-        <rect x="3" y="5" width="18" height="16" rx="2" />
-        <path d="M3 9h18" />
-        <path d="M8 3v4M16 3v4" />
-      </svg>
-    </div>
-    {% endif %}
-    {% endif %}
   </div>
+  {% endif %}
 
   <div class="saved-item-body">
     <p class="saved-item-when">
@@ -32,7 +19,7 @@
       {% elif item.days_until == 1 %}<span class="saved-chip saved-chip-soon">Tomorrow</span>
       {% elif item.days_until is not none and item.days_until < 7 %}<span class="saved-chip">In {{ item.days_until }} days</span>
       {% endif %}
-      {% if event.start_date %}{{ event.start_date | human_date }}{% else %}Date TBD{% endif %}{% if event.start_time %}, {{ event.start_time | human_time }}{% set tz = event | event_tz %}{% if tz %} <span class="event-tz">{{ tz }}</span>{% endif %}{% endif %}{% if event.end_date and event.end_date != event.start_date %} to {{ event.end_date | human_date }}{% endif %}
+      {% if event.start_date %}{{ event.start_date | human_date }}{% else %}Date TBD{% endif %}{% if event.all_day %}, All day{% elif event.start_time %}, {{ event.start_time | human_time }}{% set tz = event | event_tz %}{% if tz %} <span class="event-tz">{{ tz }}</span>{% endif %}{% endif %}{% if event.end_date and event.end_date != event.start_date %} to {{ event.end_date | human_date }}{% endif %}
     </p>
     <h3 class="saved-item-title">
       {% if item.is_linkable %}<a href="/events/{{ event.id }}">{{ event.title }}</a>{% else %}{{ event.title }}{% endif %}

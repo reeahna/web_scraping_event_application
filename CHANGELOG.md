@@ -72,12 +72,29 @@ lines. Lines may use `**bold**`, `` `code` `` and `[links](https://...)`.
 
 ## [Unreleased]
 
+## [1.13.0] - 2026-11-25
+
+### For everyone
+- A new **New features / bug fixes** page (linked in the footer) lets you suggest a feature or report something that isn't working, and see the status of what you've sent. (#137)
+- The home page now starts with a list of states. Pick one to see its college towns and how many upcoming events each has, or search for any town or school as before. Towns with nothing coming up stay off the list until they have events again. (#138)
+
+### Admin and behind the scenes
+- A source's configure page has an optional **Home venue** (name and address) for organizers whose events are all at their own place. It fills in the venue only for events that don't name one; venues read from the listing and administrator corrections always win. (#143)
+
+## [1.12.1] - 2026-11-23
+
+### Admin and behind the scenes
+- Administrators can **restore an archived website** from its admin page. It comes back inactive with automatic imports off, keeping its id, configurations, events and history; nothing is approved, activated or imported until you do it. (#135)
+
+## [1.12.0] - 2026-11-22
+
 ### For everyone
 - Town pages, including Today and This weekend, now say when their listings were last checked, in the town's own time (for example "Listings checked November 19, 2026 at 8:45 PM EST"), and event pages say when that event's details last changed. (#100)
 
 ### Admin and behind the scenes
 - **Preview recheck** on a LiveWhale source's admin page (under Advanced tools): reads current events that show 12:00 AM, have no venue or were missed by the latest import back from the source one by one, lists the corrections it would make, and applies them only when you choose to. (#104)
 - Admins can open **Events > AI labeling** to see what AI event labeling is doing: how many events are waiting, the tokens each request used, which free-tier limit is slowing it down, and the events the AI couldn't label, with a button to ask it again. (#105)
+- **Websites** shows when each source was last checked successfully, when it will next be checked and how its latest check failed, flags sources that are overdue or holding back their town's "Listings checked" time, and has a new **Daily checks** page for putting the sources you pick on a 24-hour schedule. (#108)
 - From **Events > AI labeling**, admins can run a model evaluation that labels about 100 sample events with the current AI setup, a leaner one and a cheaper model, then shows side by side where they agree on category and on hiding an event, which events a setup would wrongly hide, and how many tokens each uses. It never changes an event. (#107)
 - AI event labeling can use a backup model (`GROQ_FALLBACK_MODEL`, off unless set) while the main model's free daily quota is used up. The backup only gives provisional categories to events that have none from the main model yet: it never hides an event or changes one the main model or an admin has already decided, and the main model checks every one later. **Events > AI labeling** and each event's page show which categories are provisional. (#121)
 

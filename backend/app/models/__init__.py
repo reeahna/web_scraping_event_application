@@ -1,5 +1,6 @@
 from app.models.ai_label_batch import AiLabelBatch
 from app.models.ai_label_evaluation import AiLabelEvaluation
+from app.models.all_day_check_use import AllDayCheckUse
 from app.models.audit_log import AuditLog
 from app.models.auto_onboarding_action_result import AutoOnboardingActionResult
 from app.models.auto_onboarding_decision import AutoOnboardingDecision
@@ -15,6 +16,7 @@ from app.models.city import City
 from app.models.city_university import CityUniversity
 from app.models.event import Event
 from app.models.event_category import EventCategory
+from app.models.event_page_check import EventPageCheck
 from app.models.event_provenance import EventProvenance
 from app.models.external_identity import ExternalIdentity, OAuthLoginState
 from app.models.extraction_error import ExtractionError
@@ -44,6 +46,7 @@ from app.models.website import Website
 __all__ = [
     "AiLabelBatch",
     "AiLabelEvaluation",
+    "AllDayCheckUse",
     "CityUniversity",
     "AuditLog",
     "BulkImportItem",
@@ -58,6 +61,7 @@ __all__ = [
     "City",
     "Event",
     "EventCategory",
+    "EventPageCheck",
     "EventProvenance",
     "ExternalIdentity",
     "OAuthLoginState",

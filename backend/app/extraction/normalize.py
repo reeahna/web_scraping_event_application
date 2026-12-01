@@ -19,6 +19,7 @@ from zoneinfo import ZoneInfo
 
 from app.core.timezones import is_unset_zone, resolve_zone_name
 from app.extraction.date_ranges import parse_date_range
+from app.extraction.locations import has_venue
 from app.extraction.sanitize import strip_to_text
 from app.extraction.transform import apply_transformations, parse_date_value, parse_time_value
 from app.extraction.types import EventCandidate
@@ -26,9 +27,17 @@ from app.schemas.extraction import SiteConfiguration, TransformationRuleConfig
 
 # In transformation_history when the source marks the event as all-day.
 ALL_DAY_MARKER = "all_day"
+# The source flags the event all-day, but the site's configuration says a
+# date with no time means "time not announced" (see
+# SiteConfiguration.date_only_means_time_tbd). The event reads "Time TBD".
+TIME_TBD_MARKER = "all_day_flag_means_time_tbd"
 # In transformation_history when the source states the event has no end (a
 # feed field present and empty), as opposed to the end simply not being read.
 END_ABSENT_MARKER = "end:absent_in_source"
+# In transformation_history when the venue (and address) came from the
+# source's administrator-set home venue rather than from the event itself.
+HOME_VENUE_MARKER = "venue:source_home_venue"
+HOME_VENUE_SOURCE_PATH = "source:home_venue"
 
 _ISO_DATETIME_SPLIT_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})T(.*)$")
 
@@ -123,6 +132,39 @@ def _localize_time(
         return day, moment
     local = datetime.combine(day, moment).astimezone(zone)
     return local.date(), local.time().replace(tzinfo=None)
+
+
+_ALL_DAY_TEXT_RE = re.compile(r"^\s*all[\s-]?day\s*$", re.IGNORECASE)
+_DAY_END_TIMES = (time(23, 59), time(23, 59, 59))
+
+
+def _says_all_day(
+    flag: object,
+    start_time: time | None,
+    end_time: time | None,
+    start_date: date | None,
+    end_date: date | None,
+) -> bool:
+    """True when the source itself says the event lasts the whole day.
+
+    A boolean flag (iCalendar VALUE=DATE, a platform's `is_all_day`) is the
+    source's word and is taken as given. A text value ("All day", the display
+    string some library calendars send next to 00:00 and 23:59) counts only
+    when the clock times agree with it: no time, or a start at midnight that
+    ends at midnight or 11:59 PM on the same day. A time range on its own is
+    never enough, so a real 12:00 AM to 11:59 PM listing with no all-day
+    wording, a midnight start, or a 10 PM to 2 AM event keeps its times."""
+    if flag is True:
+        return True
+    if not isinstance(flag, str) or not _ALL_DAY_TEXT_RE.match(flag):
+        return False
+    if start_time is None:
+        return end_time is None
+    if start_time != time(0):
+        return False
+    if end_date is not None and start_date is not None and end_date != start_date:
+        return False
+    return end_time is None or end_time == time(0) or end_time in _DAY_END_TIMES
 
 
 def _split_iso_datetime(value: object) -> tuple[object | None, str | None]:
@@ -295,7 +337,15 @@ def normalize_candidate(
             history.append("end_time:converted_to_event_timezone")
         end_time = end_time.replace(tzinfo=None) if end_time else None
 
-    if raw.get("all_day") is True and start_date is not None:
+    says_all_day = start_date is not None and _says_all_day(
+        raw.get("all_day"), start_time, end_time, start_date, end_date
+    )
+    if says_all_day and config.date_only_means_time_tbd and raw.get("all_day") is True:
+        # Only the bare flag (a date with no time) is reread as "time not
+        # announced". Explicit "All day" wording from the source still counts.
+        start_time = end_time = None
+        history.append(TIME_TBD_MARKER)
+    elif says_all_day:
         # An all-day event has no clock time; a re-scrape clears a stale one
         # (see app.repositories.event.update_event).
         start_time = end_time = None
@@ -303,29 +353,79 @@ def normalize_candidate(
     if raw.get("end_absent") is True and end_date is None and end_time is None:
         history.append(END_ABSENT_MARKER)
 
+    if config.home_venue_name and not has_venue({"venue": venue}):
+        # A source-level default, used only when the event names no venue.
+        # Its address goes with it only when the event has none of its own.
+        venue = config.home_venue_name
+        paths = {**paths, "venue": HOME_VENUE_SOURCE_PATH}
+        if not address and config.home_venue_address:
+            address = config.home_venue_address
+            paths["address"] = HOME_VENUE_SOURCE_PATH
+        history.append(HOME_VENUE_MARKER)
+
     latitude = _parse_coordinate(raw.get("latitude"), warnings, "latitude")
     longitude = _parse_coordinate(raw.get("longitude"), warnings, "longitude")
 
     return dataclasses.replace(
         candidate,
-        title=title,
-        canonical_url=canonical_url,
-        description=description,
+        title=_fit_text(title, TITLE_MAX, warnings, "title"),
+        canonical_url=_without_nul(canonical_url),
+        description=_without_nul(description),
         start_date=start_date,
         start_time=start_time,
         end_date=end_date,
         end_time=end_time,
         timezone=timezone,
-        venue=venue,
-        address=address,
-        image_url=image_url,
+        venue=_fit_text(venue, VENUE_MAX, warnings, "venue"),
+        address=_fit_text(address, ADDRESS_MAX, warnings, "address"),
+        image_url=_fit_url(image_url, URL_MAX, warnings),
         latitude=latitude,
         longitude=longitude,
-        source_category=source_category,
-        external_source_id=external_source_id,
+        source_category=_fit_text(source_category, SOURCE_CATEGORY_MAX, warnings,
+                                  "source category"),
+        external_source_id=_without_nul(external_source_id),
+        field_source_paths=paths,
         transformation_history=tuple(history),
         warnings=tuple(warnings),
     )
+
+
+# The longest text each stored event column holds (app.models.event.Event).
+# PostgreSQL refuses a longer value, and one such event used to fail the whole
+# import; SQLite stored it regardless. An over-long canonical_url or source ID
+# is left as it is: shortening it would change the event's identity, and the
+# validator rejects that one event instead.
+TITLE_MAX = 500
+VENUE_MAX = 500
+ADDRESS_MAX = 1000
+SOURCE_CATEGORY_MAX = 255
+URL_MAX = 2000
+EXTERNAL_ID_MAX = 255
+
+
+def _without_nul(value: str | None) -> str | None:
+    """A NUL byte is never meaningful in event text, and PostgreSQL text
+    columns cannot hold one."""
+    if value is None:
+        return None
+    return value.replace("\x00", "") or None
+
+
+def _fit_text(value: str | None, limit: int, warnings: list[str], label: str) -> str | None:
+    value = _without_nul(value)
+    if value is None or len(value) <= limit:
+        return value
+    warnings.append(f"{label} was {len(value)} characters; shortened to {limit}")
+    return value[: limit - 3].rstrip() + "..."
+
+
+def _fit_url(value: str | None, limit: int, warnings: list[str]) -> str | None:
+    """An image link cut short would point nowhere, so an over-long one is dropped."""
+    value = _without_nul(value)
+    if value is None or len(value) <= limit:
+        return value
+    warnings.append(f"image link was {len(value)} characters; left out")
+    return None
 
 
 def _parse_coordinate(value: object, warnings: list[str], label: str) -> float | None:

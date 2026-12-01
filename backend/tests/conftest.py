@@ -101,6 +101,16 @@ def client():
         yield c
 
 
+@pytest.fixture
+def live_server():
+    """The app on a real local port, for the tests that drive a browser
+    (tests/browser_support.py). Yields its base URL."""
+    from tests.browser_support import running_server
+
+    with running_server(fastapi_app) as url:
+        yield url
+
+
 def _assign_role(db_session, user: User, role_name: str) -> None:
     role = db_session.query(Role).filter(Role.name == role_name).one()
     db_session.add(UserRole(user_id=user.id, role_id=role.id))
@@ -202,6 +212,30 @@ def make_event(db_session):
         return event
 
     return _make_event
+
+
+@pytest.fixture
+def publish_upcoming(db_session, make_website, make_event):
+    """Give a town one upcoming public event. The home page lists only towns
+    with something coming up, so a test about the chooser needs one."""
+
+    def _publish(city: City) -> Event:
+        from datetime import timedelta
+
+        from app.repositories.public_events import current_public_date
+
+        website = make_website(city, name=f"{city.name} Source")
+        website.is_active = True
+        website.active_configuration_version = 1
+        db_session.commit()
+        return make_event(
+            city,
+            website=website,
+            canonical_url=f"https://example.org/{city.slug}",
+            start_date=current_public_date() + timedelta(days=3),
+        )
+
+    return _publish
 
 
 @pytest.fixture

@@ -20,7 +20,8 @@ UNSUPPORTED = "unsupported"
 FAILING = "failing"
 # The site refuses our requests (403 or a bot wall). Kept apart from
 # UNSUPPORTED so an administrator can later decide whether a paid scraping
-# service is worth it for these sources. Only ever set by hand.
+# service is worth it for these sources. Set by hand, or by bulk onboarding
+# when the pre-flight fetch of a new source is refused.
 BLOCKED = "blocked"
 ARCHIVED = "archived"
 
@@ -56,6 +57,8 @@ ALLOWED_TRANSITIONS: dict[str, frozenset[str]] = {
     UNSUPPORTED: frozenset({DRAFT, NEEDS_REVIEW, BLOCKED, ARCHIVED}),
     BLOCKED: frozenset({DRAFT, NEEDS_REVIEW, ARCHIVED}),
     FAILING: frozenset({ACTIVE, INACTIVE, BLOCKED, ARCHIVED}),
+    # Leaving ARCHIVED is not a lifecycle move: an administrator restores the
+    # website explicitly (app.services.websites.restore_website).
     ARCHIVED: frozenset(),
 }
 

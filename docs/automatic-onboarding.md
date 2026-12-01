@@ -4,6 +4,10 @@ Onboarding takes a source URL to a running, approved extraction configuration.
 Every step is deterministic and auditable; full automation is policy-gated and
 conservative by default.
 
+For the step-by-step process of adding a new college town (research, approval
+packages, deployment gate, schedules and first-run checks), see
+`docs/town-onboarding.md`.
+
 ## Pipeline
 
 1. **Detect** — fetch the listing and run `PatternRegistry` detection (no
@@ -42,6 +46,17 @@ quality, warning counts, and stricter bars for generic HTML.
 A persisted queue (`onboarding_jobs`) accepts many URLs; the scheduler process
 drains it. Existing-website matching prefers non-archived matches; duplicates
 are prevented.
+
+Each job first fetches the page once (the pre-flight fetch). If that fetch is
+refused by edge protection or answers with an HTTP error or a connection
+failure, the source still gets a Website so it shows in Admin > Websites: a
+blocked source is moved to Blocked, any other failure stays in Draft. It stays
+inactive and unscheduled and is never configured, approved or activated. The
+job keeps the exact reason (for example `HTTP 405` or
+`edge_protection:http_403`), and the Website page shows it with a link to the
+job. Submitting or retrying the same URL later reuses that Website rather than
+creating another. A URL refused by the SSRF check (a private address or a host
+that does not resolve) is not a source, so no Website is created for it.
 
 ## Re-onboarding after failure
 

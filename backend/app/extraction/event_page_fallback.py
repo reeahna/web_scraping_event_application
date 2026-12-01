@@ -19,9 +19,16 @@ LiveWhale calendars state an event's venue in their own detail block
 names only the online stream for a hybrid event; that block is read third,
 on pages LiveWhale generated.
 
+Localist calendars leave `location` out of an occurrence's JSON-LD when the
+event names no place and gives only a free-text location ("Clayton University
+Center flag pole, Asa Packer campus"); the page still shows that text in its
+"About this Event" block (`.em-about_location__address`), which is read
+fourth, on pages Localist generated.
+
 Time, for an event whose listing gives a bare 12:00 AM with no offset, or
-only a date when the page is fetched for a description or venue anyway (and
-is not marked all-day):
+only a date when the page is fetched for a description or venue anyway, or
+only a date on a site whose event pages always state the time (Eventbrite: its
+city listings give `startDate` as a bare date), and is not marked all-day:
 1. the JSON-LD Event's `startDate`/`endDate`, then
 2. the page's `og:start_time` / `og:end_time`.
 Only a value with a clock time on the same local day as the listing's date
@@ -33,6 +40,12 @@ Bounded and conservative:
   carrying a placeholder like "TBA") are looked up, and URLs the caller already
   has that field for are skipped, so repeated runs spend the budget on events
   that still need it;
+* a candidate the caller's `skip` says will be left out of the run anyway (an
+  event outside the source's town) is never looked up, so it costs no budget;
+* a page read recently that named no venue (`recently_checked_venue_urls`,
+  kept for about a week by the caller) is not fetched again for its venue,
+  so the budget moves on to pages not yet read instead of re-reading the
+  same first pages every day; a failed or blocked fetch is not remembered;
 * at most `max_fetches` distinct pages per run, through the same FetchStrategy
   (SSRF/redirect/byte protections) as the listing; one fetch serves both fields;
 * a meta description shared by several different pages, or identical to the
@@ -42,7 +55,11 @@ Bounded and conservative:
   free text.
 
 A failed or empty lookup leaves the candidate untouched apart from a warning;
-it never blocks the event.
+it never blocks the event. The run's warnings count pages that were read
+but named no venue apart from fetches that failed or were blocked.
+
+JSON-LD is parsed leniently: a raw line break inside a string (common in
+hand-edited `description` fields) doesn't make the whole block unreadable.
 """
 
 from __future__ import annotations
@@ -51,6 +68,7 @@ import dataclasses
 import json
 import re
 from collections import Counter
+from collections.abc import Callable
 from datetime import date, datetime
 from typing import Any
 from urllib.parse import urljoin, urlsplit
@@ -131,7 +149,7 @@ def _page_event(soup: BeautifulSoup, page_url: str) -> dict[str, Any] | None:
         if not text or not text.strip():
             continue
         try:
-            data = json.loads(text)
+            data = json.loads(text, strict=False)
         except json.JSONDecodeError:
             continue
         events.extend(node for node in _flatten(data) if _is_event(node))
@@ -213,7 +231,11 @@ def _venue(
             venue = None
         if venue is not None:
             return PageVenue(venue, address, "detail:jsonld.location")
-    found = _microdata_venue(soup, title) or _livewhale_venue(soup, title)
+    found = (
+        _microdata_venue(soup, title)
+        or _livewhale_venue(soup, title)
+        or _localist_venue(soup, title)
+    )
     if found is None and event is not None:
         venue, address = venue_from_location(event.get("location"))
         if address is not None:
@@ -244,6 +266,25 @@ def _livewhale_venue(soup: BeautifulSoup, title: str | None) -> PageVenue | None
         return None
     venue = clean_venue(items[0].get_text(" "), title)
     return PageVenue(venue, None, "detail:livewhale.event_detail_meta") if venue else None
+
+
+def _is_localist(soup: BeautifulSoup) -> bool:
+    if soup.find("meta", attrs={"name": "localist-page"}) is not None:
+        return True
+    tag = soup.find("meta", attrs={"name": "application-name"})
+    return tag is not None and str(tag.get("content", "")).lower().startswith("localist")
+
+
+def _localist_venue(soup: BeautifulSoup, title: str | None) -> PageVenue | None:
+    """The location line of a Localist event page's "About this Event" block.
+    Trusted only when the page shows exactly one."""
+    if not _is_localist(soup):
+        return None
+    lines = soup.select(".em-about_location .em-about_location__address")
+    if len(lines) != 1:
+        return None
+    venue = clean_venue(lines[0].get_text(" "), title)
+    return PageVenue(venue, None, "detail:localist.about_location") if venue else None
 
 
 def venue_from_page(html: str, page_url: str, title: str | None = None) -> PageVenue | None:
@@ -363,6 +404,20 @@ def _same_occurrence(raw: dict[str, Any], page_time: PageTime, zone: ZoneInfo | 
     return True
 
 
+def _end_open_for(raw: dict[str, Any], page_end: str, zone: ZoneInfo | None) -> bool:
+    """The listing gives no end, or only the end's date (Eventbrite: "endDate":
+    "2026-11-24") and the page's end falls on that same day."""
+    listed = raw.get("end_datetime")
+    if not listed:
+        return True
+    if not isinstance(listed, str) or not _DATE_ONLY_RE.match(listed):
+        return False
+    try:
+        return _local_day(page_end, zone) == date.fromisoformat(listed.strip())
+    except ValueError:
+        return False
+
+
 @dataclasses.dataclass(frozen=True)
 class _PageFindings:
     description: tuple[str, str] | None
@@ -384,6 +439,29 @@ def _lookup_url(candidate: EventCandidate) -> tuple[str | None, str | None]:
 
 
 
+# Sites whose listings give only a date while every event page states its
+# start time in JSON-LD. Eventbrite's city pages ("/d/in--bloomington/all-
+# events/") are the case in point, on any of its country domains.
+#
+# Architectural trade-off: backend/CLAUDE.md asks for site behaviour to be data
+# in SiteConfiguration, not hostname checks. This table is a deliberate
+# exception. Eventbrite's listing format is the same for every town, so the
+# rule belongs to the publisher, not to one source; a per-source setting would
+# have to be switched on by hand for each existing and future Eventbrite
+# source (a production configuration change) and would be missed on new ones.
+# The table only widens which pages the existing, bounded time lookup may read;
+# it never changes how a page is parsed. If more publishers need this, move it
+# to a SiteConfiguration field (defaulting from this table) instead of growing
+# it. See docs/extraction-patterns.md.
+_PAGE_TIMED_HOSTS = re.compile(r"(^|\.)eventbrite\.[a-z]{2,3}(\.[a-z]{2})?$")
+
+
+def page_states_time(page_url: str) -> bool:
+    """True for an event page on a site known to state its start time."""
+    host = (urlsplit(page_url).hostname or "").lower()
+    return bool(_PAGE_TIMED_HOSTS.search(host))
+
+
 def _needs(
     candidate: EventCandidate,
     page: str,
@@ -391,6 +469,7 @@ def _needs(
     known_described_urls: frozenset[str],
     known_venue_urls: frozenset[str],
     known_timed_urls: frozenset[str] = frozenset(),
+    recently_checked_venue_urls: frozenset[str] = frozenset(),
 ) -> tuple[bool, bool, bool]:
     """(needs a description, needs a venue, needs a time) for this page."""
 
@@ -398,14 +477,23 @@ def _needs(
         return canonical_url in urls or page in urls
 
     wants_description = not has_description(candidate.raw) and not known(known_described_urls)
-    wants_venue = not has_venue(candidate.raw) and not known(known_venue_urls)
+    wants_venue = (
+        not has_venue(candidate.raw)
+        and not known(known_venue_urls)
+        and not known(recently_checked_venue_urls)
+    )
     gap = time_gap(candidate.raw)
     # A placeholder midnight is worth a page of its own. A date-only listing
     # is often a genuinely date-only event, so its page is only read for a
-    # time when it is being fetched for a description or venue anyway: a
+    # time when it is being fetched for a description or venue anyway, or
+    # when the page is on a site whose event pages always state the time: a
     # source that never gives times doesn't spend the budget every run.
     wants_time = not known(known_timed_urls) and (
-        gap == "placeholder" or (gap == "date_only" and (wants_description or wants_venue))
+        gap == "placeholder"
+        or (
+            gap == "date_only"
+            and (wants_description or wants_venue or page_states_time(page))
+        )
     )
     return wants_description, wants_venue, wants_time
 
@@ -419,13 +507,21 @@ async def fill_from_event_pages(
     known_described_urls: frozenset[str] = frozenset(),
     known_venue_urls: frozenset[str] = frozenset(),
     known_timed_urls: frozenset[str] = frozenset(),
+    recently_checked_venue_urls: frozenset[str] = frozenset(),
+    checked_without_venue: set[str] | None = None,
     timezone: str | None = None,
     max_fetches: int = DEFAULT_MAX_FETCHES,
+    skip: Callable[[EventCandidate], bool] | None = None,
 ) -> tuple[list[EventCandidate], list[str]]:
     """Returns the candidates (those that gained a description, venue or time
     replaced, the rest unchanged, order kept) and run-level warnings.
     `timezone` is the events' zone, used to check that a page's time falls
-    on the listing's own day."""
+    on the listing's own day. `skip` marks candidates the run will leave out
+    anyway (outside the source's town): their pages are never fetched.
+    `recently_checked_venue_urls` are pages read recently without a venue,
+    not fetched again for one; each page read successfully this run that
+    still gave a wanted venue nothing is added to `checked_without_venue`
+    (its canonical URL when the event has one), for the caller to remember."""
     zone = _zone(timezone)
     site_boilerplate: str | None = None
     if listing_html:
@@ -433,6 +529,10 @@ async def fill_from_event_pages(
 
     found: dict[str, _PageFindings | None] = {}
     skipped = 0
+    left_out = 0
+    remembered = 0
+    failed = 0
+    blocked = 0
     for candidate in candidates:
         if max_fetches <= 0:
             break
@@ -443,14 +543,30 @@ async def fill_from_event_pages(
             _needs(
                 candidate, page, canonical_url,
                 known_described_urls, known_venue_urls, known_timed_urls,
+                recently_checked_venue_urls,
             )
         ):
+            if any(
+                _needs(
+                    candidate, page, canonical_url,
+                    known_described_urls, known_venue_urls, known_timed_urls,
+                )
+            ):
+                remembered += 1
+            continue
+        if skip is not None and skip(candidate):
+            left_out += 1
             continue
         if len(found) >= max_fetches:
             skipped += 1
             continue
         response = await fetch.fetch(FetchRequest(url=page), fetch_config)
-        if response.blocked_reason is not None or response.status_code != 200:
+        if response.blocked_reason is not None:
+            blocked += 1
+            found[page] = None
+            continue
+        if response.status_code != 200:
+            failed += 1
             found[page] = None
             continue
         title = candidate.raw.get("title")
@@ -473,6 +589,7 @@ async def fill_from_event_pages(
     )
 
     described = venued = timed = 0
+    no_venue_pages: set[str] = set()
     result: list[EventCandidate] = []
     for candidate in candidates:
         page, canonical_url = _lookup_url(candidate)
@@ -483,6 +600,7 @@ async def fill_from_event_pages(
         wants_description, wants_venue, wants_time = _needs(
             candidate, page, canonical_url,
             known_described_urls, known_venue_urls, known_timed_urls,
+            recently_checked_venue_urls,
         )
         raw = dict(candidate.raw)
         paths = dict(candidate.field_source_paths)
@@ -507,6 +625,10 @@ async def fill_from_event_pages(
                 paths["address"] = page_venue.source
                 changed = True
             venued += changed
+        if wants_venue and (findings.venue is None or findings.venue.venue is None):
+            no_venue_pages.add(page)
+            if checked_without_venue is not None:
+                checked_without_venue.add(canonical_url or page)
         if (
             wants_time
             and findings.time is not None
@@ -514,7 +636,7 @@ async def fill_from_event_pages(
         ):
             raw["start_datetime"] = findings.time.start
             paths["start_datetime"] = findings.time.source
-            if findings.time.end is not None and not raw.get("end_datetime"):
+            if findings.time.end is not None and _end_open_for(raw, findings.time.end, zone):
                 raw["end_datetime"] = findings.time.end
                 paths["end_datetime"] = findings.time.source.replace("startDate", "endDate")
                 if paths["end_datetime"].endswith("og:start_time"):
@@ -530,6 +652,16 @@ async def fill_from_event_pages(
         warnings.append(f"venue_lookup:{venued}_filled_of_{len(found)}_pages")
         if timed:
             warnings.append(f"time_lookup:{timed}_filled_of_{len(found)}_pages")
+        if no_venue_pages:
+            warnings.append(f"venue_lookup_page_names_no_venue:{len(no_venue_pages)}_pages")
+        if failed:
+            warnings.append(f"event_page_lookup_fetch_failed:{failed}_pages")
+        if blocked:
+            warnings.append(f"event_page_lookup_fetch_blocked:{blocked}_pages")
+    if remembered:
+        warnings.append(f"venue_lookup_recently_checked:{remembered}_events_skipped")
+    if left_out:
+        warnings.append(f"event_page_lookup_skipped_out_of_town:{left_out}")
     if skipped:
         warnings.append(f"event_page_lookup_budget_reached:{skipped}_events_not_looked_up")
     return result, warnings

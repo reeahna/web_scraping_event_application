@@ -1,0 +1,117 @@
+{% extends "admin_base.html" %}
+
+{% block title %}All-day backfill{% endblock %}
+
+{% macro by_source(counter) %}
+{% if counter %}
+<table>
+  <thead><tr><th>Source</th><th>Events</th></tr></thead>
+  <tbody>
+    {% for source, n in counter.most_common() %}
+    <tr><td>{{ source }}</td><td>{{ n }}</td></tr>
+    {% endfor %}
+  </tbody>
+</table>
+{% else %}
+<p>None.</p>
+{% endif %}
+{% endmacro %}
+
+{% block admin_content %}
+<p><a href="/admin/events">&laquo; Back to events</a></p>
+<h1>Mark stored all-day events</h1>
+<p class="audit-meta">Sets "All day" on stored events whose latest extraction says the source flags them all-day. Only that flag changes: times, categories, visibility, overrides and history stay as they are.</p>
+
+<table>
+  <tbody>
+    <tr><th>Mode</th><td>{% if report.applied %}Applied{% else %}Preview only, nothing changed{% endif %}</td></tr>
+    <tr><th>{% if report.applied %}Marked all-day{% else %}Would mark all-day{% endif %}</th><td>{{ report.total_to_mark }}</td></tr>
+    <tr><th>Already all-day</th><td>{{ report.already_all_day }}</td></tr>
+    <tr><th>Flagged all-day by a source set to "time not announced" (stay "Time TBD")</th><td>{{ report.time_tbd_sources.values() | sum }}</td></tr>
+    <tr><th>Date only, no all-day signal (stay "Time TBD")</th><td>{{ report.date_only_unmarked.values() | sum }}</td></tr>
+    <tr><th>Stored as 12:00 AM to 11:59 PM (left for the next import)</th><td>{{ report.full_day_span.values() | sum }}</td></tr>
+    <tr><th>Flagged all-day but holding a clock time (left unchanged)</th><td>{{ report.marker_with_time | length }}</td></tr>
+  </tbody>
+</table>
+
+<h2>Apply to a reviewed list of event ids</h2>
+<p class="audit-meta">Only the ids pasted here are ever marked. Each one is checked again immediately before it changes, and it is skipped (with the reason) if it is archived, already all-day, now has a time, is no longer flagged all-day by its latest extraction, comes from a source set to "time not announced", or had its details changed after the review time below. An event with no recorded change date is marked only if nothing has been written to it since the review time. Apply uses only the ids and review time saved by your Check, within an hour, once.</p>
+
+{% if error %}<p class="form-error" role="alert">{{ error }}</p>{% endif %}
+
+{% if id_report %}
+<table>
+  <tbody>
+    <tr><th>Mode</th><td>{% if id_report.applied %}Applied{% else %}Checked only, nothing changed{% endif %}</td></tr>
+    <tr><th>Reviewed at</th><td>{{ id_report.reviewed_at.isoformat() }}</td></tr>
+    <tr><th>Ids listed</th><td>{{ id_report.requested }}</td></tr>
+    <tr><th>{% if id_report.applied %}Marked all-day{% else %}Would mark all-day{% endif %}</th><td>{{ id_report.changed_ids | length }}</td></tr>
+    <tr><th>Skipped</th><td>{{ id_report.skipped | length }}</td></tr>
+  </tbody>
+</table>
+{% if id_report.skipped %}
+<h3>Skipped, with reasons</h3>
+<table>
+  <thead><tr><th>Event</th><th>Reason</th></tr></thead>
+  <tbody>
+    {% for event_id, reason in id_report.skipped %}
+    <tr><td><a href="/admin/events/{{ event_id }}">#{{ event_id }}</a></td><td>{{ reason }}</td></tr>
+    {% endfor %}
+  </tbody>
+</table>
+{% endif %}
+{% if id_report.changed_ids %}
+<details>
+  <summary>{% if id_report.applied %}Marked{% else %}Would mark{% endif %}: {{ id_report.changed_ids | length }} event ids</summary>
+  <p class="audit-meta">{% for id in id_report.changed_ids %}<a href="/admin/events/{{ id }}">#{{ id }}</a>{% if not loop.last %}, {% endif %}{% endfor %}</p>
+</details>
+{% endif %}
+{% if not id_report.applied and id_report.changed_ids and check_id %}
+<form method="post" action="/admin/events/all-day-backfill" class="inline-form"
+      data-confirm="Mark {{ id_report.changed_ids | length }} listed event(s) as all-day? Ids that no longer qualify are skipped.">
+  <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
+  <input type="hidden" name="mode" value="apply" />
+  <input type="hidden" name="check_id" value="{{ check_id }}" />
+  <button type="submit" class="wf-secondary">Apply to these {{ id_report.changed_ids | length }} events (Super Administrators)</button>
+</form>
+{% endif %}
+{% endif %}
+
+{% if not id_report or id_report.applied %}
+<form method="post" action="/admin/events/all-day-backfill">
+  <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
+  <input type="hidden" name="mode" value="check" />
+  <label>Reviewed at (UTC; ids whose details changed after this are skipped)
+    <input type="text" name="reviewed_at" value="{{ reviewed_at }}" required />
+  </label>
+  <label>Event ids (commas, spaces or one per line)
+    <textarea name="event_ids" rows="6">{{ event_ids_text if not (id_report and id_report.applied) else '' }}</textarea>
+  </label>
+  <button type="submit">Check these ids</button>
+</form>
+{% endif %}
+
+<h2>{% if report.applied %}Marked{% else %}Would mark{% endif %}, by source</h2>
+{{ by_source(report.to_mark) }}
+{% if report.marked_ids %}
+<details>
+  <summary>All {{ report.marked_ids | length }} candidate event ids</summary>
+  <p class="audit-meta">{{ report.marked_ids | join(", ") }}</p>
+</details>
+{% endif %}
+
+<h2>Flagged all-day, but the source is set to "time not announced"</h2>
+<p class="audit-meta">The source's configuration says a date with no time means the start time is not announced yet (athletics "TBA" games), so these stay "Time TBD".</p>
+{{ by_source(report.time_tbd_sources) }}
+
+<h2>Left as "Time TBD", by source</h2>
+<p class="audit-meta">These have a date but no time, and nothing in their history says the source calls them all-day, so the time may simply be unknown.</p>
+{{ by_source(report.date_only_unmarked) }}
+
+<h2>Stored as 12:00 AM to 11:59 PM, by source</h2>
+<p class="audit-meta">A time range alone is not treated as all-day. The next import reads the source's own wording (such as "All day") and decides.</p>
+{{ by_source(report.full_day_span) }}
+{% if report.full_day_span_ids %}
+<p class="audit-meta">Events: {% for id in report.full_day_span_ids %}<a href="/admin/events/{{ id }}">#{{ id }}</a>{% if not loop.last %}, {% endif %}{% endfor %}</p>
+{% endif %}
+{% endblock %}

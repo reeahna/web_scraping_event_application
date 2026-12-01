@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
@@ -46,6 +47,10 @@ from app.extraction.browser import (
 from app.extraction.dedup import dedupe_within_run
 from app.extraction.detail_pages import enrich_with_detail_pages
 from app.extraction.detection import run_detection as detect_patterns
+from app.extraction.diagnostics import (
+    describe_zero_event_response,
+    log_zero_event_diagnostics,
+)
 from app.extraction.event_page_fallback import fill_from_event_pages
 from app.extraction.feed_links import feed_links
 from app.extraction.fetch import (
@@ -81,6 +86,7 @@ from app.repositories.event import (
     find_existing_event_for_candidate,
     update_event,
 )
+from app.repositories.event_page_checks import recent_no_venue_urls, record_no_venue_pages
 from app.repositories.event_provenance import create_event_provenance
 from app.repositories.extraction_run import create_extraction_run
 from app.repositories.unsupported_site_report import (
@@ -259,6 +265,30 @@ async def follow_advertised_feed(
     return None
 
 
+def _home_town_filter_applies(config: SiteConfiguration) -> bool:
+    """The home-town check runs where no admin-set geographic filter already
+    says what the source covers."""
+    return get_settings().home_town_filter_enabled and not (
+        config.geographic_filters and config.geographic_filters.has_any_rule()
+    )
+
+
+def _left_out_of_town(
+    config: SiteConfiguration, website: Website
+) -> Callable[[EventCandidate], bool]:
+    """The same geographic and home-town decisions the import acts on after
+    extraction, asked before an event page is fetched, so the page-lookup
+    budget is spent only on events the run will keep."""
+    home_town = _home_town_filter_applies(config)
+
+    def excluded(candidate: EventCandidate) -> bool:
+        if geo_should_drop(candidate):
+            return True
+        return home_town and candidate_outside_home_town(candidate, website.city)
+
+    return excluded
+
+
 def _fallback_timezone(website: Website) -> str | None:
     if website.timezone_override:
         return website.timezone_override
@@ -279,6 +309,22 @@ def _response_metadata(response: FetchResponse) -> dict:
         # Token-free browser-pagination diagnostics (pages, total, stop reason,
         # per-page rows) for the run detail view.
         metadata["pagination"] = response.pagination
+    return metadata
+
+
+def _run_response_metadata(
+    website: Website, config: SiteConfiguration, outcome: _PipelineOutcome, *, run_type: str
+) -> dict | None:
+    """The last response's metadata, plus, when the run read no events, a
+    sanitized description of what the source sent (app.extraction.diagnostics)
+    so the run shows whether it was blocked, empty or a different page."""
+    if outcome.last_response is None:
+        return None
+    metadata = _response_metadata(outcome.last_response)
+    if not outcome.outcomes:
+        diagnostics = describe_zero_event_response(outcome.last_response, config)
+        metadata["zero_event_diagnostics"] = diagnostics
+        log_zero_event_diagnostics(website.id, run_type, diagnostics)
     return metadata
 
 
@@ -544,6 +590,8 @@ class _PipelineOutcome:
     first_response: FetchResponse | None
     last_response: FetchResponse | None
     response_hash_by_page: dict[str, str]
+    # Event pages read this run that named no venue an event still needed.
+    pages_without_venue: frozenset[str] = frozenset()
 
 
 def _total_from_response(response: FetchResponse, total_path: str | None) -> int | None:
@@ -782,11 +830,17 @@ async def _execute_pipeline(
     described_urls: frozenset[str] | None = None,
     venue_urls: frozenset[str] = frozenset(),
     timed_urls: frozenset[str] = frozenset(),
+    recently_checked_venue_urls: frozenset[str] = frozenset(),
+    lookup_excluded: Callable[[EventCandidate], bool] | None = None,
 ) -> _PipelineOutcome:
     """`described_urls` turns on the detail-page lookup for events whose
     listing has no description or no venue, skipping URLs already stored with a
     description (`described_urls`) or a venue (`venue_urls`). Left None
-    (preview), no extra pages are fetched."""
+    (preview), no extra pages are fetched. `lookup_excluded` is asked about
+    each listing (normalized and geography-annotated, as the run will see it)
+    before its page is fetched: a listing the run will drop costs no fetch.
+    `recently_checked_venue_urls` are pages read recently without a venue,
+    not fetched again for one."""
     registration = REGISTRY.get(pattern_name)
     pattern = registration.extractor
     # Patterns that turn a source's UTC instants into local times read
@@ -800,6 +854,7 @@ async def _execute_pipeline(
     warnings: list[str] = []
     all_candidates: list[EventCandidate] = []
     response_hash_by_page: dict[str, str] = {}
+    pages_without_venue: set[str] = set()
 
     # A captured request recipe drives the request when present; otherwise the
     # legacy endpoint/fetch config does. Both feed the same normalize/validate
@@ -837,6 +892,15 @@ async def _execute_pipeline(
                 all_candidates, _detail_fetch_strategy(config, fetch), config
             )
         if described_urls is not None:
+            skip = None
+            if lookup_excluded is not None:
+                def skip(raw: EventCandidate) -> bool:
+                    normalized = normalize_candidate(
+                        raw, config, fallback_timezone=config.timezone or fallback_timezone
+                    )
+                    return lookup_excluded(
+                        annotate_candidate_geography(normalized, config.geographic_filters)
+                    )
             all_candidates, lookup_warnings = await fill_from_event_pages(
                 all_candidates,
                 _detail_fetch_strategy(config, fetch),
@@ -845,7 +909,10 @@ async def _execute_pipeline(
                 known_described_urls=described_urls,
                 known_venue_urls=venue_urls,
                 known_timed_urls=timed_urls,
+                recently_checked_venue_urls=recently_checked_venue_urls,
+                checked_without_venue=pages_without_venue,
                 timezone=config.timezone,
+                skip=skip,
             )
             warnings.extend(lookup_warnings)
 
@@ -875,6 +942,7 @@ async def _execute_pipeline(
         first_response=first_response,
         last_response=response,
         response_hash_by_page=response_hash_by_page,
+        pages_without_venue=frozenset(pages_without_venue),
     )
 
 
@@ -1105,9 +1173,7 @@ async def preview_extraction_detailed(
         events_rejected=len(rejected),
         warnings=warnings,
         error_summary="; ".join(errors[:5]) or None,
-        response_metadata=_response_metadata(outcome.last_response)
-        if outcome.last_response
-        else None,
+        response_metadata=_run_response_metadata(website, config, outcome, run_type="preview"),
         started_at=started_at,
         completed_at=completed_at,
         correlation_id=correlation_id,
@@ -1234,6 +1300,8 @@ async def run_extraction(
         described_urls=described_event_urls(db, website.id),
         venue_urls=event_urls_with_venue(db, website.id),
         timed_urls=event_urls_with_time(db, website.id),
+        recently_checked_venue_urls=recent_no_venue_urls(db, website.id),
+        lookup_excluded=_left_out_of_town(config, website),
     )
     completed_at = datetime.now(UTC)
 
@@ -1266,10 +1334,7 @@ async def run_extraction(
     # it). Only where no admin-set geographic filter already says what the
     # source covers. Copies imported before this check are taken down too.
     out_of_town = []
-    if (
-        get_settings().home_town_filter_enabled
-        and not (config.geographic_filters and config.geographic_filters.has_any_rule())
-    ):
+    if _home_town_filter_applies(config):
         out_of_town = [c for c in valid if candidate_outside_home_town(c, website.city)]
     if out_of_town:
         warnings.append(f"outside_home_town_excluded:{len(out_of_town)}")
@@ -1326,9 +1391,7 @@ async def run_extraction(
         events_rejected=len(rejected),
         warnings=warnings,
         error_summary="; ".join(errors[:5]) or None,
-        response_metadata=_response_metadata(outcome.last_response)
-        if outcome.last_response
-        else None,
+        response_metadata=_run_response_metadata(website, config, outcome, run_type="import"),
         started_at=started_at,
         completed_at=completed_at,
         initiating_user_id=triggered_by_user_id,
@@ -1438,6 +1501,9 @@ async def run_extraction(
             ),
             correlation_id=correlation_id,
         )
+    # Remembered for about a week so the next runs' page budget reaches
+    # events not yet looked up (a failed or blocked fetch is not recorded).
+    record_no_venue_pages(db, website.id, outcome.pages_without_venue)
     db.commit()
 
     _update_website_health(
@@ -1519,6 +1585,8 @@ def _update_website_health(
                 message=(
                     f"'{website.name}' has failed {website.consecutive_failure_count} "
                     "consecutive persistent extraction runs and moved to FAILING. "
+                    "Automatic imports are paused; its events stay public and are "
+                    "marked as possibly out of date after 24 hours. "
                     + _failure_detail(
                         blocked_reason=blocked_reason, error_summary=error_summary
                     )

@@ -187,7 +187,7 @@ def build_website_workflow(
     browser_extraction_enabled: bool,
 ) -> WebsiteWorkflow:
     """Compute the presentation workflow. `permissions` carries the already
-    server-checked booleans (update/test/approve/delete); `next_states` is the
+    server-checked booleans (update/test/approve/delete/archive); `next_states` is the
     already permission-filtered set of valid lifecycle transitions."""
     wid = website.id
     status = website.onboarding_status
@@ -196,6 +196,7 @@ def build_website_workflow(
     can_test = permissions.get("test", False)
     can_approve = permissions.get("approve", False)
     can_delete = permissions.get("delete", False)
+    can_restore = permissions.get("archive", False)
 
     proposed = website.proposed_pattern or {}
     detection = proposed.get("detection") or {}
@@ -290,6 +291,17 @@ def build_website_workflow(
         explanation = (
             "This source is archived. Normal processing is disabled and its history is preserved."
         )
+        if can_restore:
+            explanation += (
+                " Restoring brings it back inactive, with automatic imports off; nothing is "
+                "approved, activated or imported."
+            )
+            primary = action(
+                "Restore website", "restore", style="primary",
+                confirmation_text=(
+                    f"Restore {website.name}? It comes back inactive with automatic imports off."
+                ),
+            )
     elif status in ("draft", "detecting") and not has_draft and not has_detection:
         current_step = "detect"
         headline = "Not detected yet"
@@ -368,6 +380,23 @@ def build_website_workflow(
                 "blocking reasons below."
             )
             primary = action("Review preview results", "onboarding", method="get", style="primary")
+    elif approved and status == "failing":
+        # Source health, not visibility: imports are paused, events stay public.
+        current_step = "run"
+        headline = "Failing: imports paused"
+        explanation = (
+            f"The last {website.consecutive_failure_count} imports failed, so automatic "
+            "imports are paused. Its events are still public, and visitors see them marked "
+            "as possibly out of date once a day passes without a successful check. Resume "
+            "imports once the site can be reached; the warning clears after the next "
+            "successful import."
+        )
+        if "active" in next_states:
+            primary = action(
+                "Resume imports", "status", style="primary", status_target="active",
+                confirmation_text=f"Resume imports for {website.name}?",
+            )
+            primary_status_target = "active"
     elif approved and not website.is_active:
         current_step = "run"
         headline = "Approved — not active"

@@ -18,6 +18,8 @@ from app.core.onboarding import (
     TRANSITION_PERMISSIONS,
     onboarding_label,
 )
+from app.core.onboarding_jobs import BLOCKED as ONBOARDING_JOB_BLOCKED
+from app.core.onboarding_jobs import FAILED as ONBOARDING_JOB_FAILED
 from app.core.templating import render
 from app.core.timezones import dst_warning
 from app.dependencies import ClientIp, CorrelationId, CurrentUser, DbSession
@@ -25,6 +27,7 @@ from app.extraction.detection import MIN_PATTERN_CONFIDENCE, RELIABILITY_ORDER
 from app.extraction.inference.policy import READY_FOR_APPROVAL as INFERENCE_READY
 from app.extraction.registry import REGISTRY, pattern_options
 from app.models.event import Event
+from app.models.onboarding_job import OnboardingJob
 from app.models.user import User
 from app.repositories.auto_onboarding import (
     latest_decision_for_website,
@@ -57,6 +60,8 @@ from app.services.audit import record_audit
 from app.services.auto_onboarding_execution import effective_decision
 from app.services.auto_onboarding_reevaluation import reevaluate_website
 from app.services.browser_recovery import browser_retry_recovery
+from app.services.daily_checks import apply_daily_checks, plan_daily_checks
+from app.services.event_freshness import town_listings_checked
 from app.services.event_recheck import recheck_website_events, supports_recheck
 from app.services.extraction_runs import (
     listing_incomplete,
@@ -68,11 +73,13 @@ from app.services.onboarding_automation import detect_and_configure
 from app.services.rbac import require_permission, user_has_permission
 from app.services.schedule_admin import (
     INTERVAL_PRESETS,
+    admin_time_html,
     apply_schedule,
     build_schedule_config,
     build_website_schedule_view,
     format_interval,
 )
+from app.services.source_freshness import attention_website_ids, format_age, source_freshness
 from app.services.website_configuration import (
     approve_configuration,
     reject_configuration,
@@ -80,7 +87,7 @@ from app.services.website_configuration import (
     select_pattern,
 )
 from app.services.website_workflow import build_website_workflow
-from app.services.websites import get_deletion_impact, transition_website
+from app.services.websites import get_deletion_impact, restore_website, transition_website
 
 router = APIRouter(prefix="/admin/websites", tags=["admin-websites"])
 
@@ -90,6 +97,7 @@ UpdateSites = Annotated[User, Depends(require_permission("sites.update"))]
 DeleteSites = Annotated[User, Depends(require_permission("sites.delete"))]
 TestSites = Annotated[User, Depends(require_permission("sites.test"))]
 ApproveSites = Annotated[User, Depends(require_permission("sites.approve"))]
+ArchiveSites = Annotated[User, Depends(require_permission("sites.archive"))]
 
 PER_PAGE = 20
 
@@ -239,6 +247,9 @@ def _status_filter_groups(db, selected: frozenset[str] = frozenset()) -> list[di
 # How the checked statuses apply: keep only those sites, or hide them.
 STATUS_MODE_ONLY = "only"
 STATUS_MODE_HIDE = "hide"
+# The "Needs attention" filter: sources that should be checked daily and are
+# overdue, failing, or not on a daily schedule (app.services.source_freshness).
+FRESHNESS_ATTENTION = "attention"
 
 
 def _clean_statuses(values: list[str] | None) -> list[str]:
@@ -264,18 +275,21 @@ def list_websites_view(
     city_id: OptionalId = None,
     onboarding_status: Annotated[list[str] | None, Query()] = None,
     status_mode: OptionalText = None,
+    freshness: OptionalText = None,
     page: int = 1,
 ):
     # `onboarding_status` may repeat (?onboarding_status=a&onboarding_status=b),
     # so a single-status link from before multi-select still means the same.
     statuses = _clean_statuses(onboarding_status)
     hiding = status_mode == STATUS_MODE_HIDE and bool(statuses)
+    attention_only = freshness == FRESHNESS_ATTENTION
     websites, total = search_websites(
         db,
         query=q,
         city_id=city_id,
         onboarding_status=None if hiding else statuses,
         exclude_statuses=statuses if hiding else (),
+        website_ids=attention_website_ids(db) if attention_only else None,
         page=page,
         per_page=PER_PAGE,
     )
@@ -287,6 +301,8 @@ def list_websites_view(
             params.append(("status_mode", STATUS_MODE_HIDE))
     else:
         params.append(("onboarding_status", ""))
+    if attention_only:
+        params.append(("freshness", FRESHNESS_ATTENTION))
     base_url = "/admin/websites?" + urlencode(params)
     return render(
         request,
@@ -305,8 +321,76 @@ def list_websites_view(
             "cities": cities,
             "status_groups": _status_filter_groups(db, frozenset(statuses)),
             "base_url": base_url,
+            "attention_only": attention_only,
+            "freshness": source_freshness(db, websites),
+            "town_holders": _town_holders(db, websites),
+            "admin_time": admin_time_html,
+            "format_age": format_age,
+            "format_interval": format_interval,
         },
     )
+
+
+def _town_holders(db, websites) -> dict[int, str]:
+    """For each listed source that is holding its town's "Listings checked"
+    time back, why: "failing" or "overdue". One town lookup per town listed."""
+    holders: dict[int, str] = {}
+    for town_id in {site.city_id for site in websites if site.city_id is not None}:
+        town = town_listings_checked(db, town_id)
+        if town is not None and town.held_back and town.oldest_website_id is not None:
+            holders[town.oldest_website_id] = town.held_back_by
+    return holders
+
+
+# --- Daily check baseline ----------------------------------------------------------
+
+
+@router.get("/daily-checks", response_class=HTMLResponse)
+def daily_checks_view(request: Request, current_user: ViewSites, db: DbSession):
+    """Where every source stands against "checked at least every 24 hours",
+    and a form to put the picked ones on the daily schedule."""
+    return render(
+        request,
+        "admin/websites/daily_checks.html",
+        {
+            "current_user": current_user,
+            "plan": plan_daily_checks(db),
+            "can_apply": user_has_permission(db, current_user, "sites.update"),
+            "admin_time": admin_time_html,
+            "format_age": format_age,
+            "format_interval": format_interval,
+        },
+    )
+
+
+@router.post("/daily-checks")
+def apply_daily_checks_view(
+    request: Request,
+    db: DbSession,
+    correlation_id: CorrelationId,
+    ip_address: ClientIp,
+    current_user: UpdateSites,
+    csrf_token: str = Form(...),
+    website_id: Annotated[list[int] | None, Form()] = None,
+):
+    verify_csrf(request, csrf_token)
+    response = RedirectResponse(url="/admin/websites/daily-checks", status_code=303)
+    if not website_id:
+        set_flash(response, "No sources were picked, so no schedules changed.", "error")
+        return response
+    result = apply_daily_checks(
+        db,
+        website_ids=website_id,
+        actor_id=current_user.id,
+        correlation_id=correlation_id,
+        ip_address=ip_address,
+    )
+    message = f"Daily checks turned on for {len(result.changed)} source(s)."
+    if result.skipped:
+        names = ", ".join(site.name for site in result.skipped[:5])
+        message += f" Left unchanged because they are failing or no longer need it: {names}."
+    set_flash(response, message)
+    return response
 
 
 # --- Create ------------------------------------------------------------------------
@@ -480,6 +564,21 @@ def website_detail(website_id: int, request: Request, current_user: ViewSites, d
     # never invents a winner or tie-break story when nothing qualified.
     detection_winner = (detection_evidence or {}).get("winner")
     reports = list_reports_for_website(db, website.id, limit=20)
+    # When the latest onboarding job for this source stopped at the pre-flight
+    # fetch, show its exact reason (and HTTP status) on the source itself.
+    latest_job = (
+        db.query(OnboardingJob)
+        .filter(OnboardingJob.website_id == website.id)
+        .order_by(OnboardingJob.id.desc())
+        .first()
+    )
+    preflight_failure = (
+        latest_job
+        if latest_job is not None
+        and latest_job.status in (ONBOARDING_JOB_BLOCKED, ONBOARDING_JOB_FAILED)
+        and (latest_job.failure_reason or "").startswith("The source could not be fetched:")
+        else None
+    )
     latest_browser_recovery = next(
         (r.browser_recovery for r in reports if r.browser_recovery), None
     ) or (website.proposed_pattern or {}).get("browser_recovery")
@@ -490,6 +589,7 @@ def website_detail(website_id: int, request: Request, current_user: ViewSites, d
         "delete": user_has_permission(db, current_user, "sites.delete"),
         "approve": user_has_permission(db, current_user, "sites.approve"),
         "test": user_has_permission(db, current_user, "sites.test"),
+        "archive": user_has_permission(db, current_user, "sites.archive"),
     }
     workflow = build_website_workflow(
         website=website,
@@ -515,6 +615,7 @@ def website_detail(website_id: int, request: Request, current_user: ViewSites, d
             "can_test": permissions["test"],
             "extraction_runs": extraction_runs,
             "unsupported_reports": reports,
+            "preflight_failure": preflight_failure,
             "latest_detection_run": latest_detection_run,
             "latest_preview_run": latest_preview_run,
             "inference": (website.proposed_pattern or {}).get("inference"),
@@ -764,6 +865,55 @@ def change_website_status(
     )
     response = RedirectResponse(url=f"/admin/websites/{website.id}", status_code=303)
     set_flash(response, f"Website status changed to '{to_status}'.")
+    return response
+
+
+@router.post("/{website_id}/restore")
+def restore_archived_website(
+    website_id: int,
+    request: Request,
+    db: DbSession,
+    correlation_id: CorrelationId,
+    ip_address: ClientIp,
+    current_user: ArchiveSites,
+    csrf_token: str = Form(...),
+):
+    """Bring an archived website back as inactive, with automatic imports off.
+    Nothing is approved, activated, scheduled or imported."""
+    verify_csrf(request, csrf_token)
+    website = get_website(db, website_id)
+    if website is None:
+        raise NotFoundError("Website not found")
+
+    before = {
+        "onboarding_status": website.onboarding_status,
+        "is_active": website.is_active,
+        "archived_at": website.archived_at.isoformat() if website.archived_at else None,
+        "schedule_config": website.schedule_config,
+    }
+    restore_website(db, website)
+    record_audit(
+        db,
+        actor_id=current_user.id,
+        action="website_restored",
+        entity_type="website",
+        entity_id=website.id,
+        before=before,
+        after={
+            "onboarding_status": website.onboarding_status,
+            "is_active": website.is_active,
+            "archived_at": None,
+            "schedule_config": website.schedule_config,
+        },
+        correlation_id=correlation_id,
+        ip_address=ip_address,
+    )
+    response = RedirectResponse(url=f"/admin/websites/{website.id}", status_code=303)
+    set_flash(
+        response,
+        f"Website restored as '{website.onboarding_status}'. It is inactive and automatic "
+        "imports are off.",
+    )
     return response
 
 
@@ -1336,6 +1486,9 @@ def configure_website_submit(
     required_fields: list[str] | None = Form(None),  # noqa: B008
     allow_page_url_as_canonical_fallback: str | None = Form(None),
     allow_offers_url_as_event_url: str | None = Form(None),
+    date_only_means_time_tbd: str | None = Form(None),
+    home_venue_name: str = Form(""),
+    home_venue_address: str = Form(""),
     field_selectors: str = Form(""),
     json_paths: str = Form(""),
     transformations: str = Form(""),
@@ -1370,6 +1523,9 @@ def configure_website_submit(
         required_fields=required_fields or [],
         allow_page_url_as_canonical_fallback=allow_page_url_as_canonical_fallback is not None,
         allow_offers_url_as_event_url=allow_offers_url_as_event_url is not None,
+        date_only_means_time_tbd=date_only_means_time_tbd is not None,
+        home_venue_name=home_venue_name,
+        home_venue_address=home_venue_address,
         field_selectors=field_selectors,
         json_paths=json_paths,
         transformations=transformations,

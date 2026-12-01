@@ -624,33 +624,6 @@ textarea:focus-visible,
   color: var(--accent);
 }
 
-.town-letters {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 0 var(--space-1);
-  margin-bottom: var(--space-3);
-}
-
-.town-letters a {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  min-width: var(--control-height);
-  min-height: var(--control-height);
-  font-family: var(--font-display);
-  font-size: 1.15rem;
-  color: var(--accent);
-  text-decoration: none;
-}
-
-.town-letters a:hover {
-  text-decoration: underline;
-}
-
-.city-grid > li[id] {
-  scroll-margin-top: var(--space-4);
-}
-
 /* Town, state and count on one line each, under a hairline. Narrow columns
    so a few hundred towns still read as an index rather than a long scroll of
    cards; the search above is the quick way to one of them. */
@@ -734,11 +707,6 @@ textarea:focus-visible,
 .city-card-match {
   color: var(--muted);
   font-size: var(--font-sm);
-}
-
-/* A town with nothing on yet stays listed, but recedes. */
-.city-quiet .city-card-number {
-  color: var(--muted);
 }
 
 @media (max-width: 860px) {
@@ -2670,6 +2638,12 @@ a.metric-tile-link:hover .metric-label {
   min-width: 0;
 }
 
+/* Its source could not be checked for a day: still listed, flagged. */
+.event-card-stale {
+  color: var(--warning-text);
+  font-weight: var(--weight-medium);
+}
+
 .event-card-image {
   display: block;
   position: relative;
@@ -2686,15 +2660,9 @@ a.metric-tile-link:hover .metric-label {
   object-fit: cover;
 }
 
-/* No photo: a quiet paper square, so the column of rows stays even. */
-.event-card-image-fallback,
-.event-detail-image-fallback,
-.saved-item-thumb-fallback {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  color: var(--border-input);
-  background: var(--surface-soft);
+/* No picture from the source: no picture column, and the text runs across it. */
+.event-card > .event-card-body:last-child {
+  grid-column: 2 / -1;
 }
 
 @media (max-width: 480px) {
@@ -2903,9 +2871,15 @@ a.metric-tile-link:hover .metric-label {
   }
 
   .event-feature > .event-detail-grid,
-  .event-feature > .admin-diagnostic {
+  .event-feature > .admin-diagnostic,
+  .event-feature-noimage > .event-detail-header {
     grid-column: 1 / -1;
   }
+}
+
+/* No picture from the source: the title gets the width, kept to a readable measure. */
+.event-feature-noimage .event-detail-header h1 {
+  max-width: 24ch;
 }
 
 .event-detail-header h1 {
@@ -2920,6 +2894,13 @@ a.metric-tile-link:hover .metric-label {
   font-size: var(--font-md);
   font-weight: var(--weight-medium);
   color: var(--accent);
+}
+
+/* All-day events at a venue point to the listing for its hours. */
+.event-venue-hours {
+  align-self: flex-start;
+  font-size: var(--font-sm);
+  font-weight: var(--weight-regular);
 }
 
 .event-detail-venue {
@@ -3117,6 +3098,17 @@ button.toggle-on:focus-visible .toggle-label-off { display: inline; }
   padding-top: var(--space-3);
   border-top: 1px solid var(--border);
   color: var(--muted);
+  font-size: var(--font-sm);
+  line-height: 1.5;
+}
+
+/* Its source could not be checked for a day, so the details may be stale. */
+.event-stale {
+  margin-bottom: var(--space-3);
+  padding: var(--space-2) var(--space-3);
+  border-left: 3px solid var(--warning);
+  background: var(--warning-soft);
+  color: var(--warning-text);
   font-size: var(--font-sm);
   line-height: 1.5;
 }
@@ -3561,8 +3553,7 @@ a.wf-danger, button.wf-danger {
   overflow: hidden;
   background: var(--bg);
 }
-.saved-item-thumb img,
-.saved-item-thumb-fallback {
+.saved-item-thumb img {
   width: 100%;
   height: 100%;
   object-fit: cover;
@@ -3570,6 +3561,10 @@ a.wf-danger, button.wf-danger {
   align-items: center;
   justify-content: center;
   color: var(--on-photo);
+}
+/* No picture from the source: the text takes the picture's place. */
+.saved-item > .saved-item-body:first-child {
+  grid-column: 1 / span 2;
 }
 .saved-item-body {
   min-width: 0;
@@ -3696,8 +3691,7 @@ a.wf-danger, button.wf-danger {
   box-shadow: none;
   border-style: dashed;
 }
-.saved-item-finished .saved-item-thumb img,
-.saved-item-finished .saved-item-thumb-fallback {
+.saved-item-finished .saved-item-thumb img {
   filter: grayscale(1);
   opacity: 0.55;
 }
@@ -3835,7 +3829,7 @@ a.wf-danger, button.wf-danger {
 }
 
 /* ==========================================================================
-   Suggest a town or feature (/suggest, /admin/suggestions)
+   Suggest a town, feature or bug fix (/suggest, /feedback, /admin/suggestions)
    ========================================================================== */
 .suggest-page {
   max-width: var(--max-width-narrow);
@@ -3945,6 +3939,10 @@ a.wf-danger, button.wf-danger {
 
 .suggest-mine {
   margin-top: var(--space-6);
+}
+
+.feedback-town-note {
+  margin-top: var(--space-4);
 }
 
 .suggest-list {
@@ -4177,6 +4175,26 @@ a.wf-danger, button.wf-danger {
 .visitor-ranges a.is-current {
   font-weight: 500;
   text-decoration: underline;
+}
+
+/* Admin > Websites: freshness columns. A source that needs attention
+   (overdue, failing, or not on a daily schedule) gets a warning rule on its
+   left edge so it stands out when scanning the list. */
+.websites-table td {
+  vertical-align: top;
+}
+.websites-table .websites-base-url {
+  font-size: 0.8em;
+  word-break: break-all;
+}
+.websites-table tr.row-attention td:first-child {
+  box-shadow: inset 3px 0 0 var(--warning);
+}
+.websites-table .muted {
+  color: var(--muted);
+}
+.listings-checked-holder a {
+  color: inherit;
 }
 
 /* Where a town's listings come from: a quiet paragraph above the nearby

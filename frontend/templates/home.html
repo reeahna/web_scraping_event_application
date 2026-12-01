@@ -182,9 +182,15 @@
   {#- When the town's sources were last checked: the time by which every source
       on this page had completed a successful check (a source that failed since
       keeps its last good time, so the town never looks newer than it is, and
-      a source with no successful check yet is mentioned rather than ignored). -#}
+      a source with no successful check yet is mentioned rather than ignored).
+      When one failing or overdue source sets the time, it is named, with the
+      time every other source was checked by. -#}
   {% if town.checked %}
-  <p class="listings-checked">Listings checked <time datetime="{{ town.checked_iso }}">{{ town.checked }}</time>{% for note in town.checked_notes %}<span class="listings-checked-note">. {{ note }}</span>{% endfor %}</p>
+  <p class="listings-checked">Listings checked <time datetime="{{ town.checked_iso }}">{{ town.checked }}</time>{% if town.checked_holder %}{% set holder = town.checked_holder %}<span class="listings-checked-note listings-checked-holder">. {% if holder.admin_url %}<a href="{{ holder.admin_url }}">{{ holder.name }}</a>{% else %}{{ holder.name }}{% endif %} {{ holder.rest }}{% if holder.others %}. {{ holder.others }}{% endif %}</span>{% endif %}{% for note in town.checked_notes %}<span class="listings-checked-note">. {{ note }}</span>{% endfor %}</p>
+  {% elif town.checked_unchecked %}
+  {#- No source has a successful check, but some keep failing: name them,
+      with no time, rather than saying nothing. -#}
+  <p class="listings-checked">{{ town.checked_unchecked }}{% for note in town.checked_notes %}<span class="listings-checked-note">. {{ note }}</span>{% endfor %}</p>
   {% endif %}
   {% if events %}
   {#- Events already running (shown as "Until" a date) sort ahead of the rest.
@@ -229,7 +235,7 @@
       <span class="event-card-body">
         <h3>{{ event.title }}</h3>
         <span class="event-card-meta">
-          <span class="event-card-date"><span class="sr-only">{{ event.start_date | human_date }}{% if event.end_date and event.end_date != event.start_date %} to {{ event.end_date | human_date }}{% endif %}{% if event.start_time %}, {% endif %}</span>{% if event.start_time %}{{ event.start_time | human_time }}{% set tz = event | event_tz %}{% if tz %} <span class="event-tz">{{ tz }}</span>{% endif %}{% elif ongoing %}Through {{ event.end_date | human_date }}{% else %}Time TBD{% endif %}{% if ongoing and event.start_time %}, through {{ event.end_date | human_date }}{% elif event.end_date and event.end_date != event.start_date and not ongoing %}, until {{ event.end_date | human_date }}{% endif %}</span>
+          <span class="event-card-date"><span class="sr-only">{{ event.start_date | human_date }}{% if event.end_date and event.end_date != event.start_date %} to {{ event.end_date | human_date }}{% endif %}{% if event.start_time or event.all_day %}, {% endif %}</span>{% if event.all_day %}All day{% elif event.start_time %}{{ event.start_time | human_time }}{% set tz = event | event_tz %}{% if tz %} <span class="event-tz">{{ tz }}</span>{% endif %}{% elif ongoing %}Through {{ event.end_date | human_date }}{% else %}Time TBD{% endif %}{% if ongoing and (event.start_time or event.all_day) %}, through {{ event.end_date | human_date }}{% elif event.end_date and event.end_date != event.start_date and not ongoing %}, until {{ event.end_date | human_date }}{% endif %}</span>
           <span class="event-card-place"><span>{{ event.public_venue or 'Venue TBD' }}</span>
           {#- The town is named once: here, unless the venue already names it. -#}
           {% if event.city and event.city.name not in (event.public_venue or '') %}<span>{{ event.city.name }}</span>{% endif %}</span>
@@ -238,32 +244,15 @@
           {% if event.effective_category %}<span class="event-card-category">{{ event.effective_category.name }}</span>{% endif %}
           {% if event.recurrence_parent_id %}<span class="event-card-recurring">Repeats</span>{% endif %}
           <span class="event-card-source">From {{ event.source }}</span>
+          {% if stale_sources and event.website_id in stale_sources %}<span class="event-card-stale">May be out of date</span>{% endif %}
         </span>
       </span>
+      {#- Only a picture the source itself supplied. An event that came without
+          one shows no picture at all, and the text takes the full width. -#}
       {% if event.image_url %}
       <span class="event-card-image">
         <img src="{{ event.image_url }}" alt="" loading="lazy" width="240" height="180" />
       </span>
-      {% else %}
-      {% set ph = category_photo(event) %}
-      {% if ph %}
-      <span class="event-card-image event-card-image-photo">
-        <img src="{{ ph.thumb_url or ph.image_url }}" alt="" loading="lazy" width="240" height="180" />
-        <span class="photo-credit">{{ ph.photographer }} / Unsplash</span>
-      </span>
-      {% elif fallback_image_url %}
-      <span class="event-card-image">
-        <img src="{{ fallback_image_url }}" alt="" loading="lazy" width="240" height="180" />
-      </span>
-      {% else %}
-      <span class="event-card-image event-card-image-fallback" aria-hidden="true">
-        <svg viewBox="0 0 24 24" width="28" height="28" fill="none" stroke="currentColor" stroke-width="1.25">
-          <rect x="3" y="5" width="18" height="16" rx="1" />
-          <path d="M3 9h18" />
-          <path d="M8 3v4M16 3v4" />
-        </svg>
-      </span>
-      {% endif %}
       {% endif %}
     </a>
     </li>

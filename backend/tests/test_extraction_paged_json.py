@@ -212,6 +212,27 @@ def test_plain_date_list_is_expanded():
     assert [e.start_date.isoformat() for e in events] == ["2026-11-02", "2026-11-09"]
 
 
+def test_bare_array_of_records_is_read_with_each_date_its_own_event():
+    body = [
+        {"id": "498A", "name": "A Christmas Carol",
+         "availableInstanceDates": ["2026-12-05T14:00:00", "2026-12-06T19:30:00"]},
+        {"id": "499B", "name": "Die Hard", "availableInstanceDates": ["2026-12-11T20:00:00"]},
+        "not a record",
+    ]
+    config = SiteConfiguration(
+        pattern_name=NAME, api_endpoint=API, timezone=TZ,
+        json_paths={"external_source_id": "id", "title": "name",
+                    "start_datetime": "availableInstanceDates.0"},
+    )
+    events = _normalized(body, config)
+    assert [(e.title, e.start_date.isoformat(), e.start_time.isoformat()) for e in events] == [
+        ("A Christmas Carol", "2026-12-05", "14:00:00"),
+        ("A Christmas Carol", "2026-12-06", "19:30:00"),
+        ("Die Hard", "2026-12-11", "20:00:00"),
+    ]
+    assert [e.external_source_id for e in events] == ["498A", "498A#1", "499B"]
+
+
 def test_machine_timestamps_become_local_wall_clock():
     # 2026-10-20T23:00:00Z in epoch milliseconds and seconds.
     assert local_datetime_string(1792537200000, TZ) == "2026-10-20T18:00:00"
@@ -253,6 +274,20 @@ def test_page_metadata_stops_on_last_page():
 
 def test_page_metadata_stops_on_empty_page():
     assert _next(_page([], number=0, total_pages=5)) is None
+
+
+def test_page_metadata_stops_on_a_page_with_no_record_array():
+    # Some APIs answer a page past the end with only their page metadata.
+    config = _config(events_root="events")
+    assert _next({"page": {"current": 8, "size": 100, "total": 8}}, config=config) is None
+
+
+def test_page_metadata_finds_an_unconfigured_record_root():
+    config = SiteConfiguration(
+        pattern_name=NAME, api_endpoint=API, pagination={"strategy": "page_metadata"}
+    )
+    body = {"items": [{"title": "x"}], "page": 1, "pageCount": 3}
+    assert _next(body, config=config).url == f"{API}?page=2"
 
 
 def test_page_metadata_handles_one_based_page_numbers():
