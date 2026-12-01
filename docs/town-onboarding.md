@@ -31,7 +31,7 @@ These hold at every stage. When a stage below seems to say otherwise, these win.
    Cloudflare, a bot wall), and never added to a source's configuration.
 3. **Never bypass a block.** A new source whose first fetch is refused goes to
    Blocked with its reason kept. An existing source that fails three runs in a
-   row becomes Failing (Inactive today), not Blocked; changing its status is a
+   row becomes Failing (imports paused), not Blocked; changing its status is a
    separate approval (see stage 8). One normal, read-only visit in a person's browser is the
    furthest a check goes, and only when the owner approves it.
 4. **Browser extraction stays off.** Production runs with
@@ -61,12 +61,13 @@ These hold at every stage. When a stage below seems to say otherwise, these win.
 | 7. First scheduled runs | Claude reads runs, read-only | No | Nothing |
 | 8. Routine monitoring | Daily checks and inbox review | Only as approved | Per change |
 
-The routine in its current form still pushes straight to `main` after stage 1
-(the owner's standing instruction from November). Stages 2 and 3 describe the
-approval-first flow recommended by the readiness audit (workstream G). Switching
-the routine over is the owner's decision and is made in the Bright Data thread,
-which owns the routine. Until then, stages 4 onward apply as written, and the
-deployment gate in stage 3 applies to every push.
+Since December 1, 2026 the daily routine in the Bright Data thread is
+approval-first: each run first pushes at most one town the owner has already
+approved, then researches the next town, posts its research package and stops.
+No town reaches `main` until the owner approves its exact package. The routine's
+prompt is kept in the project files at
+`town-onboarding/routine-prompt-2026-12-01.md`, and approvals are tracked in
+`event-sites/pending-towns.md` (see [Approval tracking](#approval-tracking)).
 
 ## Stage 0: pick the town
 
@@ -124,8 +125,10 @@ data (Localist, LiveWhale, The Events Calendar, JSON-LD), then plain HTML with
 dates. Note anything that will likely need a browser (content that only appears
 after scripts run): it will not be activated.
 
-If Bright Data refuses a page (an `X-Brd-Error`, .gov KYC, robots) mark it
-needs-check rather than retrying.
+If Bright Data refuses a page (an `X-Brd-Error`, .gov KYC, robots or
+similar), mark the source needs-check. Don't retry it, in the built-in browser
+or any other way; list it in the package and ask the owner before any further
+visit.
 
 Record the research with `tools/day.py <spec.json>` from `backend/`: it updates
 the spreadsheet, writes `event-sites/daily/<day>-<slug>.csv`, validates it with
@@ -134,17 +137,39 @@ the app's `parse_csv`, and appends the day to `progress.md`. The CSV format is
 
 ## Stage 2: research package
 
-Before anything is pushed, post the package below in the Bright Data thread and
-add or update the town's row on the Project Workboard (Waiting on Me). Use the
-template in [Package templates](#package-templates).
+Nothing is pushed yet. Compute the CSV's SHA-256
+(`sha256sum event-sites/daily/<day>-<slug>.csv`), post the package in the Bright
+Data thread with the CSV attached, add a row to `event-sites/pending-towns.md`
+with status "Waiting on ahna", and add the town to the Project Workboard under
+Waiting on Me. Use the template in [Package templates](#package-templates). Then
+stop.
 
 The package answers: which town record will be created, which sources will be
 queued, why each is a real listing for this town, what overlaps, and what is
-likely to fail. The owner approves, edits, or holds it.
+likely to fail. The owner approves, rejects or defers it. A rejected or
+deferred town keeps its research files in the project files and is never
+pushed; the routine moves on to the next town by its usual rules.
+
+### Approval tracking
+
+`event-sites/pending-towns.md` has one row per town: Day, town and slug, package
+date and link, CSV file, CSV SHA-256, the `cities.csv` row for a new town,
+status, approval date and link to the owner's message, and the commit SHA once
+pushed. Statuses: Waiting on ahna, Approved, Pushing, Pushed, Needs
+re-approval, Rejected, Deferred.
+
+- An approval covers only the exact package and CSV version reviewed (its
+  checksum). If the CSV changes afterwards, the row goes to Needs re-approval
+  and a new package is posted.
+- An approval authorizes only adding that town to the repository and pushing
+  it. It never approves source configuration, activation, imports, schedules,
+  blocking or archiving; those are stages 5 and 6.
 
 ## Stage 3: deployment gate and push
 
-Only after the package is approved.
+Only for a town whose row is Approved, and only one town per run. A town still
+waiting for approval is never pushed. Before pushing, recompute the CSV's
+SHA-256; if it no longer matches the approved one, don't push (back to stage 2).
 
 **Deployment gate** (all five must hold, checked on Render right before the
 push; the owner's rule since Nov 24):
@@ -167,15 +192,33 @@ push; the owner's rule since Nov 24):
 
 If any check fails, don't push. Report it and keep the CSV local.
 
-**Push:**
+**Push** (one approved town at a time):
 
-1. Copy the CSV to `backend/data/college_towns/<day>-<slug>.csv`.
-2. If the slug is new, append a row to `backend/data/college_towns/cities.csv`:
-   `name,slug,state_or_region,universities,timezone`.
-3. From `backend/`: `python -m pytest tests/test_college_towns.py -q` and
+1. `git fetch origin main` and work from an up-to-date `main`. Run
+   `git status --porcelain`: if there are changes not made for this town, stop
+   and report them. Never commit them.
+2. Check `main` first. If `backend/data/college_towns/<day>-<slug>.csv` is
+   already there with the same SHA-256 (and, for a new town, the slug is already
+   in `cities.csv`), the push already happened: record that commit
+   (`git log -1 --format=%H origin/main -- <file>`), mark the row Pushed and
+   don't commit again. If the file is there with a different checksum, stop and
+   ask the owner.
+3. Mark the row Pushing. Copy the CSV to `backend/data/college_towns/`, and
+   append the approved row to `backend/data/college_towns/cities.csv` only if the
+   slug is not there yet (`name,slug,state_or_region,universities,timezone`).
+4. From `backend/`: `python -m pytest tests/test_college_towns.py -q` and
    `python -m ruff check .`.
-4. Commit and push, then watch the deploy until both sweeps finish. Record peak
-   memory, restarts and the onboarding batch number.
+5. Commit only those files, under the owner's Git identity with no AI
+   attribution, and push. Record the commit SHA and mark the row Pushed.
+6. Stop pushing: watch the deploy until both sweeps finish, and record peak
+   memory, restarts and the onboarding batch number. No other town is pushed
+   until this deploy has settled.
+
+**Interrupted push.** A row left at Pushing is resolved before anything else:
+if `main` has both the exact CSV (same checksum) and the city row, record the
+commit and mark it Pushed; if it has neither and the working tree is clean,
+retry from the gate; if it has only part, or anything is unclear, stop and ask
+the owner. Never create a duplicate commit, city or onboarding batch.
 
 What the push does: on scheduler start the import creates the town (an existing
 town is never changed) and queues the file once as an onboarding batch
@@ -278,10 +321,11 @@ row Completed with the date, what was verified and any open items.
   (`/admin/websites/daily-checks` and Admin > Websites freshness columns).
 - New problems arrive as admin notifications and are reviewed in the evening
   inbox review.
-- A source that fails three runs in a row becomes Failing. Its handling is
-  being changed in the "Keep failing sources' events visible" workstream (its
-  events should stay visible and the town should show the source could not be
-  checked); until that ships, report it rather than reactivating by hand.
+- A source that fails three runs in a row becomes Failing: its automatic
+  imports pause and reviewers are notified, but its events stay public. The
+  town's freshness line names it, and after 24 hours without a successful check
+  its events are marked "May be out of date". Report it; resuming imports is
+  the owner's call.
 - Paused sources with a known reason and a recheck date go on
   `source-review/follow-ups.md` in the project files.
 
@@ -293,12 +337,12 @@ row Completed with the date, what was verified and any open items.
 | Write CSVs, spreadsheet rows and progress logs in the project files | Yes | |
 | Read admin pages, batches, runs, Render metrics and logs | Yes | |
 | Preview a draft configuration (saves no events) | Yes | |
-| Push a town to `main` | | Yes, and only after the gate passes |
+| Push a town to `main` | | Yes: approval of that exact package (checksum), then the gate |
 | Approve, activate, deactivate, block or archive a source | | Yes, per source |
 | Change an approved configuration | | Yes |
 | Manual import, schedule on or off, schedule time | | Yes, with exact times |
 | Mark duplicates, change or hide events | | Yes, with the exact ids |
-| Any extra request to a site that blocks Bulletin | | Yes, one visit at a time |
+| Any extra visit to a site that blocks Bulletin or that Bright Data refused | | Yes, one visit at a time |
 | Change environment variables or the routine itself | | Yes |
 | Any new paid service or paid Bright Data use | | Not planned; ask first |
 
@@ -308,8 +352,11 @@ row Completed with the date, what was verified and any open items.
   `event-sites/daily/progress.md`, `event-sites/requested-towns.md` (moved to
   Done with the date).
 - Repository: `backend/data/college_towns/`.
+- Approvals: `event-sites/pending-towns.md` (one row per town, with checksum,
+  approval link and commit).
 - Packages and decisions: the Bright Data thread, plus one Project Workboard row
   per town.
+- The routine's current prompt: `town-onboarding/routine-prompt-2026-12-01.md`.
 - Open items and recheck dates: `source-review/follow-ups.md`.
 
 ## Package templates
@@ -328,6 +375,8 @@ Slug: <slug>
 Universities: <University one>; <University two>
 Timezone: <IANA zone>
 New town: yes | no (existing town <id>, adding sources)
+cities.csv row: <name,slug,state_or_region,universities,timezone> (new town only)
+CSV: <day>-<slug>.csv, SHA-256 <checksum>
 
 | # | Source | Campus or town | URL | Format | Upcoming dates confirmed | Overlap or note |
 |---|---|---|---|---|---|---|
@@ -338,8 +387,9 @@ Likely to fail: <source and why, for example a Cloudflare page, needs a browser>
 Left out: <source and why, for example athletics, county bureau, Facebook only>.
 Fewer than 8: <only if it applies: why, and what was tried>.
 Already in Bulletin: <none, or Website ids checked>.
+Needs-check (Bright Data refused, not retried): <source and the refusal>.
 
-Asking for: approval to push this town once the deployment gate passes.
+Asking for: approval to add this exact CSV (checksum above) to the repository and push it once the deployment gate passes. This does not approve any source configuration, activation, import or schedule.
 ```
 
 ### Onboarding results package (stage 4)
