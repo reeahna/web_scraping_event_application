@@ -51,5 +51,10 @@ def test_a_real_id_still_filters(client, filter_admin, make_city, db_session):
     response = client.get(f"/admin/websites?city_id={city.id}")
     assert response.status_code == 200
 
+    # A page gets the friendly error page; a client asking for JSON gets 422.
     rejected = client.get("/admin/websites?city_id=not-a-number")
-    assert rejected.status_code == 422
+    assert rejected.status_code == 400
+    assert rejected.headers["content-type"].startswith("text/html")
+    api = client.get("/admin/websites?city_id=not-a-number",
+                     headers={"Accept": "application/json"})
+    assert api.status_code == 422
