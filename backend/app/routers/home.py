@@ -11,6 +11,7 @@ from app.core.templating import render
 from app.core.us_states import state_name
 from app.dependencies import DbSession, OptionalCurrentUser
 from app.repositories.city import (
+    active_cities_named_by_short_slug,
     get_city_by_slug,
     get_city_by_slug_ignoring_case,
     list_cities,
@@ -335,11 +336,18 @@ def _town_page(
     city = get_city_by_slug(db, slug)
     if city is None:
         canonical = get_city_by_slug_ignoring_case(db, slug)
+        query = f"?{request.url.query}" if request.url.query else ""
         if canonical is not None and canonical.is_active:
-            # /city/BLOOMINGTON -> /city/bloomington, keeping the filters.
+            # /city/BLOOMINGTON-IN -> /city/bloomington-in, keeping the filters.
             # A relative Location, so the redirect never echoes the Host header.
-            query = f"?{request.url.query}" if request.url.query else ""
             return RedirectResponse(f"/city/{canonical.slug}{suffix}{query}", status_code=301)
+        if canonical is None:
+            # /city/bloomington -> /city/bloomington-in, when only one active
+            # town has that name. Temporary (302): a second Bloomington added
+            # later must not leave browsers sure of the first.
+            named = active_cities_named_by_short_slug(db, slug)
+            if len(named) == 1:
+                return RedirectResponse(f"/city/{named[0].slug}{suffix}{query}", status_code=302)
     if city is None or not city.is_active:
         raise NotFoundError("City not found")
     # For the visitor log: which town this visitor is looking at.
