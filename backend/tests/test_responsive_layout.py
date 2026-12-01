@@ -275,7 +275,9 @@ _OPEN_PANELS_JS = """
 
 _STUCK_HEADER_JS = """
 () => {
-  const header = document.querySelector('.site-header');
+  // Admin pages use <header class="site-header admin-header">; name both so
+  // the check keeps finding the admin header even if its classes change.
+  const header = document.querySelector('.admin-header, .site-header');
   if (!header) return null;
   const pos = getComputedStyle(header).position;
   const tall = header.getBoundingClientRect().height;
@@ -411,9 +413,9 @@ def test_pages_fit_every_screen(browser_name, live_server, layout_data, client, 
 def test_open_admin_menu_stays_reachable_on_a_small_phone(
     browser_name, live_server, layout_data, client, login
 ):
-    """The admin header (<header class="site-header admin-header">) stops
-    sticking while the phone menu is open, and the stuck-header check would
-    catch it if it did not: forcing the header back to sticky is reported."""
+    """The expanded admin header is taller than a small phone screen, so it
+    stops sticking while the phone menu is open; and the stuck-header check
+    catches it if it does not: forcing it back to sticky is reported."""
     cookie = session_cookie(client, login, "admin@example.com")
     with playwright_api.sync_playwright() as pw:
         browser = launch(pw, browser_name)
@@ -423,7 +425,7 @@ def test_open_admin_menu_stays_reachable_on_a_small_phone(
             page = context.new_page()
             page.goto(live_server + "/admin", wait_until="load")
             page.locator(".admin-nav-toggle").click()
-            header = page.locator("header.site-header.admin-header")
+            header = page.locator("header.admin-header")
             assert header.bounding_box()["height"] > 640
             assert page.evaluate(_STUCK_HEADER_JS) is None
 
