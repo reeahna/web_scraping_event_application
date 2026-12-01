@@ -165,7 +165,7 @@ class SchedulerRuntime:
         if settings.unsplash_access_key:
             self._scheduler.add_job(
                 self._category_photos_tick, "interval", hours=1,
-                id="category_photos", max_instances=1, coalesce=True,
+                id="category_photos", max_instances=1, coalesce=True, misfire_grace_time=None,
                 next_run_time=datetime.now(UTC),
             )
         # Events the home-town filter now leaves out (another town, an away
@@ -175,7 +175,7 @@ class SchedulerRuntime:
         if settings.home_town_filter_enabled:
             self._scheduler.add_job(
                 self._home_town_sweep_tick, "interval", hours=24,
-                id="home_town_sweep", max_instances=1, coalesce=True,
+                id="home_town_sweep", max_instances=1, coalesce=True, misfire_grace_time=None,
                 next_run_time=datetime.now(UTC) + self._ON_START_DELAYS["home_town_sweep"],
             )
         # The same for the attendability filter (online-only, conferences,
@@ -184,7 +184,7 @@ class SchedulerRuntime:
         if settings.attendability_filter_enabled:
             self._scheduler.add_job(
                 self._attendability_sweep_tick, "interval", hours=24,
-                id="attendability_sweep", max_instances=1, coalesce=True,
+                id="attendability_sweep", max_instances=1, coalesce=True, misfire_grace_time=None,
                 next_run_time=datetime.now(UTC) + self._ON_START_DELAYS["attendability_sweep"],
             )
         # College towns and their sources committed under data/college_towns/:
@@ -193,7 +193,7 @@ class SchedulerRuntime:
         if settings.college_town_import_enabled:
             self._scheduler.add_job(
                 self._college_towns_tick, "interval", hours=24,
-                id="college_towns", max_instances=1, coalesce=True,
+                id="college_towns", max_instances=1, coalesce=True, misfire_grace_time=None,
                 next_run_time=datetime.now(UTC),
             )
         self._scheduler.start()
@@ -249,7 +249,11 @@ class SchedulerRuntime:
         for job_id in self._ON_START_JOB_IDS:
             if self._scheduler.get_job(job_id) is not None:
                 delay = self._ON_START_DELAYS.get(job_id, timedelta(0))
-                self._scheduler.modify_job(job_id, next_run_time=now + delay)
+                # No misfire grace: a busy loop right after takeover can start a
+                # job a second late, and the default (1 s) would skip that run.
+                self._scheduler.modify_job(
+                    job_id, next_run_time=now + delay, misfire_grace_time=None
+                )
 
     def _due_website_ids(self, now: datetime) -> list[int]:
         db = self._session_factory()
