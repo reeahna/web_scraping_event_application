@@ -94,6 +94,14 @@ def production_blockers(settings) -> list[ReadinessIssue]:
                 "characters).",
                 "warning",
             ))
+    if getattr(settings, "email_code_ip_limits_enabled", False):
+        issues.append(ReadinessIssue(
+            "email_code_ip_limits_untrusted",
+            "EMAIL_CODE_IP_LIMITS_ENABLED is on, but the app cannot yet tell visitors "
+            "apart behind the hosting proxy, so every visitor shares one per-IP limit. "
+            "Turn it off until the shared trusted client IP helper is in place.",
+            "warning",
+        ))
     if not settings.superadmin_email:
         issues.append(ReadinessIssue(
             "no_superadmin_email",

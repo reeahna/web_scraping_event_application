@@ -97,16 +97,22 @@ the newest works. Only an HMAC-SHA256 of each code is stored
 (`email_sign_in_codes`), keyed with `EMAIL_CODE_SECRET` (32+ characters, never in
 the database; email sign-in stays off without it). A correct code is claimed with
 one conditional database update, so two requests racing with the same code
-cannot both sign in. Limits: 5 codes per address per hour, 10 code requests per
-IP address per hour, 5 wrong guesses per code, 30 wrong codes per IP address per
-15 minutes. They are fixed windows counted in the database (`sign_in_rate_counters`,
+cannot both sign in. Limits: 5 codes per address per hour, 60 codes for the
+whole site per hour (`EMAIL_CODES_SITE_PER_HOUR`), 5 wrong guesses per code.
+Per-IP limits (10 code requests per IP address per hour, 30 wrong codes per IP
+address per 15 minutes) exist but stay off (`EMAIL_CODE_IP_LIMITS_ENABLED=false`)
+until the app has one shared, verified way to find a visitor's real IP behind
+Render's proxy: today every request appears to come from the proxy, and
+`X-Forwarded-For` can be forged. They are fixed windows counted in the database (`sign_in_rate_counters`,
 keyed by a hash of the address, never the address itself), and each request takes
 its slot with one conditional update (`count < limit`), so they hold across
 workers, instances, restarts and simultaneous requests without Redis. The page looks the same, and the email is
 sent after the response, whether the address has an account, is disabled, has
 hit its hourly limit or (with `REGISTRATION_ENABLED=false`) is new. Every sign-in
 (any method), code request and code rejected goes in `sign_in_history`, which is
-deleted with the account and after `SIGN_IN_HISTORY_RETENTION_DAYS` (180).
+deleted with the account and after `SIGN_IN_HISTORY_RETENTION_DAYS` (180). The
+scheduler deletes expired history, codes and counters every hour, so this holds
+even when nobody asks for a code.
 
 **Email.** `EMAIL_BACKEND=smtp` sends through any SMTP server, always over TLS.
 A free option is a Gmail account with 2-step verification and an
@@ -212,7 +218,9 @@ without any of it.
 | `EMAIL_ENABLED`, `EMAIL_BACKEND` | off, `noop` | Alert emails; backend `noop`, `console` or `smtp` |
 | `EMAIL_SIGN_IN_ENABLED` | `false` | Sign in with a code sent by email (needs a backend that sends and `EMAIL_CODE_SECRET`) |
 | `EMAIL_CODE_SECRET` | unset | Key the codes are hashed with, 32+ characters; keep it out of the database and backups |
-| `SIGN_IN_HISTORY_RETENTION_DAYS` | `180` | How long sign-in history rows are kept |
+| `EMAIL_CODES_SITE_PER_HOUR` | `60` | Sign-in codes the whole site may send per hour |
+| `EMAIL_CODE_IP_LIMITS_ENABLED` | `false` | Per-IP code limits; keep off until visitor IPs can be trusted behind the proxy |
+| `SIGN_IN_HISTORY_RETENTION_DAYS` | `180` | How long sign-in history rows are kept (the scheduler cleans up hourly) |
 | `EMAIL_FROM` | `alerts@example.com` | Sender address (with Gmail SMTP, the Gmail address) |
 | `SMTP_HOST`, `SMTP_PORT`, `SMTP_USERNAME`, `SMTP_PASSWORD` | unset, `587` | SMTP server for `EMAIL_BACKEND=smtp` |
 | `CONTACT_EMAIL` | unset | Shown on the privacy policy and terms |

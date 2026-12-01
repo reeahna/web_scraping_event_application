@@ -13,8 +13,9 @@
    guesses left) that must change exactly one row, so two requests racing with
    the same code cannot both sign in.
 
-Limits (codes per address and per IP address per hour, code checks per IP
-address per 15 minutes) are fixed time windows counted in the database
+Limits (codes per address per hour, codes for the whole site per hour, and,
+when EMAIL_CODE_IP_LIMITS_ENABLED is on, codes per IP address per hour and code
+checks per IP address per 15 minutes) are fixed time windows counted in the database
 (`SignInRateCounter`), so they hold across web workers, instances and
 restarts. Each request takes a slot with one conditional UPDATE
 (`count < limit`), so simultaneous requests cannot exceed a limit either.
@@ -190,13 +191,15 @@ def reserve_slot(
     SQLite's single writer apply one at a time, so concurrent requests can
     never take more than `limit` slots. When two requests both create the
     window's row, the unique key lets one insert win and the other retries
-    the UPDATE. Commits; call it with no other pending changes."""
+    the UPDATE; a row that appears between the UPDATE and the check is
+    retried the same way, not taken as full. Commits; call it with no other
+    pending changes."""
     if limit <= 0:
         return None
     seconds = int(window.total_seconds())
     start = datetime.fromtimestamp(int(now.timestamp()) // seconds * seconds, UTC)
     key = _counter_key(kind, value, start)
-    for _ in range(3):
+    for _ in range(5):
         taken = db.execute(
             update(SignInRateCounter)
             .where(SignInRateCounter.key == key, SignInRateCounter.count < limit)
@@ -206,9 +209,16 @@ def reserve_slot(
         if taken.rowcount == 1:
             db.commit()
             return key
-        if db.scalar(select(SignInRateCounter.id).where(SignInRateCounter.key == key)):
+        current = db.scalar(
+            select(SignInRateCounter.count).where(SignInRateCounter.key == key)
+        )
+        if current is not None:
             db.commit()
-            return None
+            if current >= limit:
+                return None
+            # Another request created the row after our UPDATE looked; the
+            # window is not full, so take the slot with the UPDATE again.
+            continue
         db.add(SignInRateCounter(key=key, window_start=start, count=1))
         try:
             db.commit()
@@ -233,6 +243,36 @@ def release_slot(db: Session, key: str | None) -> None:
     db.commit()
 
 
+def purge_expired(
+    db: Session, settings, *, now: datetime | None = None, commit: bool = True
+) -> dict[str, int]:
+    """Delete what is past its keeping period: codes and limit counters older
+    than a day (none can still work or count), and sign-in history older than
+    SIGN_IN_HISTORY_RETENTION_DAYS, whatever the sign-in method. The
+    scheduler runs this hourly (app.scheduler.runtime), so the retention holds
+    even when nobody asks for an email code. Returns rows deleted per table."""
+    now = now or datetime.now(UTC)
+    deleted = {
+        "codes": db.execute(
+            delete(EmailSignInCode).where(EmailSignInCode.created_at < now - CODE_RETENTION)
+        ).rowcount,
+        "counters": db.execute(
+            delete(SignInRateCounter).where(
+                SignInRateCounter.window_start < now - CODE_RETENTION
+            )
+        ).rowcount,
+        "history": db.execute(
+            delete(SignInHistory).where(
+                SignInHistory.created_at
+                < now - timedelta(days=settings.sign_in_history_retention_days)
+            )
+        ).rowcount,
+    }
+    if commit:
+        db.commit()
+    return deleted
+
+
 def prepare_code(
     db: Session,
     settings,
@@ -248,7 +288,7 @@ def prepare_code(
     now = now or datetime.now(UTC)
     email = clean_email(raw_email)
 
-    if ip_address and reserve_slot(
+    if settings.email_code_ip_limits_enabled and ip_address and reserve_slot(
         db, "request-ip", ip_address,
         limit=settings.email_codes_per_ip_per_hour, window=HOUR, now=now,
     ) is None:
@@ -258,18 +298,8 @@ def prepare_code(
             status_code=429,
         )
 
-    # Housekeeping: no code this old can still work, and history is kept only
-    # for its retention period.
-    db.execute(delete(EmailSignInCode).where(EmailSignInCode.created_at < now - CODE_RETENTION))
-    db.execute(
-        delete(SignInRateCounter).where(SignInRateCounter.window_start < now - CODE_RETENTION)
-    )
-    db.execute(
-        delete(SignInHistory).where(
-            SignInHistory.created_at
-            < now - timedelta(days=settings.sign_in_history_retention_days)
-        )
-    )
+    # Housekeeping here too, on top of the scheduler's hourly run.
+    purge_expired(db, settings, now=now, commit=False)
 
     existing = get_user_by_email(db, email)
     user_id = existing.id if existing else None
@@ -286,6 +316,11 @@ def prepare_code(
             limit=settings.email_codes_per_address_per_hour, window=HOUR, now=now,
         ) is None:
             refusal = "hourly limit for the address"
+        elif reserve_slot(
+            db, "request-site", "all",
+            limit=settings.email_codes_site_per_hour, window=HOUR, now=now,
+        ) is None:
+            refusal = "hourly limit for the site"
     if refusal:
         # Send nothing, and answer exactly as if a code had gone out.
         record_history(
@@ -445,13 +480,14 @@ def verify_code(
     # guesses cannot get past the limit; a correct code gives its slot back,
     # so in effect only wrong codes count.
     slot = None
-    if ip_address:
+    ip_limited = settings.email_code_ip_limits_enabled and bool(ip_address)
+    if ip_limited:
         slot = reserve_slot(
             db, "check-ip", ip_address,
             limit=settings.email_code_failures_per_ip_per_15_minutes,
             window=QUARTER_HOUR, now=now,
         )
-    if ip_address and slot is None:
+    if ip_limited and slot is None:
         raise EmailSignInError(
             "too_many_checks",
             "Too many codes tried. Wait a few minutes, then try again.",

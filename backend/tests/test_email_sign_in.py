@@ -289,6 +289,7 @@ def test_a_disabled_account_looks_like_any_other(client, outbox, make_user):
 
 
 def test_codes_per_ip_are_limited(client, outbox, monkeypatch):
+    monkeypatch.setattr(get_settings(), "email_code_ip_limits_enabled", True)
     monkeypatch.setattr(get_settings(), "email_codes_per_ip_per_hour", 2)
     assert _request(client, "a@example.com").status_code == 303
     assert _request(client, "b@example.com").status_code == 303
@@ -297,6 +298,7 @@ def test_codes_per_ip_are_limited(client, outbox, monkeypatch):
 
 
 def test_wrong_codes_per_ip_are_limited(client, outbox, monkeypatch):
+    monkeypatch.setattr(get_settings(), "email_code_ip_limits_enabled", True)
     monkeypatch.setattr(get_settings(), "email_code_failures_per_ip_per_15_minutes", 1)
     _request(client, "a@example.com")
     code = _code_from(outbox.sent[0])
@@ -337,6 +339,7 @@ def test_limits_hold_when_each_request_lands_on_a_fresh_worker(
     from app.services.rate_limit import _attempts_by_ip
 
     monkeypatch.setattr(get_settings(), "rate_limit_backend", "memory")
+    monkeypatch.setattr(get_settings(), "email_code_ip_limits_enabled", True)
     monkeypatch.setattr(get_settings(), "email_codes_per_ip_per_hour", 2)
     monkeypatch.setattr(get_settings(), "email_code_failures_per_ip_per_15_minutes", 2)
     for address in ("a@example.com", "b@example.com"):
@@ -725,7 +728,15 @@ def code_settings(monkeypatch):
     return settings
 
 
-def test_simultaneous_requests_from_one_ip_stay_within_the_limit(code_settings, db_session):
+@pytest.fixture
+def ip_limits(code_settings, monkeypatch):
+    monkeypatch.setattr(code_settings, "email_code_ip_limits_enabled", True)
+    return code_settings
+
+
+def test_simultaneous_requests_from_one_ip_stay_within_the_limit(
+    code_settings, ip_limits, db_session
+):
     code_settings.email_codes_per_ip_per_hour = 3
     try:
         results = _all_at_once([
@@ -761,7 +772,7 @@ def test_simultaneous_requests_for_one_address_stay_within_its_limit(
 
 
 def test_simultaneous_wrong_codes_from_one_ip_stay_within_the_limit(
-    code_settings, db_session
+    code_settings, ip_limits, db_session
 ):
     pendings = [
         email_sign_in.prepare_code(db_session, code_settings, f"g{i}@example.com").pending
@@ -786,7 +797,7 @@ def test_simultaneous_wrong_codes_from_one_ip_stay_within_the_limit(
     assert sum(r.failed_attempts for r in db_session.query(EmailSignInCode)) == 3
 
 
-def test_a_correct_code_does_not_use_up_a_check(code_settings, db_session):
+def test_a_correct_code_does_not_use_up_a_check(code_settings, ip_limits, db_session):
     code_settings.email_code_failures_per_ip_per_15_minutes = 1
     try:
         for i in range(3):
@@ -802,14 +813,14 @@ def test_a_correct_code_does_not_use_up_a_check(code_settings, db_session):
     assert db_session.query(User).filter(User.email.like("ok%")).count() == 3
 
 
-def test_limit_counters_hold_no_raw_addresses(code_settings, db_session):
+def test_limit_counters_hold_no_raw_addresses(code_settings, ip_limits, db_session):
     from app.models.email_sign_in import SignInRateCounter
 
     email_sign_in.prepare_code(
         db_session, code_settings, "private@example.com", ip_address="203.0.113.50"
     )
     keys = [c.key for c in db_session.query(SignInRateCounter)]
-    assert len(keys) == 2
+    assert len(keys) == 3  # the IP, the address and the whole site
     assert not any("private" in k or "203.0.113" in k for k in keys)
 
 
@@ -861,3 +872,244 @@ def test_an_account_created_elsewhere_mid_sign_in_is_used_not_an_error(
     user = email_sign_in.verify_code(db_session, code_settings, pending.email, pending.code)
     assert user.email == "both@example.com"
     assert db_session.query(User).filter_by(email="both@example.com").count() == 1
+
+
+# --- visitor IP: the per-IP limits stay off until there is a trusted IP --------------
+
+FORGED_HEADERS = [
+    {"X-Forwarded-For": "198.51.100.1"},
+    {"X-Forwarded-For": "198.51.100.2, 10.0.0.1"},
+    {"X-Real-IP": "198.51.100.3"},
+    {"Forwarded": "for=198.51.100.4"},
+    {"CF-Connecting-IP": "198.51.100.5"},
+    {"True-Client-IP": "198.51.100.6"},
+]
+
+
+def test_per_ip_limits_are_off_by_default():
+    assert Settings(_env_file=None).email_code_ip_limits_enabled is False
+
+
+def test_render_config_does_not_turn_on_the_per_ip_limits():
+    from pathlib import Path
+
+    blueprint = (Path(__file__).resolve().parents[2] / "render.yaml").read_text()
+    assert "EMAIL_CODE_IP_LIMITS_ENABLED" not in blueprint
+    assert "EMAIL_SIGN_IN_ENABLED" not in blueprint
+
+
+def test_the_server_command_does_not_trust_forwarding_headers_from_anyone():
+    """Uvicorn rewrites request.client from X-Forwarded-For only for peers in
+    --forwarded-allow-ips (default 127.0.0.1). On Render the peer is Render's
+    proxy, so the app sees that address, never a visitor-supplied header. A
+    trust-everyone setting would let any visitor pick their own IP."""
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[2]
+    start = (root / "backend" / "start.sh").read_text()
+    blueprint = (root / "render.yaml").read_text()
+    dockerfile = (root / "backend" / "Dockerfile").read_text()
+    for text in (start, blueprint, dockerfile):
+        assert "forwarded-allow-ips" not in text
+        assert "FORWARDED_ALLOW_IPS" not in text
+
+
+def test_readiness_warns_if_the_per_ip_limits_are_turned_on():
+    from app.core.production_checks import production_blockers
+
+    on = Settings(_env_file=None, email_code_ip_limits_enabled=True)
+    assert "email_code_ip_limits_untrusted" in {i.code for i in production_blockers(on)}
+    off = Settings(_env_file=None)
+    assert "email_code_ip_limits_untrusted" not in {i.code for i in production_blockers(off)}
+
+
+def test_with_ip_limits_off_no_ip_counter_is_kept(code_settings, db_session):
+    from app.models.email_sign_in import SignInRateCounter
+
+    for i in range(15):  # more than EMAIL_CODES_PER_IP_PER_HOUR
+        pending = email_sign_in.prepare_code(
+            db_session, code_settings, f"shared{i}@example.com", ip_address="10.0.0.1"
+        ).pending
+        assert pending is not None
+    kinds = {c.key.split(":")[0] for c in db_session.query(SignInRateCounter)}
+    assert kinds == {"request-address", "request-site"}
+
+
+def test_forged_forwarding_headers_do_not_change_the_visitor_ip(
+    client, outbox, monkeypatch, db_session
+):
+    """Each request claims a different client in a header a visitor can set.
+    None of them may move the request onto a fresh per-IP key, and history
+    records the connection's address, not the claimed one."""
+    monkeypatch.setattr(get_settings(), "email_code_ip_limits_enabled", True)
+    monkeypatch.setattr(get_settings(), "email_codes_per_ip_per_hour", 2)
+    statuses = []
+    for i, headers in enumerate(FORGED_HEADERS):
+        client.get("/auth/login")
+        token = client.cookies.get("csrf_token")
+        resp = client.post(
+            "/auth/email/request",
+            data={"email": f"f{i}@example.com", "csrf_token": token},
+            headers=headers, follow_redirects=False,
+        )
+        statuses.append(resp.status_code)
+    assert statuses == [303, 303, 429, 429, 429, 429]
+    ips = {r.ip_address for r in db_session.query(SignInHistory)}
+    assert ips == {"testclient"}
+
+
+def test_different_visitors_get_their_own_ip_keys(ip_limits, db_session):
+    ip_limits.email_codes_per_ip_per_hour = 1
+    try:
+        first = email_sign_in.prepare_code(
+            db_session, ip_limits, "v1@example.com", ip_address="203.0.113.1"
+        )
+        second = email_sign_in.prepare_code(
+            db_session, ip_limits, "v2@example.com", ip_address="203.0.113.2"
+        )
+        with pytest.raises(email_sign_in.EmailSignInError) as again:
+            email_sign_in.prepare_code(
+                db_session, ip_limits, "v3@example.com", ip_address="203.0.113.1"
+            )
+    finally:
+        ip_limits.email_codes_per_ip_per_hour = 10
+    assert first.pending and second.pending
+    assert again.value.code == "too_many_codes"
+
+
+def test_the_site_wide_hourly_cap_holds_under_simultaneous_requests(
+    code_settings, db_session
+):
+    code_settings.email_codes_site_per_hour = 4
+    try:
+        results = _all_at_once([
+            (lambda db, i=i: email_sign_in.prepare_code(
+                db, code_settings, f"site{i}@example.com", ip_address=f"192.0.2.{i}"
+            ).pending is not None)
+            for i in range(10)
+        ])
+    finally:
+        code_settings.email_codes_site_per_hour = 60
+    # Everyone gets the ordinary answer; only four codes go out.
+    assert results.count(True) == 4 and results.count(False) == 6, results
+    assert db_session.query(EmailSignInCode).count() == 4
+    details = {r.detail for r in db_session.query(SignInHistory).filter_by(outcome="refused")}
+    assert details == {"hourly limit for the site"}
+
+
+# --- history retention runs on the scheduler ------------------------------------------
+
+
+def _history(db_session, *, days_old, user_id=None, method="google"):
+    row = SignInHistory(
+        method=method, outcome="signed_in", user_id=user_id,
+        email=f"{method}-{days_old}@example.com",
+        created_at=datetime.now(UTC) - timedelta(days=days_old),
+    )
+    db_session.add(row)
+    db_session.commit()
+    return row.id
+
+
+async def test_the_scheduler_removes_old_history_without_any_code_request(
+    code_settings, db_session, make_user
+):
+    from app.models.email_sign_in import SignInRateCounter
+    from app.scheduler.runtime import SchedulerRuntime
+
+    user = make_user(email="kept@example.com")
+    old_user_row = _history(db_session, days_old=181, user_id=user.id)
+    old_anonymous = _history(db_session, days_old=200, method="email_code")
+    recent_user_row = _history(db_session, days_old=179, user_id=user.id)
+    recent_anonymous = _history(db_session, days_old=1, method="email_code")
+    long_ago = datetime.now(UTC) - timedelta(days=2)
+    db_session.add(EmailSignInCode(
+        email="x@example.com", code_hash="v1$00", created_at=long_ago,
+        expires_at=long_ago + timedelta(minutes=10), failed_attempts=0,
+    ))
+    db_session.add(SignInRateCounter(key="request-address:old:1", window_start=long_ago,
+                                     count=1))
+    db_session.commit()
+
+    runtime = SchedulerRuntime(holder="test")
+    await runtime._sign_in_retention_tick()  # not the leader: leaves everything
+    db_session.expire_all()
+    assert db_session.query(SignInHistory).count() == 4
+
+    runtime._is_leader = True
+    await runtime._sign_in_retention_tick()
+    db_session.expire_all()
+    remaining = {r.id for r in db_session.query(SignInHistory)}
+    assert remaining == {recent_user_row, recent_anonymous}
+    assert old_user_row not in remaining and old_anonymous not in remaining
+    assert db_session.query(EmailSignInCode).count() == 0
+    assert db_session.query(SignInRateCounter).count() == 0
+    # Nothing asked for a code: the scheduler alone did this.
+    assert db_session.query(SignInHistory).filter_by(outcome="code_issued").count() == 0
+
+
+def test_retention_follows_the_setting(code_settings, db_session, monkeypatch):
+    monkeypatch.setattr(code_settings, "sign_in_history_retention_days", 30)
+    stale = _history(db_session, days_old=31, method="email_code")
+    fresh = _history(db_session, days_old=29, method="email_code")
+    deleted = email_sign_in.purge_expired(db_session, code_settings)
+    assert deleted["history"] == 1
+    assert {r.id for r in db_session.query(SignInHistory)} == {fresh}
+    assert stale != fresh
+
+
+def test_the_retention_job_is_scheduled_hourly():
+    import inspect
+
+    from app.scheduler.runtime import SchedulerRuntime
+
+    source = inspect.getsource(SchedulerRuntime)
+    assert 'id="sign_in_retention"' in source
+    assert "self._sign_in_retention_tick, \"interval\", hours=1" in source
+
+
+def test_account_deletion_still_removes_codes_and_history_after_cleanup_changes(
+    code_settings, db_session
+):
+    pending = email_sign_in.prepare_code(db_session, code_settings, "gone@example.com").pending
+    user = email_sign_in.verify_code(db_session, code_settings, pending.email, pending.code)
+    _history(db_session, days_old=2, user_id=user.id)
+    other = _history(db_session, days_old=2, method="email_code")
+    delete_account(db_session, user)
+    db_session.expire_all()
+    assert db_session.query(EmailSignInCode).filter_by(email="gone@example.com").count() == 0
+    assert {r.id for r in db_session.query(SignInHistory)} == {other}
+
+
+def test_a_window_row_created_by_a_rival_mid_reservation_is_not_taken_as_full(
+    db_session, monkeypatch
+):
+    """Our UPDATE finds no row, then a rival request creates it before we
+    look again. The window still has room, so the slot must be taken."""
+    from types import SimpleNamespace
+
+    from app.models.email_sign_in import SignInRateCounter
+
+    now = datetime.now(UTC)
+    real_execute = db_session.execute
+    calls = {"n": 0}
+
+    def first_update_misses(statement, *args, **kwargs):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            start = datetime.fromtimestamp(int(now.timestamp()) // 3600 * 3600, UTC)
+            db_session.add(SignInRateCounter(
+                key=email_sign_in._counter_key("request-site", "all", start),
+                window_start=start, count=1,
+            ))
+            db_session.flush()
+            return SimpleNamespace(rowcount=0)
+        return real_execute(statement, *args, **kwargs)
+
+    monkeypatch.setattr(db_session, "execute", first_update_misses)
+    key = email_sign_in.reserve_slot(
+        db_session, "request-site", "all", limit=5, window=timedelta(hours=1), now=now
+    )
+    monkeypatch.undo()
+    assert key is not None
+    assert db_session.query(SignInRateCounter).one().count == 2

@@ -24,8 +24,14 @@
   invalidates every earlier code for the address. A correct code is claimed with a
   single conditional UPDATE (unused, not invalidated, unexpired, guesses left) that
   must change exactly one row; wrong guesses are counted with an atomic increment.
-  5 wrong guesses end a code. Requests are limited per address (5/hour) and per IP
-  (10/hour), wrong codes per IP (30 per 15 minutes). These are fixed windows in
+  5 wrong guesses end a code. Requests are limited per address (5/hour) and for
+  the whole site (`EMAIL_CODES_SITE_PER_HOUR`, 60/hour). Per-IP limits (10
+  requests/hour, 30 wrong codes per 15 minutes) are behind
+  `EMAIL_CODE_IP_LIMITS_ENABLED`, off by default: behind Render's proxy
+  `request.client.host` is the proxy, and `X-Forwarded-For` is visitor-supplied
+  (uvicorn only trusts it from 127.0.0.1), so there is no trustworthy per-visitor
+  key yet. They will be turned on once the shared trusted client IP helper exists
+  and Render's header chain has been confirmed in production. These are fixed windows in
   `sign_in_rate_counters` (keys hold a SHA-256 of the IP or email address), taken
   with one conditional `UPDATE ... SET count = count + 1 WHERE count < limit`, so
   they are shared across workers, survive restarts and cannot be exceeded by

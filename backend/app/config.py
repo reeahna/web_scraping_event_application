@@ -299,6 +299,17 @@ class Settings(BaseSettings):
     # shared rate-limit store.
     email_codes_per_address_per_hour: int = 5
     email_codes_per_ip_per_hour: int = 10
+    # The per-IP limits (EMAIL_CODES_PER_IP_PER_HOUR and
+    # EMAIL_CODE_FAILURES_PER_IP_PER_15_MINUTES) are off until there is one
+    # shared, verified way to find a visitor's real IP behind Render's proxy.
+    # The app sees the proxy's address, and X-Forwarded-For can be forged, so
+    # turning them on now would put every visitor on one shared key. Leave
+    # this false in production until that helper exists.
+    email_code_ip_limits_enabled: bool = False
+    # Codes the whole site may send per hour, across all addresses. Bounds
+    # email volume (and the sending account's daily quota) while the per-IP
+    # limits are off.
+    email_codes_site_per_hour: int = 60
     # Wrong guesses allowed on one code before it stops working, and wrong
     # codes one IP address may enter per 15-minute window (every check takes
     # a slot up front; a correct code gives it back).
