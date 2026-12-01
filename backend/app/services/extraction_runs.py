@@ -45,7 +45,11 @@ from app.extraction.browser import (
     BrowserStructuredResponseFetchStrategy,
 )
 from app.extraction.dedup import dedupe_within_run
-from app.extraction.detail_pages import enrich_with_detail_pages
+from app.extraction.detail_pages import (
+    DETAIL_SELECTORS_DISABLED_WARNING,
+    enrich_with_detail_pages,
+    has_detail_field_selectors,
+)
 from app.extraction.detection import run_detection as detect_patterns
 from app.extraction.diagnostics import (
     describe_zero_event_response,
@@ -887,6 +891,12 @@ async def _execute_pipeline(
         wants_detail_fetch = bool(config.detail_page_selector) or any(
             key.startswith("detail_") for key in config.field_selectors
         )
+        if (
+            config.max_detail_fetches == 0
+            and all_candidates
+            and has_detail_field_selectors(config)
+        ):
+            warnings.append(DETAIL_SELECTORS_DISABLED_WARNING)
         if wants_detail_fetch:
             all_candidates = await enrich_with_detail_pages(
                 all_candidates, _detail_fetch_strategy(config, fetch), config
