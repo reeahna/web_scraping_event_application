@@ -43,7 +43,7 @@ def _rx(pattern: str) -> re.Pattern[str]:
 # --- cancelled ----------------------------------------------------------------
 # University calendars keep a cancelled listing up with the word in front.
 _CANCELLED_TITLE = _rx(
-    r"^\W*(cancell?ed|postponed)\b|"
+    r"^\W*(cancell?ed|postponed|rescheduled)\b|"
     # Marked after the name: "Rethinking Peer Review *CANCELED*", "Talk (Cancelled)".
     r"[*(\[]\s*(cancell?ed|postponed)\s*[*)\]]|[-–:]\s*(cancell?ed|postponed)\s*$|"
     # "DEC. 6 Open Mike Night IS CANCELED DUE TO A SEPARATE EVENT."
@@ -166,6 +166,7 @@ _AUDIENCE_TITLE = _rx(
     # Edition", "Children's Learn to Swim", "Flag Football - 10U Coed Division",
     # "Zumba Gold", "Senior Ballet Programming", "Chair Yoga".
     r"baby ?play|babytime|toddler ?time|wonderful ones|terrific twos|play (&|and) learn|"
+    r"play, learn, create|"
     r"^\s*kids\b|kids (edition|art workshop)|tweens?|children['’]s learn to swim|"
     r"youth martial arts?|4-h|\d{1,2}u (coed )?division|cuentos familiares|"
     r"zumba gold|senior ballet|(therapy|fitness|yoga|exercise|tech help) for seniors|"
@@ -176,7 +177,7 @@ _AUDIENCE_TITLE = _rx(
     # Kindergarten", "After School Snack", "Chair Aerobics".
     r"baby (laptime|lapsit|movers)|with your baby|mama (&|and) baby|story hour|"
     r"stay[- ]?(n|and|&)[- ]?play|\btk-\d+(st|nd|rd|th)?|littlest|wee[- ]ones?|my grown-?up|"
-    r"\bkids(?=\s*(\||:|$))|kindergarten|younger listeners|after[- ]school|chair aerobics|"
+    r"\bkids(?=\s*(\||:|$))|kindergarten|younger listeners|after[- ]?school|chair aerobics|"
     r"chair yoga|ageless grace|"
     # "Teensy Weensy Tales", "Family Time", "Youth Research Class", "Music and Movement".
     r"teensy weensy|^\s*family time(?=\s*$)|youth research class(es)?|music (and|&) movement|"
@@ -276,6 +277,10 @@ _SERVICE_TITLE = _rx(
     # Application, and Tech Support", "Business Recycling Drive-Thru".
     # "Community Notary Day", "Drop-in Support at Let's Talk".
     r"\bnotary\b|\bdrop[- ]in support at\b|\bmobile pantry\b|"
+    # "Benefits Lawyer in the Library", "Career Advice with MassHire", "Health Careers
+    # Advising | FlexMed Drop-Ins", "ISS Study Week + Express Travel Signatures".
+    r"\blawyer in the library\b|\bmasshire\b|\badvising\b.*\bdrop[- ]ins?\b|"
+    r"\btravel signatures?\b|"
     # "Nutritious U Food Pantry (West Bank Skyway)", "West Bank Skyway December 8
     # Clothing Closet", "Pop-up Counselor: Dr. Dylan Harrell".
     r"\bfood pantry\s*(\([^)]*\))?\s*$|\bclothing closet\s*$|^\s*pop-?up counselor\b|"
