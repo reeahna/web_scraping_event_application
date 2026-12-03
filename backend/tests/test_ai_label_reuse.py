@@ -431,6 +431,111 @@ def test_a_fresh_answer_that_disagrees_with_an_older_label_is_not_copied(
     assert _reload(db_session, copies[1].id).ai_label_origin is None
 
 
+# --- A new label in the group: waiting events are looked at again ----------------
+#
+# The waiting event's title differs from the others only in spacing: the model
+# reads the same words (same digest, same group), but the raw titles differ, so
+# the queue copy step (which starts from raw titles) never reaches it. Only the
+# group-wide forgetting of checks brings it back to the historical sweep.
+
+SPACED = "Bachata &  Merengue"
+
+
+def _checked_once(db_session, make, cats, mode_value):
+    for _ in range(2):
+        make(labeled=cats["music"])
+    waiting = make(SPACED)
+    assert _sweep(db_session, mode_value)["looked_at"] == 1
+    assert _sweep(db_session, mode_value)["looked_at"] == 0  # marked, not looked at again
+    assert db_session.get(AiReuseCheck, waiting.id) is not None
+    newcomer = make(start_date=date.today() + timedelta(days=1))  # first in the queue
+    return waiting, newcomer
+
+
+@pytest.mark.parametrize("mode_value", ["shadow", "on"])
+def test_a_new_agreeing_label_brings_waiting_events_back(
+    db_session, groq, mode, make, cats, monkeypatch, mode_value
+):
+    mode(mode_value)
+    waiting, newcomer = _checked_once(db_session, make, cats, mode_value)
+    sent = _stub(monkeypatch, category="music")
+    ai_categorization.drain_categorization_queue(SessionLocal, limit=1)
+    assert sent == [[newcomer.id]]
+    db_session.expire_all()
+    assert db_session.get(AiReuseCheck, waiting.id) is None
+    assert _reload(db_session, waiting.id).category_source != "ai"  # not a queue copy
+
+    totals = _sweep(db_session, mode_value)
+    assert totals["looked_at"] == 1
+    event = _reload(db_session, waiting.id)
+    if mode_value == "on":
+        assert totals["reused"] == 1
+        assert event.category_id == cats["music"].id
+        assert event.ai_label_origin == "reused_history"
+    else:
+        assert totals["shadowed"] == 1
+        assert event.category_source != "ai"
+        row = db_session.query(AiLabelReuse).filter_by(event_id=waiting.id).one()
+        assert (row.mode, row.category_id, row.support_count) == (
+            "shadow", cats["music"].id, 3
+        )
+
+
+def test_a_new_conflicting_label_keeps_the_waiting_event_on_the_model_path(
+    db_session, groq, mode, make, cats, monkeypatch
+):
+    mode("on")
+    waiting, newcomer = _checked_once(db_session, make, cats, "on")
+    sent = _stub(monkeypatch, category="arts-and-culture")
+    ai_categorization.drain_categorization_queue(SessionLocal, limit=1)
+    assert sent == [[newcomer.id]]
+    db_session.expire_all()
+    assert db_session.get(AiReuseCheck, waiting.id) is None
+
+    totals = _sweep(db_session, "on")
+    assert (totals["looked_at"], totals["reused"]) == (1, 0)
+    assert _reload(db_session, waiting.id).category_source != "ai"
+    assert db_session.query(AiLabelReuse).filter_by(event_id=waiting.id).count() == 0
+    sent = _stub(monkeypatch, category="music")
+    ai_categorization.drain_categorization_queue(SessionLocal, limit=25)
+    assert sent == [[waiting.id]]
+
+
+def test_marks_are_forgotten_while_off_and_nothing_is_locked_without_marks(
+    db_session, groq, mode, make, cats, monkeypatch
+):
+    mode("shadow")
+    waiting, newcomer = _checked_once(db_session, make, cats, "shadow")
+    other = make("Salsa Night", start_date=date.today() + timedelta(days=2))
+    mode("off")
+    statements: list[str] = []
+
+    def record(conn, cursor, statement, *args):
+        statements.append(statement.strip()[:60].upper())
+
+    _stub(monkeypatch, category="music")
+    sa_event.listen(engine, "before_cursor_execute", record)
+    try:
+        ai_categorization.drain_categorization_queue(SessionLocal, limit=1)
+    finally:
+        sa_event.remove(engine, "before_cursor_execute", record)
+    db_session.expire_all()
+    assert db_session.get(AiReuseCheck, waiting.id) is None  # an old mark still goes
+    assert any(s.startswith("DELETE FROM AI_REUSE_CHECKS") for s in statements)
+
+    db_session.query(AiReuseCheck).delete()
+    db_session.commit()
+    statements.clear()
+    sa_event.listen(engine, "before_cursor_execute", record)
+    try:
+        ai_categorization.drain_categorization_queue(SessionLocal, limit=1)
+    finally:
+        sa_event.remove(engine, "before_cursor_execute", record)
+    assert _reload(db_session, other.id).category_source == "ai"
+    assert not any("AI_REUSE_CHECKS" in s and not s.startswith("SELECT") for s in statements)
+    assert not any(s.startswith("BEGIN IMMEDIATE") for s in statements)
+
+
 # --- Stale protection, revert --------------------------------------------------------
 
 

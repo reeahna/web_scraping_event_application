@@ -35,13 +35,14 @@ the model's own labels, which are committed before reuse runs.
 
 from __future__ import annotations
 
+import hashlib
 import logging
 from collections import defaultdict
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 
-from sqlalchemy import func, or_, update
+from sqlalchemy import delete, func, or_, select, update
 from sqlalchemy.orm import Session
 
 from app.config import get_settings
@@ -139,6 +140,19 @@ def lock_for_write(db: Session) -> None:
 
 def _locked(query, db: Session):
     return query if _is_sqlite(db) else query.with_for_update()
+
+
+def _lock_group_key(db: Session, key: GroupKey) -> None:
+    """PostgreSQL: a transaction-scoped advisory lock on the group's key, so a
+    decision about the group and the forgetting of its checks after a new
+    label (forget_checks) never interleave, even when the newly labeled event
+    was not yet among the group's stored rows. SQLite needs nothing more:
+    BEGIN IMMEDIATE already serializes every writer."""
+    if _is_sqlite(db):
+        return
+    raw = f"{key.city_id}:{key.website_id}:{key.digest}".encode()
+    lock_id = int.from_bytes(hashlib.sha256(raw).digest()[:8], "big", signed=True)
+    db.execute(select(func.pg_advisory_xact_lock(lock_id)))
 
 
 # --- Eligibility ------------------------------------------------------------------
@@ -349,6 +363,18 @@ class GroupResult:
     reason: str | None = None
 
 
+def _mark_checked(db: Session, event_id: int, now: datetime, key: GroupKey | None) -> None:
+    """Remember that the sweep looked at the event, under which group key."""
+    check = db.get(AiReuseCheck, event_id)
+    if check is None:
+        check = AiReuseCheck(event_id=event_id)
+        db.add(check)
+    check.checked_at = now
+    check.city_id = key.city_id if key else None
+    check.website_id = key.website_id if key else None
+    check.content_digest = key.digest if key else None
+
+
 def decide_and_apply(
     db: Session,
     key: GroupKey,
@@ -368,6 +394,7 @@ def decide_and_apply(
     target_ids = list(target_ids)
     try:
         lock_for_write(db)
+        _lock_group_key(db, key)
         rows = _group_rows(db, key)
         targets = _targets(db, key, target_ids)
         if rows is None:
@@ -400,11 +427,7 @@ def decide_and_apply(
                         result.shadowed += 1
         if mark_checked:
             for event_id in target_ids:
-                check = db.get(AiReuseCheck, event_id)
-                if check is None:
-                    db.add(AiReuseCheck(event_id=event_id, checked_at=now))
-                else:
-                    check.checked_at = now
+                _mark_checked(db, event_id, now, key)
         db.commit()
         return result
     except Exception:
@@ -469,11 +492,7 @@ def history_sweep(
     if unkeyed:
         now = datetime.now(UTC)
         for event_id in unkeyed:
-            check = db.get(AiReuseCheck, event_id)
-            if check is None:
-                db.add(AiReuseCheck(event_id=event_id, checked_at=now))
-            else:
-                check.checked_at = now
+            _mark_checked(db, event_id, now, None)
         db.commit()
     for key, ids in groups.items():
         try:
@@ -488,6 +507,65 @@ def history_sweep(
         totals["reused"] += result.reused
         totals["shadowed"] += result.shadowed
     return totals
+
+
+def forget_checks(db: Session, events: Iterable[Event], *, only_if_marked: bool = False) -> int:
+    """A genuine main-model label just landed on `events` (committed): every
+    event in each one's group (same town, source and stored content digest)
+    loses its "already looked at" mark, so the next historical sweep looks
+    at the group again with the new label counted, whether it now agrees or
+    conflicts. Marks are found by the group key stored on them (the waiting
+    events themselves store no digest), through ix_ai_reuse_checks_key and
+    bounded per group by GROUP_ROW_LIMIT; raw titles play no part.
+
+    Runs in its own write-locked transaction per group (see lock_for_write
+    and _lock_group_key), so a sweep deciding about the same group either
+    finishes first and has its mark removed here, or starts after and already
+    sees the label. With only_if_marked (used while reuse is off) nothing is
+    locked or written when no event carries a mark at all. Returns how many
+    marks were removed."""
+    keys = {
+        GroupKey(event.city_id, event.website_id, event.ai_content_digest)
+        for event in events
+        if event.city_id is not None
+        and event.website_id is not None
+        and event.ai_content_digest
+    }
+    # Reuse is off: when no event carries a mark there is nothing to forget,
+    # and no write lock is taken.
+    if (
+        keys
+        and only_if_marked
+        and db.query(AiReuseCheck.event_id).limit(1).first() is None
+    ):
+        keys = set()
+    db.commit()  # end any read transaction before taking the write lock
+    removed = 0
+    for key in keys:
+        try:
+            lock_for_write(db)
+            _lock_group_key(db, key)
+            marked = (
+                select(AiReuseCheck.event_id)
+                .where(
+                    AiReuseCheck.city_id == key.city_id,
+                    AiReuseCheck.website_id == key.website_id,
+                    AiReuseCheck.content_digest == key.digest,
+                )
+                .limit(GROUP_ROW_LIMIT + 1)
+                .scalar_subquery()
+            )
+            result = db.execute(
+                delete(AiReuseCheck)
+                .where(AiReuseCheck.event_id.in_(marked))
+                .execution_options(synchronize_session=False)
+            )
+            db.commit()
+            removed += result.rowcount or 0
+        except Exception:
+            db.rollback()
+            raise
+    return removed
 
 
 # --- Step B: one event per group in the model's batch ------------------------------

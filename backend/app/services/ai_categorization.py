@@ -807,9 +807,36 @@ def _label_batch(
     )
     prune_batch_history(db)
     db.commit()
+    _forget_reuse_checks(db, events, labels, by_slug, mode)
     if mode != ai_label_reuse.OFF:
         _after_batch_reuse(db, events, labels, by_slug, model, mode)
     return labeled
+
+
+def _forget_reuse_checks(
+    db: Session,
+    events: list[Event],
+    labels: dict[int, EventLabel],
+    by_slug: dict[str, EventCategory],
+    mode: str,
+) -> None:
+    """New main-model labels change what their groups support, so waiting
+    events in those groups are looked at again by the next historical sweep
+    (ai_label_reuse.forget_checks). Runs in every mode, so marks left from an
+    earlier shadow or on period never go stale while reuse is off. Never
+    raises: at worst an event is not reconsidered and the model labels it."""
+    try:
+        labeled = [
+            event for event in events
+            if (label := labels.get(event.id)) is not None and label.category in by_slug
+        ]
+        if labeled:
+            ai_label_reuse.forget_checks(
+                db, labeled, only_if_marked=mode == ai_label_reuse.OFF
+            )
+    except Exception as exc:  # noqa: BLE001
+        db.rollback()
+        logger.warning("category reuse: forgetting checks after a batch failed: %s", exc)
 
 
 def _after_batch_reuse(

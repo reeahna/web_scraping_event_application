@@ -46,9 +46,17 @@ The scheduler runs the historical sweep (up to 100 waiting events per tick) and
 the daily re-check at the start of each categorization tick and during the
 model's rate-limit cooldown. Queue copies are handled straight after each model
 batch commits. Every group is decided and written in its own write-locked
-transaction (SQLite `BEGIN IMMEDIATE`, PostgreSQL `SELECT ... FOR UPDATE`), with
-every check repeated inside it, so an override or re-scrape cannot land between
-the checks and the write. A failing group rolls back alone.
+transaction (SQLite `BEGIN IMMEDIATE`, PostgreSQL `SELECT ... FOR UPDATE` plus
+an advisory lock on the group key), with every check repeated inside it, so an
+override or re-scrape cannot land between the checks and the write. A failing
+group rolls back alone.
+
+The sweep remembers each waiting event it looked at (`ai_reuse_checks`, with the
+group key it was looked at under) and skips it until the event changes. When the
+model labels any event, the marks of that event's whole group are removed, so the
+next sweep looks at the group again with the new label counted: it may now reach
+three agreeing labels, or a new conflicting label keeps the event on the model
+path. This runs in every mode, so marks left from a shadow period never go stale.
 
 ## Re-checking and reverting
 

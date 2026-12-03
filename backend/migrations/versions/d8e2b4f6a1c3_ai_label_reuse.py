@@ -74,10 +74,17 @@ def upgrade() -> None:
             sa.ForeignKey("events.id", ondelete="CASCADE"), primary_key=True,
         ),
         sa.Column("checked_at", sa.DateTime(timezone=True), nullable=False),
+        sa.Column("city_id", sa.Integer(), nullable=True),
+        sa.Column("website_id", sa.Integer(), nullable=True),
+        sa.Column("content_digest", sa.String(length=64), nullable=True),
+    )
+    op.create_index(
+        "ix_ai_reuse_checks_key", "ai_reuse_checks", ["city_id", "website_id", "content_digest"]
     )
 
 
 def downgrade() -> None:
+    op.drop_index("ix_ai_reuse_checks_key", table_name="ai_reuse_checks")
     op.drop_table("ai_reuse_checks")
     op.drop_index("ix_ai_label_reuses_validated_at", table_name="ai_label_reuses")
     op.drop_index("ix_ai_label_reuses_event_id", table_name="ai_label_reuses")

@@ -1,6 +1,6 @@
 from datetime import datetime
 
-from sqlalchemy import JSON, DateTime, ForeignKey, Integer, String
+from sqlalchemy import JSON, DateTime, ForeignKey, Index, Integer, String
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.database import Base
@@ -64,11 +64,21 @@ class AiReuseCheck(Base):
     """A waiting event the historical-reuse sweep has looked at and could not
     reuse. Kept apart from events so a shadow run writes nothing on events.
     The event is looked at again when it changes (events.updated_at is later
-    than checked_at) or when a label lands in its group."""
+    than checked_at) or when a main-model label lands in its group: the row
+    keeps the group key the event was looked at under (town, source, content
+    digest; empty for an event that has no key), so a new label removes the
+    marks of its whole group through one indexed delete. Waiting events have
+    no stored digest of their own, which is why the key lives here."""
 
     __tablename__ = "ai_reuse_checks"
+    __table_args__ = (
+        Index("ix_ai_reuse_checks_key", "city_id", "website_id", "content_digest"),
+    )
 
     event_id: Mapped[int] = mapped_column(
         ForeignKey("events.id", ondelete="CASCADE"), primary_key=True
     )
     checked_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    city_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    website_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    content_digest: Mapped[str | None] = mapped_column(String(64), nullable=True)
