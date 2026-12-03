@@ -170,20 +170,26 @@ class TestFilters:
         assert "Near Event" in response.text
         assert "Far Event" not in response.text
 
-    def test_upcoming_only_excludes_events_starting_today(
+    def test_not_started_yet_keeps_untimed_today_and_drops_all_day_today(
         self, client, make_city, make_website, make_event
     ):
         city, website = _visible_website(make_city, make_website)
-        make_event(city, website=website, title="Today Event", start_date=TODAY)
+        make_event(city, website=website, title="Untimed Today Event", start_date=TODAY)
+        make_event(
+            city, website=website, title="All Day Today Event", start_date=TODAY, all_day=True
+        )
         make_event(city, website=website, title="Tomorrow Event", start_date=TOMORROW)
 
         default_response = client.get(_listing(city))
-        assert "Today Event" in default_response.text
+        assert "Untimed Today Event" in default_response.text
+        assert "All Day Today Event" in default_response.text
         assert "Tomorrow Event" in default_response.text
 
-        upcoming_response = client.get(f"{_listing(city)}?upcoming_only=1")
-        assert "Today Event" not in upcoming_response.text
-        assert "Tomorrow Event" in upcoming_response.text
+        filtered = client.get(f"{_listing(city)}?upcoming_only=1")
+        assert "Not started yet" in filtered.text
+        assert "Untimed Today Event" in filtered.text
+        assert "All Day Today Event" not in filtered.text
+        assert "Tomorrow Event" in filtered.text
 
     def test_invalid_query_params_ignored_safely(self, client):
         response = client.get("/?city_id=abc&category_id=xyz&page=nope&date_from=not-a-date")
