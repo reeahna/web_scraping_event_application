@@ -1,5 +1,5 @@
 from fastapi import APIRouter, Request
-from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse, Response
 
 from app.config import get_settings
 from app.core.exceptions import NotFoundError
@@ -16,6 +16,7 @@ from app.repositories.public_events import (
 )
 from app.routers.home import _Filters
 from app.services import seo
+from app.services.calendar_feed import single_event_calendar
 from app.services.event_freshness import event_zone_name, local_timestamp, source_health
 from app.services.rbac import can_access_admin
 
@@ -110,4 +111,18 @@ def event_detail(event_id: int, request: Request, current_user: OptionalCurrentU
             "share_links": seo.event_share_links(event),
             "share_text": seo.event_share_text(event),
         },
+    )
+
+
+@router.get("/{event_id}/event.ics", include_in_schema=False)
+def event_calendar_file(event_id: int, db: DbSession) -> Response:
+    """"Add to calendar": this one event as an .ics file. Exactly the events
+    whose page is public can be downloaded; anything else is the usual 404."""
+    event = get_public_event(db, event_id, today=local_today(db))
+    if event is None or event.start_date is None:
+        raise NotFoundError("Event not found")
+    return Response(
+        single_event_calendar(event),
+        media_type="text/calendar; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="event-{event.id}.ics"'},
     )

@@ -74,7 +74,9 @@ and `/sitemap.xml` lists every public page. `/robots.txt` names the main AI
 crawlers (GPTBot, ClaudeBot, Google-Extended, ...) in the same group as `*`, so
 they get the public pages and the same private-area rules. `/llms.txt` is a
 plain-text guide to the site, and each town has an iCalendar feed at
-`/city/{slug}/events.ics` that calendar apps can subscribe to.
+`/city/{slug}/events.ics` that calendar apps can subscribe to. Each public event
+page also has an "Add to calendar" link to `/events/{id}/event.ics`, a file holding
+just that event (the same entry the town feed has for it).
 
 **Accounts.** There are no passwords. People sign in at `/auth/login` with
 Google, Microsoft, Facebook, X or Yahoo (each switches on when its client ID and secret are
