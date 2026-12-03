@@ -15,6 +15,7 @@ from app.dependencies import (
     DbSession,
     OptionalCurrentUser,
 )
+from app.models.city import City
 from app.models.suggestion import Suggestion
 from app.models.user import User
 from app.services import suggestions as svc
@@ -210,6 +211,9 @@ def admin_suggestions(
     status: OptionalText = None,
     page: int = 1,
 ):
+    # Open (New, Needs more info, Planned) unless another filter is chosen.
+    if status not in svc.SUGGESTION_STATUSES and status != svc.STATUS_FILTER_ALL:
+        status = svc.STATUS_FILTER_OPEN
     rows, total = svc.list_suggestions(
         db, kind=kind, status=status, page=page, per_page=ADMIN_PER_PAGE
     )
@@ -223,11 +227,68 @@ def admin_suggestions(
             "page": max(page, 1),
             "per_page": ADMIN_PER_PAGE,
             "kind": kind if kind in svc.SUGGESTION_KINDS else "",
-            "status": status if status in svc.SUGGESTION_STATUSES else "",
+            "status": status,
             "statuses": svc.SUGGESTION_STATUSES,
             "kind_labels": svc.KIND_LABELS,
             "status_label": svc.status_label,
-            "base_url": f"/admin/suggestions?kind={kind or ''}&status={status or ''}",
+            "base_url": f"/admin/suggestions?kind={kind or ''}&status={status}",
+            "can_manage": user_has_permission(db, current_user, "reports.manage"),
+        },
+    )
+
+
+def _get_suggestion(db: DbSession, suggestion_id: int) -> Suggestion:
+    suggestion = db.get(Suggestion, suggestion_id)
+    if suggestion is None:
+        raise NotFoundError("Suggestion not found")
+    return suggestion
+
+
+def _back_to(back: str, fallback: str) -> str:
+    # Only ever a path in the suggestions admin.
+    return back if back.startswith("/admin/suggestions") and "//" not in back else fallback
+
+
+def _optional_id(value: str, what: str) -> int | None:
+    value = (value or "").strip().lstrip("#")
+    if not value:
+        return None
+    if not value.isdigit():
+        raise AppError(f"Enter the {what} number, like 12.", status_code=422)
+    return int(value)
+
+
+@router.get("/admin/suggestions/{suggestion_id}", response_class=HTMLResponse)
+def admin_suggestion_detail(
+    suggestion_id: int, request: Request, current_user: ViewSuggestions, db: DbSession
+):
+    suggestion = _get_suggestion(db, suggestion_id)
+    repeated_by = svc.repeated_by(db, suggestion)
+    already_linked = {suggestion.duplicate_of_id, *(other.id for other in repeated_by)}
+    return render(
+        request,
+        "admin/suggestions/detail.html",
+        {
+            "current_user": current_user,
+            "s": suggestion,
+            "notes": suggestion.notes,
+            "history": svc.history(db, suggestion),
+            "possible_duplicates": [
+                other
+                for other in svc.possible_duplicates(db, suggestion)
+                if other.id not in already_linked
+            ],
+            "repeated_by": repeated_by,
+            "matching_towns": [
+                town
+                for town in svc.matching_towns(db, suggestion)
+                if town.id != suggestion.city_id
+            ],
+            "statuses": svc.SUGGESTION_STATUSES,
+            "kind_labels": svc.KIND_LABELS,
+            "status_label": svc.status_label,
+            "notes_max": svc.NOTES_MAX,
+            "is_town": suggestion.kind == svc.KIND_TOWN,
             "can_manage": user_has_permission(db, current_user, "reports.manage"),
         },
     )
@@ -242,31 +303,155 @@ def admin_update_suggestion(
     ip_address: ClientIp,
     current_user: ManageSuggestions,
     status: str = Form(...),
-    admin_notes: str = Form(""),
     back: str = Form(""),
     csrf_token: str = Form(...),
 ):
+    """Change the status, from the list or the suggestion's own page."""
     verify_csrf(request, csrf_token)
-    suggestion = db.get(Suggestion, suggestion_id)
-    if suggestion is None:
-        raise NotFoundError("Suggestion not found")
+    suggestion = _get_suggestion(db, suggestion_id)
     if status not in svc.SUGGESTION_STATUSES:
         raise AppError("Choose a valid status.", status_code=422)
-    before = {"status": suggestion.status, "admin_notes": suggestion.admin_notes}
-    svc.update_suggestion(db, suggestion, status=status, admin_notes=admin_notes)
+    before = {"status": suggestion.status}
+    svc.set_status(db, suggestion, status)
     record_audit(
         db,
         actor_id=current_user.id,
-        action="suggestion_updated",
+        action=svc.AUDIT_STATUS,
         entity_type="suggestion",
         entity_id=suggestion.id,
         before=before,
-        after={"status": suggestion.status, "admin_notes": suggestion.admin_notes},
+        after={"status": suggestion.status},
         correlation_id=correlation_id,
         ip_address=ip_address,
     )
-    # Return to the same filtered list; only ever a path on this page.
-    target = back if back.startswith("/admin/suggestions") else "/admin/suggestions"
-    response = RedirectResponse(url=target, status_code=303)
+    response = RedirectResponse(url=_back_to(back, "/admin/suggestions"), status_code=303)
     set_flash(response, "Suggestion updated.")
+    return response
+
+
+@router.post("/admin/suggestions/{suggestion_id}/notes")
+def admin_add_suggestion_note(
+    suggestion_id: int,
+    request: Request,
+    db: DbSession,
+    correlation_id: CorrelationId,
+    ip_address: ClientIp,
+    current_user: ManageSuggestions,
+    body: str = Form(""),
+    csrf_token: str = Form(...),
+):
+    verify_csrf(request, csrf_token)
+    suggestion = _get_suggestion(db, suggestion_id)
+    page = f"/admin/suggestions/{suggestion.id}"
+    try:
+        note = svc.add_note(db, suggestion, current_user, body)
+    except svc.ReviewError as exc:
+        response = RedirectResponse(url=page, status_code=303)
+        set_flash(response, str(exc), category="error")
+        return response
+    # The note's words stay on the suggestion page; the audit log only
+    # records that one was added.
+    record_audit(
+        db,
+        actor_id=current_user.id,
+        action=svc.AUDIT_NOTE,
+        entity_type="suggestion",
+        entity_id=suggestion.id,
+        after={"note_id": note.id},
+        correlation_id=correlation_id,
+        ip_address=ip_address,
+    )
+    response = RedirectResponse(url=page, status_code=303)
+    set_flash(response, "Note added.")
+    return response
+
+
+@router.post("/admin/suggestions/{suggestion_id}/duplicate")
+def admin_set_suggestion_duplicate(
+    suggestion_id: int,
+    request: Request,
+    db: DbSession,
+    correlation_id: CorrelationId,
+    ip_address: ClientIp,
+    current_user: ManageSuggestions,
+    duplicate_of: str = Form(""),
+    csrf_token: str = Form(...),
+):
+    """Mark this suggestion as repeating another, or clear the mark. Never
+    changes either suggestion's status or deletes anything."""
+    verify_csrf(request, csrf_token)
+    suggestion = _get_suggestion(db, suggestion_id)
+    page = f"/admin/suggestions/{suggestion.id}"
+    original_id = _optional_id(duplicate_of, "suggestion")
+    original = None
+    if original_id is not None:
+        original = db.get(Suggestion, original_id)
+        if original is None:
+            raise AppError(f"There is no suggestion #{original_id}.", status_code=422)
+    before = {"duplicate_of_id": suggestion.duplicate_of_id}
+    try:
+        svc.set_duplicate(db, suggestion, original)
+    except svc.ReviewError as exc:
+        response = RedirectResponse(url=page, status_code=303)
+        set_flash(response, str(exc), category="error")
+        return response
+    record_audit(
+        db,
+        actor_id=current_user.id,
+        action=svc.AUDIT_DUPLICATE,
+        entity_type="suggestion",
+        entity_id=suggestion.id,
+        before=before,
+        after={"duplicate_of_id": suggestion.duplicate_of_id},
+        correlation_id=correlation_id,
+        ip_address=ip_address,
+    )
+    response = RedirectResponse(url=page, status_code=303)
+    set_flash(
+        response,
+        f"Marked as a duplicate of #{original.id}." if original else "Duplicate mark cleared.",
+    )
+    return response
+
+
+@router.post("/admin/suggestions/{suggestion_id}/town")
+def admin_link_suggestion_town(
+    suggestion_id: int,
+    request: Request,
+    db: DbSession,
+    correlation_id: CorrelationId,
+    ip_address: ClientIp,
+    current_user: ManageSuggestions,
+    city_id: str = Form(""),
+    csrf_token: str = Form(...),
+):
+    """Record which Bulletin town a town suggestion became, or clear it. The
+    town itself is added through the usual onboarding, never from here."""
+    verify_csrf(request, csrf_token)
+    suggestion = _get_suggestion(db, suggestion_id)
+    page = f"/admin/suggestions/{suggestion.id}"
+    town_id = _optional_id(city_id, "town")
+    town = None
+    if town_id is not None:
+        town = db.get(City, town_id)
+        if town is None:
+            raise AppError(f"There is no town #{town_id}.", status_code=422)
+    before = {"city_id": suggestion.city_id}
+    try:
+        svc.link_city(db, suggestion, town)
+    except svc.ReviewError as exc:
+        raise AppError(str(exc), status_code=422) from exc
+    record_audit(
+        db,
+        actor_id=current_user.id,
+        action=svc.AUDIT_TOWN,
+        entity_type="suggestion",
+        entity_id=suggestion.id,
+        before=before,
+        after={"city_id": suggestion.city_id},
+        correlation_id=correlation_id,
+        ip_address=ip_address,
+    )
+    response = RedirectResponse(url=page, status_code=303)
+    set_flash(response, f"Linked to {town.name}." if town else "Town link cleared.")
     return response
