@@ -11,7 +11,7 @@ online and gets Bulletin's usual online-event handling.
 from __future__ import annotations
 
 import re
-from datetime import date, time, timedelta
+from datetime import UTC, date, datetime, time, timedelta
 
 import httpx
 import pytest
@@ -379,7 +379,7 @@ def test_the_sweep_cleans_stored_hybrid_venues_without_waiting_for_a_reimport(
     cleaned: list = []
     found = hide_unattendable_events(db_session, apply=True, cleaned=cleaned)
     assert found == []
-    assert {event.title for event in cleaned} == {"Policy Forum", "Poetry Reading"}
+    assert {event.title for event, _ in cleaned} == {"Policy Forum", "Poetry Reading"}
     for event in (hybrid, corrected, place):
         db_session.refresh(event)
     assert hybrid.venue == "McKim Hall, Sandridge Auditorium"
@@ -388,8 +388,50 @@ def test_the_sweep_cleans_stored_hybrid_venues_without_waiting_for_a_reimport(
     assert all(event.is_active for event in (hybrid, corrected, place))
 
 
-def test_a_dry_run_changes_nothing(db_session, make_city, make_event):
-    event = make_event(make_city(), title="Policy Forum", venue=HYBRID_WITH_PASSCODE)
-    hide_unattendable_events(db_session, apply=False)
-    db_session.refresh(event)
-    assert event.venue == HYBRID_WITH_PASSCODE
+def test_a_dry_run_reports_the_place_that_would_remain_and_changes_nothing(
+    db_session, make_city, make_event
+):
+    city = make_city()
+    hybrid = make_event(city, title="Policy Forum", venue=HYBRID_WITH_PASSCODE)
+    online = make_event(city, title="Writing Group", canonical_url="https://x/2", venue=TEAMS)
+    cleaned: list = []
+    found = hide_unattendable_events(db_session, apply=False, cleaned=cleaned)
+    assert [(event.title, reason) for event, reason in found] == [("Writing Group", VIRTUAL)]
+    assert [(event.title, changes) for event, changes in cleaned] == [
+        ("Policy Forum", {"venue": "McKim Hall, Sandridge Auditorium"}),
+        ("Writing Group", {"venue": None}),
+    ]
+    for event in (hybrid, online):
+        db_session.refresh(event)
+    assert hybrid.venue == HYBRID_WITH_PASSCODE
+    assert online.venue == TEAMS
+    assert hybrid.is_active and online.is_active
+
+
+def test_a_cleaned_public_venue_marks_the_event_as_updated(db_session, make_city, make_event):
+    old = datetime(2026, 1, 1, tzinfo=UTC)
+    city = make_city()
+    shown = make_event(
+        city, title="Policy Forum", venue=HYBRID_WITH_PASSCODE, content_updated_at=old
+    )
+    # The admin correction is what visitors see, so cleaning the scraped venue
+    # under it is not a visible change.
+    hidden_under = make_event(
+        city,
+        title="Poetry Reading",
+        canonical_url="https://x/4",
+        venue=HYBRID,
+        corrected_venue="Love Library",
+        content_updated_at=old,
+    )
+    hide_unattendable_events(db_session, apply=True)
+    db_session.refresh(shown)
+    db_session.refresh(hidden_under)
+    assert shown.venue == "McKim Hall, Sandridge Auditorium"
+    assert _aware(shown.content_updated_at) > old
+    assert hidden_under.venue == "Oldfather Hall Room 107"
+    assert _aware(hidden_under.content_updated_at) == old
+
+
+def _aware(value: datetime) -> datetime:
+    return value if value.tzinfo else value.replace(tzinfo=UTC)

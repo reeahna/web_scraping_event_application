@@ -38,7 +38,11 @@ def main() -> None:
     db = SessionLocal()
     try:
         decoded = decode_stored_html_entities(db, apply=args.apply)
-        found = hide_unattendable_events(db, apply=args.apply)
+        cleaned: list = []
+        found = hide_unattendable_events(db, apply=args.apply, cleaned=cleaned)
+        for event, changes in cleaned:
+            shown = "; ".join(f"{field} -> {value!r}" for field, value in changes.items())
+            print(f"  [meeting details] #{event.id} {event.title}: {shown}")
         hidden = {event.id for event, _ in found}
         found += [
             (event, OUT_OF_TOWN)
@@ -55,6 +59,8 @@ def main() -> None:
     print(f"{verb} HTML entities in {len(decoded)} event(s).")
     by_reason = Counter(reason for _, reason in found)
     summary = ", ".join(f"{n} {reason}" for reason, n in sorted(by_reason.items())) or "none"
+    verb = "Removed" if args.apply else "Would remove"
+    print(f"{verb} meeting links or passcodes from {len(cleaned)} event(s).")
     verb = "Deactivated" if args.apply else "Would deactivate"
     print(f"{verb} {len(found)} event(s): {summary}.")
     if found and not args.apply:

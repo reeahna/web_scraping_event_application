@@ -488,7 +488,7 @@ class SchedulerRuntime:
                 cleaned: list = []
                 found = hide_unattendable_events(db, apply=True, cleaned=cleaned)
                 return [(event.title, reason) for event, reason in found], [
-                    event.id for event in cleaned
+                    event.id for event, _ in cleaned
                 ]
             finally:
                 db.close()

@@ -625,21 +625,36 @@ def event_not_attendable_reason(event) -> str | None:
 _LOCATION_FIELDS = ("venue", "address", "corrected_venue", "corrected_address")
 
 
-def remove_stored_meeting_details(event) -> bool:
-    """Take meeting links, meeting IDs and passcodes out of a stored event's
-    venue and address (and their admin corrections), keeping any physical
-    place written with them. True when anything was removed."""
-    changed = False
+def stored_meeting_details_cleanup(event) -> dict[str, str | None]:
+    """What taking meeting links, meeting IDs and passcodes out of a stored
+    event's venue and address (and their admin corrections) would leave, as
+    {field: new value}, keeping any physical place written with them. Empty
+    when there is nothing to take out. Changes nothing."""
+    changes: dict[str, str | None] = {}
     for field in _LOCATION_FIELDS:
         cleaned, found = without_meeting_details(getattr(event, field))
         if found:
-            setattr(event, field, cleaned)
-            changed = True
-    return changed
+            changes[field] = cleaned
+    return changes
+
+
+def remove_stored_meeting_details(event) -> dict[str, str | None]:
+    """Apply stored_meeting_details_cleanup to the event. A change to what a
+    visitor sees (the public venue or address) marks the event's content as
+    updated, like any other change to its details."""
+    from app.services.event_freshness import mark_if_changed, visitor_snapshot
+
+    changes = stored_meeting_details_cleanup(event)
+    if changes:
+        before = visitor_snapshot(event)
+        for field, value in changes.items():
+            setattr(event, field, value)
+        mark_if_changed(event, before)
+    return changes
 
 
 def hide_unattendable_events(
-    db: Session, *, apply: bool, cleaned: list[Any] | None = None
+    db: Session, *, apply: bool, cleaned: list[tuple[Any, dict]] | None = None
 ) -> list[tuple[Any, str]]:
     """Find active, unarchived events that are not attendable; deactivate them
     when `apply` is set. Returns (event, reason) for each one found, so a dry
@@ -647,10 +662,11 @@ def hide_unattendable_events(
     import-time filter existed. Reads the events in batches
     (app.services.event_sweeps), so memory stays flat as the table grows.
 
-    With `apply`, it also takes meeting links and passcodes out of every
-    active event's venue and address, so details stored before the import
-    rule existed stop showing without waiting for the source to be imported
-    again. Events cleaned that way are appended to `cleaned` when given."""
+    It also takes meeting links and passcodes out of every active event's
+    venue and address (with `apply`; a dry run only reports it), so details
+    stored before the import rule existed stop showing without waiting for the
+    source to be imported again. Each such event is appended to `cleaned`, when
+    given, as (event, {field: value it is or would be set to})."""
     from app.services.event_sweeps import active_event_batches
 
     found: list[tuple[Any, str]] = []
@@ -663,8 +679,12 @@ def hide_unattendable_events(
                 found.append((event, reason))
                 if apply:
                     event.is_active = False
-            if apply and remove_stored_meeting_details(event) and cleaned is not None:
-                cleaned.append(event)
+            if apply:
+                changes = remove_stored_meeting_details(event)
+            else:
+                changes = stored_meeting_details_cleanup(event)
+            if changes and cleaned is not None:
+                cleaned.append((event, changes))
         # Committing each batch keeps its work if the process is stopped part
         # way, and lets the unchanged events of the batch be freed.
         if apply:
