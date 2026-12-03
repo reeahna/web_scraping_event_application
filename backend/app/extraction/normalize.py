@@ -19,7 +19,7 @@ from zoneinfo import ZoneInfo
 
 from app.core.timezones import is_unset_zone, resolve_zone_name
 from app.extraction.date_ranges import parse_date_range
-from app.extraction.locations import has_venue
+from app.extraction.locations import has_venue, is_online_only_location
 from app.extraction.sanitize import strip_to_text
 from app.extraction.transform import apply_transformations, parse_date_value, parse_time_value
 from app.extraction.types import EventCandidate
@@ -38,6 +38,11 @@ END_ABSENT_MARKER = "end:absent_in_source"
 # source's administrator-set home venue rather than from the event itself.
 HOME_VENUE_MARKER = "venue:source_home_venue"
 HOME_VENUE_SOURCE_PATH = "source:home_venue"
+# In transformation_history when the source gave an online platform or stream
+# ("Online", "Via Live Webcast") as the venue or address. That text is not
+# stored as a place; app.services.attendability reads the marker as an
+# online-only event.
+ONLINE_LOCATION_MARKER = "venue:online_location"
 
 _ISO_DATETIME_SPLIT_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})T(.*)$")
 
@@ -353,7 +358,23 @@ def normalize_candidate(
     if raw.get("end_absent") is True and end_date is None and end_time is None:
         history.append(END_ABSENT_MARKER)
 
-    if config.home_venue_name and not has_venue({"venue": venue}):
+    online_location = False
+    if is_online_only_location(venue):
+        venue = None
+        paths = {k: v for k, v in paths.items() if k != "venue"}
+        online_location = True
+    if is_online_only_location(address):
+        address = None
+        paths = {k: v for k, v in paths.items() if k != "address"}
+        online_location = True
+    if online_location:
+        history.append(ONLINE_LOCATION_MARKER)
+
+    if (
+        config.home_venue_name
+        and not online_location
+        and not has_venue({"venue": venue})
+    ):
         # A source-level default, used only when the event names no venue.
         # Its address goes with it only when the event has none of its own.
         venue = config.home_venue_name

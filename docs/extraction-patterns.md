@@ -109,7 +109,19 @@ Every stored event date and time is the event's **local wall clock**, and
 - **Detail selectors** (`app/extraction/detail_pages.py`): `detail_<field>`
   selectors read the card's `detail_link`, or the event's `canonical_url` when
   the record has no detail link (an RSS or JSON feed), within
-  `max_detail_fetches`.
+  `max_detail_fetches`. The configure page shows "Maximum detail-page fetches"
+  for any pattern whose configuration has a detail selector (feed onboarding
+  sets it to 0). A run whose configuration has `detail_<field>` selectors but a
+  budget of 0 reads no page and says so
+  (`detail_selectors_disabled:max_detail_fetches_0`).
+- **Online-only locations** (`is_online_only_location` in
+  `app/extraction/locations.py`): a venue or address that names only an online
+  platform or stream ("Online", "Zoom", "Livestream", "Via Live Webcast") is not
+  stored as a place. Normalization leaves it empty, never fills a home venue for
+  that event, and records `venue:online_location` in the history, which the
+  attendability filter reads as an online-only event (excluded like one whose
+  venue says "Online"). A value that also names a place ("Kirk Hall and Online")
+  is kept.
 - **Locations** (`app/extraction/locations.py`): reads a schema.org `location`
   of any shape. The `json_ld_event` pattern uses it when `location.name` finds
   nothing, and `livewhale_json` falls back to `location_title`, `location_name`,

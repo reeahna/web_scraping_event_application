@@ -16,11 +16,39 @@
   token is minted on every login — session-fixation safe.
 - Cookies: `HttpOnly`, `SameSite=Lax`, `Secure` in production (`COOKIE_SECURE`).
 - CSRF: double-submit token on every state-changing form/POST (`app/core/csrf`).
-- Sign-in is social only (Google, Microsoft, Facebook, X, Yahoo). There is no password
-  login, so no password, reset token or verification token is ever stored.
-- `SUPERADMIN_EMAIL` grants Super Administrator, but only on a sign-in whose
-  provider has verified that address (Google). Microsoft, Facebook, X and Yahoo sign-ins
-  can't claim it.
+- Sign-in is social (Google, Microsoft, Facebook, X, Yahoo) or a one-time code sent
+  by email. There is no password login, so no password or reset token is ever stored.
+- Email codes: 6 random digits (`secrets`), valid 10 minutes, single use, stored only
+  as an HMAC-SHA256 keyed with `EMAIL_CODE_SECRET`, which is not in the database, so
+  a database-only copy cannot be brute-forced back to live codes. A new request
+  invalidates every earlier code for the address. A correct code is claimed with a
+  single conditional UPDATE (unused, not invalidated, unexpired, guesses left) that
+  must change exactly one row; wrong guesses are counted with an atomic increment.
+  5 wrong guesses end a code. Requests are limited per address (5/hour) and for
+  the whole site (`EMAIL_CODES_SITE_PER_HOUR`, 60/hour, and
+  `EMAIL_CODES_SITE_PER_DAY`, 400 per UTC day, under the sender's daily
+  quota). Per-IP limits (10
+  requests/hour, 30 wrong codes per 15 minutes) are behind
+  `EMAIL_CODE_IP_LIMITS_ENABLED`, off by default: behind Render's proxy
+  `request.client.host` is the proxy, and `X-Forwarded-For` is visitor-supplied
+  (uvicorn only trusts it from 127.0.0.1), so there is no trustworthy per-visitor
+  key yet. They will be turned on once the shared trusted client IP helper exists
+  and Render's header chain has been confirmed in production. These are fixed windows in
+  `sign_in_rate_counters` (keys hold a SHA-256 of the IP or email address), taken
+  with one conditional `UPDATE ... SET count = count + 1 WHERE count < limit`, so
+  they are shared across workers, survive restarts and cannot be exceeded by
+  simultaneous requests (no dependence on the process-local rate limiter). A code
+  check takes its slot before the code is examined and a correct code returns it.
+  Creating an account on a correct code is one transaction with its role; if the
+  same address is created at the same moment by another sign-in, the unique email
+  rejects the duplicate and the existing account is used. The reply, and its timing (the email is sent after
+  the response), are the same whether the address has an account, is disabled, is
+  over its hourly limit or is new while registration is closed. A correct code
+  counts as a verified address: it marks the email verified and unlinks unverified
+  social sign-ins on the account.
+- `SUPERADMIN_EMAIL` grants Super Administrator, but only on a sign-in that proves
+  the address: a provider that verifies it (Google) or an emailed code. Microsoft,
+  Facebook, X and Yahoo sign-ins can't claim it.
 - Registered users hold **zero** administrative permissions by default.
 
 ## OAuth (Phase 14)
