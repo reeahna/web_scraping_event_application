@@ -820,7 +820,7 @@ def test_limit_counters_hold_no_raw_addresses(code_settings, ip_limits, db_sessi
         db_session, code_settings, "private@example.com", ip_address="203.0.113.50"
     )
     keys = [c.key for c in db_session.query(SignInRateCounter)]
-    assert len(keys) == 3  # the IP, the address and the whole site
+    assert len(keys) == 4  # the IP, the address, and the site per hour and per day
     assert not any("private" in k or "203.0.113" in k for k in keys)
 
 
@@ -932,7 +932,7 @@ def test_with_ip_limits_off_no_ip_counter_is_kept(code_settings, db_session):
         ).pending
         assert pending is not None
     kinds = {c.key.split(":")[0] for c in db_session.query(SignInRateCounter)}
-    assert kinds == {"request-address", "request-site"}
+    assert kinds == {"request-address", "request-site", "request-site-day"}
 
 
 def test_forged_forwarding_headers_do_not_change_the_visitor_ip(
@@ -995,6 +995,57 @@ def test_the_site_wide_hourly_cap_holds_under_simultaneous_requests(
     assert db_session.query(EmailSignInCode).count() == 4
     details = {r.detail for r in db_session.query(SignInHistory).filter_by(outcome="refused")}
     assert details == {"hourly limit for the site"}
+
+
+def test_the_site_wide_daily_ceiling_holds_across_hours(code_settings, db_session):
+    """Each hour stays under its cap, but the day as a whole stops at the
+    daily ceiling, so a long busy day cannot pass the sender's daily quota."""
+    code_settings.email_codes_site_per_hour = 2
+    code_settings.email_codes_site_per_day = 5
+    day = datetime(2026, 12, 2, tzinfo=UTC)
+    issued = []
+    try:
+        for hour in range(4):
+            for i in range(2):
+                pending = email_sign_in.prepare_code(
+                    db_session, code_settings, f"day{hour}-{i}@example.com",
+                    now=day + timedelta(hours=hour, minutes=i),
+                ).pending
+                issued.append(pending is not None)
+        next_day = email_sign_in.prepare_code(
+            db_session, code_settings, "tomorrow@example.com",
+            now=day + timedelta(days=1, minutes=1),
+        ).pending
+    finally:
+        code_settings.email_codes_site_per_hour = 60
+        code_settings.email_codes_site_per_day = 400
+    assert issued == [True, True, True, True, True, False, False, False]
+    assert next_day is not None
+    details = [r.detail for r in db_session.query(SignInHistory).filter_by(outcome="refused")]
+    assert details == ["daily limit for the site"] * 3
+
+
+def test_the_site_wide_daily_ceiling_holds_under_simultaneous_requests(
+    code_settings, db_session
+):
+    code_settings.email_codes_site_per_day = 3
+    try:
+        results = _all_at_once([
+            (lambda db, i=i: email_sign_in.prepare_code(
+                db, code_settings, f"burst{i}@example.com"
+            ).pending is not None)
+            for i in range(10)
+        ])
+    finally:
+        code_settings.email_codes_site_per_day = 400
+    assert results.count(True) == 3 and results.count(False) == 7, results
+    assert db_session.query(EmailSignInCode).count() == 3
+
+
+def test_the_daily_ceiling_defaults_under_gmails_daily_quota():
+    settings = Settings(_env_file=None)
+    assert settings.email_codes_site_per_day <= 500
+    assert settings.email_codes_site_per_day < settings.email_codes_site_per_hour * 24
 
 
 # --- history retention runs on the scheduler ------------------------------------------

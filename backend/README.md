@@ -98,7 +98,9 @@ the newest works. Only an HMAC-SHA256 of each code is stored
 the database; email sign-in stays off without it). A correct code is claimed with
 one conditional database update, so two requests racing with the same code
 cannot both sign in. Limits: 5 codes per address per hour, 60 codes for the
-whole site per hour (`EMAIL_CODES_SITE_PER_HOUR`), 5 wrong guesses per code.
+whole site per hour (`EMAIL_CODES_SITE_PER_HOUR`) and 400 per UTC day
+(`EMAIL_CODES_SITE_PER_DAY`, set it under the sender's daily quota), 5 wrong
+guesses per code.
 Per-IP limits (10 code requests per IP address per hour, 30 wrong codes per IP
 address per 15 minutes) exist but stay off (`EMAIL_CODE_IP_LIMITS_ENABLED=false`)
 until the app has one shared, verified way to find a visitor's real IP behind
@@ -219,6 +221,7 @@ without any of it.
 | `EMAIL_SIGN_IN_ENABLED` | `false` | Sign in with a code sent by email (needs a backend that sends and `EMAIL_CODE_SECRET`) |
 | `EMAIL_CODE_SECRET` | unset | Key the codes are hashed with, 32+ characters; keep it out of the database and backups |
 | `EMAIL_CODES_SITE_PER_HOUR` | `60` | Sign-in codes the whole site may send per hour |
+| `EMAIL_CODES_SITE_PER_DAY` | `400` | Sign-in codes the whole site may send per UTC day; keep it under the sender's daily quota (Gmail about 500) |
 | `EMAIL_CODE_IP_LIMITS_ENABLED` | `false` | Per-IP code limits; keep off until visitor IPs can be trusted behind the proxy |
 | `SIGN_IN_HISTORY_RETENTION_DAYS` | `180` | How long sign-in history rows are kept (the scheduler cleans up hourly) |
 | `EMAIL_FROM` | `alerts@example.com` | Sender address (with Gmail SMTP, the Gmail address) |

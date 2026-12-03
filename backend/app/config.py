@@ -310,6 +310,11 @@ class Settings(BaseSettings):
     # email volume (and the sending account's daily quota) while the per-IP
     # limits are off.
     email_codes_site_per_hour: int = 60
+    # And per day (each UTC day), so a busy day cannot pass the sending
+    # account's daily quota even with every hour under its cap. 400 leaves
+    # room under Gmail's roughly 500 messages a day; set it to the quota of
+    # whichever sender is used.
+    email_codes_site_per_day: int = 400
     # Wrong guesses allowed on one code before it stops working, and wrong
     # codes one IP address may enter per 15-minute window (every check takes
     # a slot up front; a correct code gives it back).

@@ -25,7 +25,9 @@
   single conditional UPDATE (unused, not invalidated, unexpired, guesses left) that
   must change exactly one row; wrong guesses are counted with an atomic increment.
   5 wrong guesses end a code. Requests are limited per address (5/hour) and for
-  the whole site (`EMAIL_CODES_SITE_PER_HOUR`, 60/hour). Per-IP limits (10
+  the whole site (`EMAIL_CODES_SITE_PER_HOUR`, 60/hour, and
+  `EMAIL_CODES_SITE_PER_DAY`, 400 per UTC day, under the sender's daily
+  quota). Per-IP limits (10
   requests/hour, 30 wrong codes per 15 minutes) are behind
   `EMAIL_CODE_IP_LIMITS_ENABLED`, off by default: behind Render's proxy
   `request.client.host` is the proxy, and `X-Forwarded-For` is visitor-supplied

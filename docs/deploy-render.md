@@ -60,7 +60,9 @@ Gmail account):
    `SMTP_USERNAME` and `EMAIL_FROM` (the Gmail address), `SMTP_PASSWORD` (the
    app password), and `EMAIL_CODE_SECRET` (a random string of 32+ characters:
    `python -c "import secrets; print(secrets.token_urlsafe(48))"`). Alert emails
-   stay off unless `EMAIL_ENABLED=true` too.
+   stay off unless `EMAIL_ENABLED=true` too. The site sends at most
+   `EMAIL_CODES_SITE_PER_DAY` codes per UTC day (400 by default, under Gmail's
+   roughly 500 a day); lower it if the account also sends other mail.
 3. The sign-in page then shows an email box above the provider buttons. A code
    sent to `SUPERADMIN_EMAIL` also makes that address Super Administrator.
 

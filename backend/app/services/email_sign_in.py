@@ -13,7 +13,8 @@
    guesses left) that must change exactly one row, so two requests racing with
    the same code cannot both sign in.
 
-Limits (codes per address per hour, codes for the whole site per hour, and,
+Limits (codes per address per hour, codes for the whole site per hour and per
+day, and,
 when EMAIL_CODE_IP_LIMITS_ENABLED is on, codes per IP address per hour and code
 checks per IP address per 15 minutes) are fixed time windows counted in the database
 (`SignInRateCounter`), so they hold across web workers, instances and
@@ -63,6 +64,7 @@ CODE_TTL = timedelta(minutes=10)
 # Old codes are deleted once they are this old; none can still work.
 CODE_RETENTION = timedelta(days=1)
 HOUR = timedelta(hours=1)
+DAY = timedelta(days=1)
 QUARTER_HOUR = timedelta(minutes=15)
 
 # Deliberately loose: one @, no spaces, a dot in the domain. The real check is
@@ -321,6 +323,11 @@ def prepare_code(
             limit=settings.email_codes_site_per_hour, window=HOUR, now=now,
         ) is None:
             refusal = "hourly limit for the site"
+        elif reserve_slot(
+            db, "request-site-day", "all",
+            limit=settings.email_codes_site_per_day, window=DAY, now=now,
+        ) is None:
+            refusal = "daily limit for the site"
     if refusal:
         # Send nothing, and answer exactly as if a code had gone out.
         record_history(
