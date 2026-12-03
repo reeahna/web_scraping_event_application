@@ -496,6 +496,31 @@ def test_admin_menus_open_one_at_a_time(open_page, site, screen):
     assert "/admin/" in page.url
 
 
+def test_admin_reviews_a_suggestion(open_page, site, db_session):
+    from app.models.suggestion import Suggestion
+
+    original = Suggestion(kind="bug", title="Map stays grey", details="On the town page.")
+    again = Suggestion(kind="bug", title="Map stays grey", details="Same on iPhone.")
+    db_session.add_all([original, again])
+    db_session.commit()
+
+    page = open_page("admin")
+    page.goto(f"/admin/suggestions/{again.id}")
+    page.locator("#note-body").fill("Seen on Safari only.")
+    page.get_by_role("button", name="Add note").click()
+    expect(page.locator(".flash")).to_contain_text("Note added")
+    expect(page.locator(".suggestion-notes")).to_contain_text("Seen on Safari only.")
+
+    page.locator("#status").select_option("needs_info")
+    page.get_by_role("button", name="Save status").click()
+    expect(page.locator(".suggestion-history")).to_contain_text("New to Needs more info")
+
+    page.get_by_role("button", name=f"Mark as a duplicate of #{original.id}").click()
+    expect(page.locator(".flash")).to_contain_text(f"duplicate of #{original.id}")
+    page.get_by_role("link", name=re.compile(f"#{original.id} Map stays grey")).click()
+    expect(page.locator("body")).to_contain_text("Also asked by 1 other")
+
+
 def test_admin_confirmation_can_be_declined(open_page, site, db_session):
     town = site["town"]
     page = open_page("admin")

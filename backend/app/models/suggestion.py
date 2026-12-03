@@ -8,6 +8,7 @@ from app.database import Base
 from app.models.base import utcnow
 
 if TYPE_CHECKING:
+    from app.models.city import City
     from app.models.user import User
 
 
@@ -40,11 +41,56 @@ class Suggestion(Base):
     # Optional reply address left by a visitor who was not signed in.
     contact_email: Mapped[str | None] = mapped_column(String(320), default=None)
     status: Mapped[str] = mapped_column(String(16), default="new", index=True)
+    # The single notes box admins used before notes had their own table.
+    # Copied into suggestion_notes by migration d4b8e2f6a1c3 and no longer
+    # written; kept so nothing stored is lost.
     admin_notes: Mapped[str | None] = mapped_column(Text, default=None)
+    # An admin's judgement that this asks for the same thing as another
+    # suggestion. Set only by hand: possible matches are suggested, never
+    # linked automatically. Cleared if the other one is deleted.
+    duplicate_of_id: Mapped[int | None] = mapped_column(
+        ForeignKey("suggestions.id", ondelete="SET NULL"), index=True, default=None
+    )
+    # For a town suggestion: the Bulletin town it became, once it is added.
+    city_id: Mapped[int | None] = mapped_column(
+        ForeignKey("cities.id", ondelete="SET NULL"), index=True, default=None
+    )
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
     user: Mapped["User | None"] = relationship()
+    duplicate_of: Mapped["Suggestion | None"] = relationship(
+        remote_side="Suggestion.id", foreign_keys=[duplicate_of_id]
+    )
+    city: Mapped["City | None"] = relationship()
+    notes: Mapped[list["SuggestionNote"]] = relationship(
+        back_populates="suggestion",
+        cascade="all, delete-orphan",
+        order_by="(SuggestionNote.created_at.desc(), SuggestionNote.id.desc())",
+    )
+
+
+class SuggestionNote(Base):
+    """An internal note on a suggestion. Only admins holding reports.view
+    ever see these; they are never shown to the person who sent it. Notes are
+    only added, never edited, so each keeps who wrote it and when."""
+
+    __tablename__ = "suggestion_notes"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    suggestion_id: Mapped[int] = mapped_column(
+        ForeignKey("suggestions.id", ondelete="CASCADE"), index=True
+    )
+    # Empty for notes carried over from the old notes box (who wrote those was
+    # never recorded) and for notes whose author's account was deleted.
+    author_id: Mapped[int | None] = mapped_column(
+        ForeignKey("users.id", ondelete="SET NULL"), default=None
+    )
+    body: Mapped[str] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+    suggestion: Mapped[Suggestion] = relationship(back_populates="notes")
+    author: Mapped["User | None"] = relationship()
 
 
 class AnonymousFeedbackDay(Base):
