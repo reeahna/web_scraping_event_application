@@ -54,7 +54,9 @@
   <label for="detail_page_selector">Detail-page selector (optional)</label>
   <input type="text" id="detail_page_selector" name="detail_page_selector" value="{{ form.detail_page_selector }}" />
   {{ field_error(errors, "detail_page_selector") }}
+  {% endif %}
 
+  {% if "max_detail_fetches" in shown %}
   <label for="max_detail_fetches">Maximum detail-page fetches</label>
   <input type="number" id="max_detail_fetches" name="max_detail_fetches" value="{{ form.max_detail_fetches }}" min="0" />
   {{ field_error(errors, "max_detail_fetches") }}
