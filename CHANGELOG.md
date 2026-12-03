@@ -76,7 +76,7 @@ lines. Lines may use `**bold**`, `` `code` `` and `[links](https://...)`.
 - You can sign in with just your email address: enter it, and we email you a 6-digit code to type in. No password and no Google account needed. (#145)
 
 ### Admin and behind the scenes
-- Administrators can try the live site as an ordinary signed-in visitor with a dedicated test account. Its suggestions and bug reports skip notifications and stay out of the Suggestions list unless you tick **Show test submissions**, its visits are left out of the visitor log, and it can reset itself from My Account. (#PRNUM)
+- Administrators can try the live site as an ordinary signed-in visitor with a dedicated test account. Its suggestions and bug reports skip notifications and stay out of the Suggestions list unless you tick **Show test submissions**, its visits are left out of the visitor log, and it can reset itself from My Account. (#162)
 
 ## [1.13.0] - 2026-11-25
 
