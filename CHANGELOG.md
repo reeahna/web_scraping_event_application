@@ -72,6 +72,9 @@ lines. Lines may use `**bold**`, `` `code` `` and `[links](https://...)`.
 
 ## [Unreleased]
 
+### For everyone
+- You can sign in with just your email address: enter it, and we email you a 6-digit code to type in. No password and no Google account needed. (#145)
+
 ## [1.13.0] - 2026-11-25
 
 ### For everyone
