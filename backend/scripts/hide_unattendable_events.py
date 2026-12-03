@@ -6,7 +6,8 @@ That is anything that is not something a college student would go to
 event that a source still lists is taken down the next time it is scraped.
 This clears the rest in one pass. It also decodes HTML entities left in
 titles, venues and addresses imported before they were decoded ("Rock &amp;
-Roll"). It lists what it would change and changes nothing unless --apply is
+Roll"). With --apply it also removes meeting links and passcodes from active
+events' venues and addresses. It lists what it would change and changes nothing unless --apply is
 given.
 
 Usage (from backend/, with its venv active):

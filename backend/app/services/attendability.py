@@ -26,7 +26,7 @@ from urllib.parse import urlsplit
 
 from sqlalchemy.orm import Session
 
-from app.extraction.locations import is_online_only_location
+from app.extraction.locations import is_online_only_location, without_meeting_details
 from app.extraction.normalize import ONLINE_LOCATION_MARKER
 
 VIRTUAL = "virtual"
@@ -622,22 +622,49 @@ def event_not_attendable_reason(event) -> str | None:
     )
 
 
-def hide_unattendable_events(db: Session, *, apply: bool) -> list[tuple[Any, str]]:
+_LOCATION_FIELDS = ("venue", "address", "corrected_venue", "corrected_address")
+
+
+def remove_stored_meeting_details(event) -> bool:
+    """Take meeting links, meeting IDs and passcodes out of a stored event's
+    venue and address (and their admin corrections), keeping any physical
+    place written with them. True when anything was removed."""
+    changed = False
+    for field in _LOCATION_FIELDS:
+        cleaned, found = without_meeting_details(getattr(event, field))
+        if found:
+            setattr(event, field, cleaned)
+            changed = True
+    return changed
+
+
+def hide_unattendable_events(
+    db: Session, *, apply: bool, cleaned: list[Any] | None = None
+) -> list[tuple[Any, str]]:
     """Find active, unarchived events that are not attendable; deactivate them
     when `apply` is set. Returns (event, reason) for each one found, so a dry
     run can be reviewed first. Used to clean up events imported before the
     import-time filter existed. Reads the events in batches
-    (app.services.event_sweeps), so memory stays flat as the table grows."""
+    (app.services.event_sweeps), so memory stays flat as the table grows.
+
+    With `apply`, it also takes meeting links and passcodes out of every
+    active event's venue and address, so details stored before the import
+    rule existed stop showing without waiting for the source to be imported
+    again. Events cleaned that way are appended to `cleaned` when given."""
     from app.services.event_sweeps import active_event_batches
 
     found: list[tuple[Any, str]] = []
     for batch in active_event_batches(db):
         for event in batch:
+            # Decided on the stored values: a venue that is only a meeting
+            # link marks the event as online.
             reason = event_not_attendable_reason(event)
             if reason:
                 found.append((event, reason))
                 if apply:
                     event.is_active = False
+            if apply and remove_stored_meeting_details(event) and cleaned is not None:
+                cleaned.append(event)
         # Committing each batch keeps its work if the process is stopped part
         # way, and lets the unchanged events of the batch be freed.
         if apply:

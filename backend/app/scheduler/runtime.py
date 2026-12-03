@@ -482,17 +482,26 @@ class SchedulerRuntime:
             return
         from app.services.attendability import hide_unattendable_events
 
-        def sweep() -> list[tuple[str, str]]:
+        def sweep() -> tuple[list[tuple[str, str]], list[int]]:
             db = self._session_factory()
             try:
-                found = hide_unattendable_events(db, apply=True)
-                return [(event.title, reason) for event, reason in found]
+                cleaned: list = []
+                found = hide_unattendable_events(db, apply=True, cleaned=cleaned)
+                return [(event.title, reason) for event, reason in found], [
+                    event.id for event in cleaned
+                ]
             finally:
                 db.close()
 
         try:
             async with self._sweep_lock:
-                hidden = await asyncio.to_thread(sweep)
+                hidden, cleaned_ids = await asyncio.to_thread(sweep)
+            if cleaned_ids:
+                logger.info(
+                    "removed meeting links from the venue of %d event(s): %s",
+                    len(cleaned_ids),
+                    ", ".join(str(event_id) for event_id in cleaned_ids),
+                )
             for title, reason in hidden:
                 logger.info("took down %s event: %s", reason, title)
             if hidden:
