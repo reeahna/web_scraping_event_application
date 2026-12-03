@@ -24,6 +24,7 @@ from app.config import get_settings
 from app.models.ai_label_batch import AiLabelBatch
 from app.models.event import Event
 from app.models.event_category import EventCategory
+from app.services import ai_label_reuse
 from app.services.ai_categorizer import (
     PROMPT_VERSION,
     CallStats,
@@ -308,6 +309,8 @@ def queue_status(db: Session, *, now: datetime | None = None) -> dict:
         status["oldest_waiting_hours"] = round(max(hours, 0.0), 1)
     else:
         status["oldest_waiting_hours"] = None
+    # Category reuse: its mode, plus 24-hour counts when it is not off.
+    status["reuse"] = ai_label_reuse.reuse_status(db, now=now)
     return status
 
 
@@ -580,6 +583,46 @@ def label_models() -> list[str]:
     return models
 
 
+def _categories_by_id(by_slug: dict[str, EventCategory]) -> dict[int, EventCategory]:
+    return {category.id: category for category in by_slug.values()}
+
+
+def reuse_maintenance(
+    session_factory: Callable[[], Session], *, now: datetime | None = None
+) -> dict[str, int] | None:
+    """Category reuse work that costs no model quota (see
+    app.services.ai_label_reuse): the historical sweep (Step A) and the daily
+    re-check of reused labels. Runs at the start of every drain and also
+    while the main model is waiting for its rate limit. Does nothing (and
+    returns None) unless labeling is enabled and AI_LABEL_REUSE_MODE is
+    "shadow" or "on". Never raises: reuse must never stop labeling."""
+    mode = ai_label_reuse.reuse_mode()
+    if mode == ai_label_reuse.OFF or not scheduled_categorization_enabled():
+        return None
+    db = session_factory()
+    try:
+        _options, by_slug = _category_options(db)
+        if not by_slug:
+            return None
+        categories = _categories_by_id(by_slug)
+        main = label_models()[0]
+        db.commit()
+        totals = ai_label_reuse.history_sweep(
+            db, mode=mode, main_model=main, categories=categories
+        )
+        checked = ai_label_reuse.revalidate(db, main_model=main, categories=categories, now=now)
+        totals.update({f"revalidated_{name}": value for name, value in checked.items()})
+        if totals.get("reused") or totals.get("shadowed") or checked.get("stale"):
+            logger.info("category reuse: %s", totals)
+        return totals
+    except Exception as exc:  # noqa: BLE001
+        db.rollback()
+        logger.warning("category reuse maintenance failed: %s", exc)
+        return None
+    finally:
+        db.close()
+
+
 def drain_categorization_queue(
     session_factory: Callable[[], Session],
     *,
@@ -613,6 +656,7 @@ def drain_categorization_queue(
     size = limit or batch_size()
     main, *backups = label_models()
 
+    reuse_maintenance(session_factory, now=now)
     db = session_factory()
     try:
         options, by_slug = _category_options(db)
@@ -727,9 +771,20 @@ def _label_batch(
     model: str,
     size: int,
 ) -> int:
-    """One main-model batch: final labels, which may hide events."""
+    """One main-model batch: final labels, which may hide events.
+
+    With category reuse on, the batch holds at most one event per
+    identical-words group, and after the batch is committed the group's
+    waiting copies may take its fresh category (see
+    app.services.ai_label_reuse). With reuse off or in shadow, the batch is
+    exactly what it always was."""
     provider = provider_name() or "unknown"
-    events = pending_events(db).limit(size).all()
+    mode = ai_label_reuse.reuse_mode()
+    if mode == ai_label_reuse.ON:
+        candidates = pending_events(db).limit(size * ai_label_reuse.SELECT_FACTOR).all()
+        events = ai_label_reuse.one_per_group(candidates, size)
+    else:
+        events = pending_events(db).limit(size).all()
     if not events:
         # Nothing new is waiting: give needs-review events their periodic
         # extra try, so an inconclusive answer is never final.
@@ -752,7 +807,36 @@ def _label_batch(
     )
     prune_batch_history(db)
     db.commit()
+    if mode != ai_label_reuse.OFF:
+        _after_batch_reuse(db, events, labels, by_slug, model, mode)
     return labeled
+
+
+def _after_batch_reuse(
+    db: Session,
+    events: list[Event],
+    labels: dict[int, EventLabel],
+    by_slug: dict[str, EventCategory],
+    model: str,
+    mode: str,
+) -> None:
+    """Reuse work after the model's batch is committed: shadow outcomes and
+    copies of fresh answers (Step C). Runs in its own transactions and never
+    raises, so it can never undo or block the model's labels."""
+    try:
+        labeled = [
+            event for event in events
+            if (label := labels.get(event.id)) is not None and label.category in by_slug
+        ]
+        if mode == ai_label_reuse.SHADOW:
+            ai_label_reuse.record_shadow_outcomes(db, labeled)
+        fresh = [(event.id, labels[event.id].keep) for event in labeled]
+        ai_label_reuse.propagate_fresh(
+            db, fresh, mode=mode, main_model=model, categories=_categories_by_id(by_slug)
+        )
+    except Exception as exc:  # noqa: BLE001
+        db.rollback()
+        logger.warning("category reuse after a batch failed: %s", exc)
 
 
 def label_with_backup(
