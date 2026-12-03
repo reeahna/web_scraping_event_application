@@ -54,6 +54,13 @@ def _home_town_filter_on(monkeypatch):
         ("Bethlehem, Pa.", ("Bethlehem", "PA")),
         ("Winston-Salem, N.C.", ("Winston-Salem", "NC")),
         ("Main Hall, Mo", None),  # no period: not read as a state
+        (
+            "Turnberry Marina, 19735 Turnberry Way, Aventura, Aventura, Florida - 33180",
+            ("Aventura", "FL"),
+        ),
+        ("Washington, D.C. (Medstar Capitals IcePlex)", ("Washington", "DC")),
+        ("Hobey Baker Rink, Princeton, NJ (Main Rink)", ("Princeton", "NJ")),
+        ("Oldfather Hall Room 107, and online at Zoom (https://unl.zoom.us/x)", None),
         (None, None),
     ],
 )
@@ -440,6 +447,19 @@ def test_title_naming_another_campus(title, other):
 
 
 @pytest.mark.parametrize(
+    "title,other",
+    [
+        ("Practice for Women's VB Club @ Purdue Indy", True),
+        ("Purdue Fort Wayne Mastodons Watch", True),
+        ("Purdue Indy 500 Watch Party", False),
+        ("Purdue Women's Volleyball vs Indiana", False),
+    ],
+)
+def test_names_other_purdue_campus(title, other):
+    assert names_other_campus(title, "West Lafayette") is other
+
+
+@pytest.mark.parametrize(
     "title,away",
     [
         ("University of Loyola Chicago Club Softball Series", True),
@@ -472,6 +492,8 @@ def test_other_schools_tournament(title, away):
         ("Lehigh University Women's Golf vs Lehigh Invitational", False),
         ("IU vs Michigan Away Game Tailgate", True),
         ("IU Football Watch Party: Away Game vs Michigan", False),
+        ("Away Games v.s. Ohio University", True),
+        ("Away Games: A Band Night", False),
     ],
 )
 def test_away_regatta(title, away):
