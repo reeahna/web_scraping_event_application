@@ -74,10 +74,14 @@ class Settings(BaseSettings):
     # one-time state record, so this keeps an anonymous visitor from filling
     # that table.
     sign_in_starts_per_15_minutes: int = 30
-    # A "Sign in as the test user" button on the sign-in page, for trying the
-    # site as an ordinary signed-in person in development or staging without a
-    # Google/Microsoft/Facebook account. The account (TEST_USER_EMAIL, a
-    # Registered User) is created on its first use. Anyone who can reach the
+    # The test account (app.services.test_user): an ordinary Registered User
+    # for trying the site while signed in. TEST_USER_EMAIL names it. On the
+    # live site its holder signs in with an email code like anyone else, which
+    # proves they hold that inbox; only then is the account marked as the test
+    # account. The default is an .invalid address that can receive no mail.
+    #
+    # TEST_LOGIN_ENABLED adds a "Sign in as the test user" button to the
+    # sign-in page, for development or staging only. Anyone who can reach the
     # page can use the button, so the app refuses to start with it on when
     # APP_ENV=production.
     test_login_enabled: bool = False
@@ -397,6 +401,15 @@ class Settings(BaseSettings):
                 "TEST_LOGIN_ENABLED lets anyone sign in without a password and "
                 "cannot be used with APP_ENV=production."
             )
+        return self
+
+    @model_validator(mode="after")
+    def _test_account_is_never_the_superadmin(self) -> "Settings":
+        # The test account must stay an ordinary Registered User, and the
+        # SUPERADMIN_EMAIL address is made a Super Administrator on sign-in.
+        test, admin = self.test_user_email, self.superadmin_email
+        if test and admin and test.strip().lower() == admin.strip().lower():
+            raise ValueError("TEST_USER_EMAIL must not be the SUPERADMIN_EMAIL address.")
         return self
 
     @model_validator(mode="after")

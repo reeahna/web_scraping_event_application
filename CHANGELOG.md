@@ -72,6 +72,9 @@ lines. Lines may use `**bold**`, `` `code` `` and `[links](https://...)`.
 
 ## [Unreleased]
 
+### Admin and behind the scenes
+- Administrators can try the live site as an ordinary signed-in visitor with a dedicated test account. Its suggestions and bug reports skip notifications and stay out of the Suggestions list unless you tick **Show test submissions**, its visits are left out of the visitor log, and it can reset itself from My Account. (#162)
+
 ## [1.14.0] - 2026-12-02
 
 ### For everyone
