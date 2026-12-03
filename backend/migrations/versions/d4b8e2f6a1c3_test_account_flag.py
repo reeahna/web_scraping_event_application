@@ -1,7 +1,7 @@
 """test account flag on users and suggestions
 
 Revision ID: d4b8e2f6a1c3
-Revises: c1e5a9d3f7b2
+Revises: c3a7e1f9b2d5
 
 Adds users.is_test_account (set only by the server when the person proves
 they hold the TEST_USER_EMAIL inbox) and suggestions.is_test (copied from the
@@ -16,7 +16,7 @@ import sqlalchemy as sa
 from alembic import op
 
 revision: str = "d4b8e2f6a1c3"
-down_revision: str | None = "c1e5a9d3f7b2"
+down_revision: str | None = "c3a7e1f9b2d5"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 

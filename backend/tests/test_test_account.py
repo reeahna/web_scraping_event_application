@@ -373,3 +373,17 @@ def test_reset_needs_sign_in_and_csrf(client, test_account):
             follow_redirects=False,
         )
         assert resp.status_code in (303, 401)
+
+
+def test_anonymous_feedback_is_never_test(client, outbox, make_user, login, db_session):
+    make_user(email="boss@example.com", role_name=ADMINISTRATOR)
+    client.get("/feedback")
+    resp = _post(client, "/feedback", kind="bug", title="Anon bug", details="no account")
+    assert resp.status_code == 303
+    row = db_session.scalar(select(Suggestion).where(Suggestion.title == "Anon bug"))
+    assert row.user_id is None and row.is_test is False
+    assert db_session.scalars(
+        select(Notification).where(Notification.related_resource_id == row.id)
+    ).all()
+    login("boss@example.com")
+    assert "Anon bug" in client.get("/admin/suggestions").text
