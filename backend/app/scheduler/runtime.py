@@ -196,6 +196,14 @@ class SchedulerRuntime:
                 id="college_towns", max_instances=1, coalesce=True, misfire_grace_time=None,
                 next_run_time=datetime.now(UTC),
             )
+        # Sign-in history retention (and expired email codes and limit
+        # counters): hourly, so the retention period holds whether or not
+        # anyone asks for an email code. A cheap indexed delete.
+        self._scheduler.add_job(
+            self._sign_in_retention_tick, "interval", hours=1,
+            id="sign_in_retention", max_instances=1, coalesce=True, misfire_grace_time=None,
+            next_run_time=datetime.now(UTC) + timedelta(minutes=10),
+        )
         self._scheduler.start()
 
     async def _heartbeat_tick(self) -> None:
@@ -430,6 +438,23 @@ class SchedulerRuntime:
         except Exception as exc:  # noqa: BLE001 - a tick must never kill the loop
             logger.warning("category photo refill failed: %s", exc)
             report_exception(exc, job="category_photos")
+
+    async def _sign_in_retention_tick(self) -> None:
+        if not self._is_leader:
+            return
+        from app.config import get_settings
+        from app.services.email_sign_in import purge_expired
+
+        db = self._session_factory()
+        try:
+            deleted = purge_expired(db, get_settings())
+            if any(deleted.values()):
+                logger.info("sign-in retention removed %s", deleted)
+        except Exception as exc:  # noqa: BLE001 - a tick must never kill the loop
+            logger.warning("sign-in retention failed: %s", exc)
+            report_exception(exc, job="sign_in_retention")
+        finally:
+            db.close()
 
     async def _home_town_sweep_tick(self) -> None:
         if not self._is_leader:

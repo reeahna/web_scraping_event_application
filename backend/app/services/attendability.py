@@ -26,6 +26,9 @@ from urllib.parse import urlsplit
 
 from sqlalchemy.orm import Session
 
+from app.extraction.locations import is_online_only_location
+from app.extraction.normalize import ONLINE_LOCATION_MARKER
+
 VIRTUAL = "virtual"
 CONFERENCE = "conference"
 CERTIFICATION = "certification"
@@ -55,12 +58,6 @@ _CANCELLED_TITLE = _rx(
 _VIRTUAL_TITLE = _rx(
     r"\b(virtual(?!\s+reality)|online|webinar|web\s*cast|livestream(ed)?|live[- ]stream(ed)?|"
     r"zoom|teleconference)\b"
-)
-# The venue/address field holding a platform rather than a place.
-_VIRTUAL_PLACE = _rx(
-    r"^\s*(online( event| only)?|virtual( event| only)?|zoom( meeting)?|microsoft teams|"
-    r"teams|webex|google meet|livestream|web(inar)?|internet|tbd online|to be announced online)"
-    r"\s*\.?$"
 )
 # A venue that names only platforms, in two or more parts: "Online - Zoom",
 # "Virtual - Teams", "Zoom - Online", "Online via Zoom". A part naming a place
@@ -521,8 +518,12 @@ def not_attendable_reason(
     source_category: str | None = None,
     raw: dict[str, Any] | None = None,
     url: str | None = None,
+    online_location: bool = False,
 ) -> str | None:
     """Why this is not an event someone can turn up to, or None when it is.
+
+    `online_location` is True when normalization found that the event's venue
+    or address named only an online platform and so left it empty.
 
     The reason is one of CANCELLED, VIRTUAL, CONFERENCE, CERTIFICATION,
     DEADLINE, INTERNAL, PROFESSIONAL or AUDIENCE, recorded so an excluded event
@@ -547,7 +548,7 @@ def not_attendable_reason(
             return VIRTUAL
     if _VIRTUAL_TITLE.search(title) or _VIRTUAL_DESCRIPTION.search(description):
         return VIRTUAL
-    if any(_VIRTUAL_PLACE.match(v) for v in (venue, address) if v):
+    if online_location or any(is_online_only_location(v) for v in (venue, address) if v):
         return VIRTUAL
     # A platform-only venue in several parts says the session is online, but
     # that alone does not hide it: only when it is also aimed at instructors.
@@ -605,6 +606,7 @@ def candidate_not_attendable_reason(candidate) -> str | None:
         source_category=candidate.source_category,
         raw=candidate.raw,
         url=candidate.canonical_url,
+        online_location=ONLINE_LOCATION_MARKER in (candidate.transformation_history or ()),
     )
 
 
