@@ -394,7 +394,6 @@ from tests.extraction_helpers import html_handler, patched_http_fetch
         ("Ph.D. Students and Postdocs: AGU Practice Presentations", INTERNAL),
         ("Dissertation Talk: Toward Physical Audio Scaling", INTERNAL),
         ("Panama Participant Training", INTERNAL),
-        ("Research Funding Strategies in the Face of Adversity", INTERNAL),
         ("[CLASS FULL] ELL - Evening Chat", DEADLINE),
         ("Building Hours - RSF", INTERNAL),
         ("EBB Exam Software Drop-In Hour", INTERNAL),
@@ -576,6 +575,8 @@ def test_not_attendable_titles(title, reason):
         "Talk About Your Dissertation Over Coffee",
         "Participant Training Day Concert",
         "Thriving After College: Alumni Panel",
+        # An open panel ("Audience: Everyone") at Drexel: kept.
+        "Research Funding Strategies in the Face of Adversity",
         "What Is Cancel Culture?",
         "Adult LEGO® Club",
         "Reading Period Study Break",

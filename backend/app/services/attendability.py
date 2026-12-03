@@ -497,9 +497,8 @@ _INTERNAL_TITLE = _rx(
     r"^\s*defense announ\w*ment\b|\bmandatory\)? training\b|^\s*exec interviews\b|"
     r"\bpocus practice\b|"
     # "Ph.D. Students and Postdocs: AGU Practice Presentations", "Dissertation Talk:
-    # Sensing Molecules", "Panama Participant Training", "Research Funding Strategies".
+    # Sensing Molecules", "Panama Participant Training".
     r"\bpractice presentations?\b|^\s*dissertation talk\b|\bparticipant training\s*$|"
-    r"\bresearch funding strateg(y|ies)\b|"
     # "Officer Check In - Indianapolis", "MCBGP first-year rotation reports", "Faculty
     # Entrepreneur Connect", "Your Teaching, Your Evidence, Your SoTL Story", "Teaching
     # Book Club Fall 2026".
