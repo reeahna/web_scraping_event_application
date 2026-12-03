@@ -29,9 +29,25 @@ _PLACEHOLDER_RE = re.compile(
 
 _MAX_VENUE_LENGTH = 200
 
+# A venue or address that names an online platform or stream and no place:
+# "Online", "Zoom", "Livestream", "Via Live Webcast". It is not a physical
+# venue. A value that also names a place ("Kirk Hall and Online") is a hybrid
+# event's and does not match.
+_ONLINE_ONLY_RE = re.compile(
+    r"^\s*(via\s+)?(online( event| only)?|virtual( event| only)?|zoom( meeting)?|"
+    r"microsoft teams|teams|webex|google meet|livestream|web(inar)?|internet|tbd online|"
+    r"to be announced online|(live\s+)?web\s*cast|live[- ]?stream(ed)?)\s*\.?\s*$",
+    re.IGNORECASE,
+)
+
 
 def is_placeholder_venue(value: Any) -> bool:
     return isinstance(value, str) and bool(_PLACEHOLDER_RE.match(value))
+
+
+def is_online_only_location(value: Any) -> bool:
+    """True when a venue or address names only an online platform or stream."""
+    return isinstance(value, str) and bool(_ONLINE_ONLY_RE.match(strip_to_text(value)))
 
 
 def has_venue(raw: dict[str, Any]) -> bool:
