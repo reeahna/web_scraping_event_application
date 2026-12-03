@@ -42,7 +42,7 @@ class Suggestion(Base):
     contact_email: Mapped[str | None] = mapped_column(String(320), default=None)
     status: Mapped[str] = mapped_column(String(16), default="new", index=True)
     # The single notes box admins used before notes had their own table.
-    # Copied into suggestion_notes by migration d4b8e2f6a1c3 and no longer
+    # Copied into suggestion_notes by migration 628a79c07ccd and no longer
     # written; kept so nothing stored is lost.
     admin_notes: Mapped[str | None] = mapped_column(Text, default=None)
     # An admin's judgement that this asks for the same thing as another
