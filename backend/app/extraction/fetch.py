@@ -17,6 +17,7 @@ from urllib.parse import urljoin
 
 import httpx
 
+from app.core.url_safety import same_origin
 from app.extraction.challenge import find_marker
 from app.extraction.network_safety import (
     BlockedHostError,
@@ -128,6 +129,12 @@ def describe_block_reason(reason: str | None) -> str | None:
             "request before it reached the site. This response is only obtainable inside a "
             "real browser session, so it cannot be imported via scheduled HTTP requests."
         )
+    if reason.startswith("token_step:"):
+        return (
+            "The site's token step failed, so the event listing was not requested. The "
+            "token URL must answer on the same site with one short token "
+            f"({reason.removeprefix('token_step:')})."
+        )
     if reason == "browser_rendering_disabled":
         return (
             "This configuration requires browser rendering, but restricted browser "
@@ -198,6 +205,10 @@ class HttpFetchStrategy:
             except BlockedHostError as exc:
                 return _blocked_response(
                     request.url, current_url, f"ssrf_blocked:{exc}", time.monotonic() - start
+                )
+            if request.same_origin_as and not same_origin(safe_url, request.same_origin_as):
+                return _blocked_response(
+                    request.url, request.url, "cross_origin_redirect", time.monotonic() - start
                 )
 
             outcome = await self._attempt_with_retries(

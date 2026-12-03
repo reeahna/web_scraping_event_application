@@ -72,6 +72,8 @@ lines. Lines may use `**bold**`, `` `code` `` and `[links](https://...)`.
 
 ## [Unreleased]
 
+## [1.14.0] - 2026-12-02
+
 ### For everyone
 - You can sign in with just your email address: enter it, and we email you a 6-digit code to type in. No password and no Google account needed. (#145)
 - You no longer need to sign in to suggest a feature or report a bug on **New features / bug fixes**. Leave your email if you'd like a reply. (#146)
