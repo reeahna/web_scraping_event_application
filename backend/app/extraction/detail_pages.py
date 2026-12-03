@@ -31,6 +31,14 @@ from app.schemas.extraction import SiteConfiguration
 
 _DETAIL_FIELD_PREFIX = "detail_"
 
+# Run warning: the configuration reads fields from event pages, but its budget
+# of event-page fetches is 0, so no page is read and those fields stay empty.
+DETAIL_SELECTORS_DISABLED_WARNING = "detail_selectors_disabled:max_detail_fetches_0"
+
+
+def has_detail_field_selectors(config: SiteConfiguration) -> bool:
+    return any(name.startswith(_DETAIL_FIELD_PREFIX) for name in config.field_selectors)
+
 
 def _detail_url(candidate: EventCandidate) -> str | None:
     link = candidate.raw.get("detail_link") or candidate.raw.get("canonical_url")

@@ -262,6 +262,16 @@ def test_town_filters_apply_and_clear(open_page, site):
     assert _results_count(page) == 2
     expect(page.get_by_text("Lecture on Great Lakes Transit")).to_have_count(0)
 
+    # "Not started yet" is a labelled checkbox; every event here is in the
+    # coming days, so ticking it keeps all three.
+    page.goto("/city/ann-arbor")
+    page.locator("summary.filter-more-toggle").click()
+    page.get_by_label("Not started yet").check()
+    page.get_by_role("button", name="Apply filters").click()
+    page.wait_for_url(re.compile(r"upcoming_only=1"))
+    expect(page.get_by_label("Not started yet")).to_be_checked()
+    assert _results_count(page) == 3
+
     # Search by title.
     page.goto("/city/ann-arbor")
     page.locator("#q").fill("Orchestra")

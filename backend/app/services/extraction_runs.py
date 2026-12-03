@@ -22,7 +22,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 
 from sqlalchemy.orm import Session
@@ -39,13 +39,19 @@ from app.core.onboarding import (
     UNSUPPORTED,
 )
 from app.core.onboarding import can_transition as _can_transition
+from app.core.redaction import REDACTED, ephemeral_secret
 from app.core.timezones import local_date, resolve_zone_name
+from app.core.url_safety import same_origin
 from app.extraction.browser import (
     BrowserRenderFetchStrategy,
     BrowserStructuredResponseFetchStrategy,
 )
 from app.extraction.dedup import dedupe_within_run
-from app.extraction.detail_pages import enrich_with_detail_pages
+from app.extraction.detail_pages import (
+    DETAIL_SELECTORS_DISABLED_WARNING,
+    enrich_with_detail_pages,
+    has_detail_field_selectors,
+)
 from app.extraction.detection import run_detection as detect_patterns
 from app.extraction.diagnostics import (
     describe_zero_event_response,
@@ -65,7 +71,12 @@ from app.extraction.normalize import normalize_candidate
 from app.extraction.pagination import build_pagination_strategy
 from app.extraction.recurrence import expand_candidates
 from app.extraction.registry import REGISTRY
-from app.extraction.request_recipe import render_recipe
+from app.extraction.request_recipe import (
+    TOKEN_MAX_BYTES,
+    parse_token,
+    render_recipe,
+    with_token,
+)
 from app.extraction.types import (
     EventCandidate,
     ExtractionResult,
@@ -745,6 +756,65 @@ async def _fetch_legacy_pages(
     return first_response, response, max_events_reached
 
 
+def _token_step_blocked(response: FetchResponse, problem: str) -> FetchResponse:
+    """A failed token step as the run's response: blocked, with the body (which
+    could hold a token-like value) dropped."""
+    return replace(
+        response, body=b"", body_hash=hashlib.sha256(b"").hexdigest(),
+        headers={}, blocked_reason=f"token_step:{problem}",
+    )
+
+
+async def _fetch_recipe_token(
+    recipe, fetch: FetchStrategy, config: SiteConfiguration, now: datetime, timezone: str | None
+) -> str | FetchResponse:
+    """Run a recipe's token step: one GET to its same-site token URL through
+    the same fetch strategy as every other request (SSRF checks on every hop),
+    with every hop held to the endpoint's origin before it connects, the body
+    capped just above TOKEN_MAX_BYTES, and the recipe's own headers (e.g.
+    Referer). Returns the token, or a blocked FetchResponse that stops the run.
+    The token lives only in the caller's run; it is never stored or logged."""
+    step = recipe.token_step
+    rendered = render_recipe(recipe, now_utc=now, timezone=timezone)
+    headers = {k: v for k, v in rendered.headers.items() if k.lower() != "content-type"}
+    token_fetch_config = config.fetch.model_copy(
+        update={"max_response_bytes": TOKEN_MAX_BYTES}
+    )
+    response = await fetch.fetch(
+        FetchRequest(url=step.url, headers=headers, same_origin_as=recipe.endpoint),
+        token_fetch_config,
+    )
+    if response.blocked_reason is not None:
+        return _token_step_blocked(response, response.blocked_reason)
+    if not 200 <= response.status_code < 300:
+        return _token_step_blocked(response, f"http_{response.status_code}")
+    if not same_origin(response.final_url, recipe.endpoint):
+        # Unreachable through HttpFetchStrategy (same_origin_as stops earlier);
+        # kept for any other FetchStrategy.
+        return _token_step_blocked(response, "cross_origin_redirect")
+    if response.truncated or len(response.body) > TOKEN_MAX_BYTES:
+        return _token_step_blocked(response, "response_too_large")
+    token = parse_token(response.body)
+    if token is None:
+        return _token_step_blocked(response, "not_a_token")
+    return token
+
+
+def _scrub_token(response: FetchResponse, token: str) -> FetchResponse:
+    """`response` with `token` removed from every URL and header it carries,
+    so nothing the run records (final URL, redirects, diagnostics) holds it."""
+    def scrub(text: str) -> str:
+        return text.replace(token, REDACTED) if text else text
+
+    return replace(
+        response,
+        request_url=scrub(response.request_url),
+        final_url=scrub(response.final_url),
+        redirect_history=tuple(scrub(u) for u in response.redirect_history),
+        headers={k: scrub(v) for k, v in response.headers.items()},
+    )
+
+
 async def _fetch_recipe_pages(
     config: SiteConfiguration,
     pattern,
@@ -761,6 +831,37 @@ async def _fetch_recipe_pages(
     recipe = config.request_recipe
     timezone = resolve_zone_name(config.timezone, fallback_timezone)
     now = datetime.now(UTC)
+    if recipe.token_step is None:
+        return await _walk_recipe_pages(
+            config, pattern, fetch, all_candidates, warnings, response_hash_by_page,
+            now=now, timezone=timezone, token=None,
+        )
+    token_result = await _fetch_recipe_token(recipe, fetch, config, now, timezone)
+    if isinstance(token_result, FetchResponse):
+        return token_result, token_result, False
+    with ephemeral_secret(token_result):
+        return await _walk_recipe_pages(
+            config, pattern, fetch, all_candidates, warnings, response_hash_by_page,
+            now=now, timezone=timezone, token=token_result,
+        )
+
+
+async def _walk_recipe_pages(
+    config: SiteConfiguration,
+    pattern,
+    fetch: FetchStrategy,
+    all_candidates: list[EventCandidate],
+    warnings: list[str],
+    response_hash_by_page: dict[str, str],
+    *,
+    now: datetime,
+    timezone: str | None,
+    token: str | None,
+) -> tuple[FetchResponse | None, FetchResponse | None, bool]:
+    """The page walk behind _fetch_recipe_pages. With a token (from the
+    recipe's token step) each request carries it, every hop must stay on the
+    endpoint's origin, and each response is scrubbed of it before use."""
+    recipe = config.request_recipe
     seen_hashes: set[str] = set()
     first_response: FetchResponse | None = None
     response: FetchResponse | None = None
@@ -772,11 +873,16 @@ async def _fetch_recipe_pages(
             recipe, now_utc=now, timezone=timezone,
             page_offset=offset, page_number=page_index + 1,
         )
+        if token is not None:
+            rendered = with_token(rendered, recipe.token_step.query_param, token)
         request = FetchRequest(
             url=rendered.endpoint, method=rendered.method,
             headers=rendered.headers, params=rendered.params, json_body=rendered.json_body,
+            same_origin_as=recipe.endpoint if token is not None else None,
         )
         response = await fetch.fetch(request, config.fetch)
+        if token is not None:
+            response = _scrub_token(response, token)
         if first_response is None:
             first_response = response
         if response.blocked_reason is not None:
@@ -887,6 +993,12 @@ async def _execute_pipeline(
         wants_detail_fetch = bool(config.detail_page_selector) or any(
             key.startswith("detail_") for key in config.field_selectors
         )
+        if (
+            config.max_detail_fetches == 0
+            and all_candidates
+            and has_detail_field_selectors(config)
+        ):
+            warnings.append(DETAIL_SELECTORS_DISABLED_WARNING)
         if wants_detail_fetch:
             all_candidates = await enrich_with_detail_pages(
                 all_candidates, _detail_fetch_strategy(config, fetch), config
