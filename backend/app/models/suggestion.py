@@ -1,7 +1,7 @@
 from datetime import datetime
 from typing import TYPE_CHECKING
 
-from sqlalchemy import DateTime, ForeignKey, String, Text
+from sqlalchemy import Boolean, DateTime, ForeignKey, String, Text, false
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.database import Base
@@ -38,6 +38,12 @@ class Suggestion(Base):
     details: Mapped[str | None] = mapped_column(Text, default=None)
     status: Mapped[str] = mapped_column(String(16), default="new", index=True)
     admin_notes: Mapped[str | None] = mapped_column(Text, default=None)
+    # Sent by the test account (copied from User.is_test_account when it is
+    # sent). Stored and validated like any other; only hidden from the normal
+    # admin list and sent without a notification.
+    is_test: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default=false(), index=True
+    )
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
