@@ -61,6 +61,9 @@ def _home_town_filter_on(monkeypatch):
         ("Washington, D.C. (Medstar Capitals IcePlex)", ("Washington", "DC")),
         ("Hobey Baker Rink, Princeton, NJ (Main Rink)", ("Princeton", "NJ")),
         ("Oldfather Hall Room 107, and online at Zoom (https://unl.zoom.us/x)", None),
+        ("Building 550, Peterson Laboratory", None),
+        ("Room 12, Lilly Library", None),
+        ("100 Main St, Lab", None),
         (None, None),
     ],
 )
@@ -460,6 +463,32 @@ def test_names_other_purdue_campus(title, other):
 
 
 @pytest.mark.parametrize(
+    "title,other",
+    [
+        ("Los Angeles Canes | 2026 ACC Championship Game Watch", True),
+        ("Louisville Canes | 2026 ACC Championship Game Watch", True),
+        ("Miami Canes | Holiday Social", False),
+        ("Canes | Watch Party at the Rat", False),
+        ("Candy Canes | Holiday Craft Night", False),
+    ],
+)
+def test_names_other_canes_chapter(title, other):
+    assert names_other_campus(title, "Coral Gables") is other
+
+
+@pytest.mark.parametrize(
+    "title,other",
+    [
+        ("UF Jacksonville Meet & Greet - Brass Tacks Coffee Co.", True),
+        ("UF Health Jacksonville Info Session", True),
+        ("Jacksonville Jaguars Watch Party", False),
+    ],
+)
+def test_names_uf_jacksonville(title, other):
+    assert names_other_campus(title, "Gainesville") is other
+
+
+@pytest.mark.parametrize(
     "title,away",
     [
         ("University of Loyola Chicago Club Softball Series", True),
@@ -494,6 +523,8 @@ def test_other_schools_tournament(title, away):
         ("IU Football Watch Party: Away Game vs Michigan", False),
         ("Away Games v.s. Ohio University", True),
         ("Away Games: A Band Night", False),
+        ("D2 at University of Illinois", True),
+        ("D2 Hockey vs Iowa State", False),
     ],
 )
 def test_away_regatta(title, away):

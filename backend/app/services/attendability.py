@@ -180,6 +180,8 @@ _AUDIENCE_TITLE = _rx(
     r"teensy weensy|^\s*family time(?=\s*$)|youth research class(es)?|music (and|&) movement|"
     # "Art for Little Ones", "Tiny to Two", "Little Makers", "Senior Cardio Sculpt".
     r"for little ones|tiny to two|^\s*little makers|senior cardio|"
+    # "Baby Gym", "Thriving After Your 40s", "Dream Bus at Creekside Elementary".
+    r"^\s*baby gym\s*$|after your [4-9]0s|\bat [\w'’]+ elementary( school)?\s*$|"
     # "1st and 2nd Grade Book Club", "Little Builders: Books and Block Play", "Youth
     # Chess Club", "Matt Heaton Family Sing-along", "Read to a Dog!", "Rainbow Elders".
     r"\d(st|nd|rd|th)( (and|&) \d(st|nd|rd|th))? grade|block play|"
@@ -278,6 +280,9 @@ _SERVICE_TITLE = _rx(
     # Advising | FlexMed Drop-Ins", "ISS Study Week + Express Travel Signatures".
     r"\blawyer in the library\b|\bmasshire\b|\badvising\b.*\bdrop[- ]ins?\b|"
     r"\btravel signatures?\b|"
+    # "Madison Writing Assistance at Hawthorne", "Eviction Defense Center @Central Com",
+    # "ESL Conversation Club @West".
+    r"\bwriting assistance at\b|\beviction defense center\b|^\s*esl conversation\b|"
     # "Nutritious U Food Pantry (West Bank Skyway)", "West Bank Skyway December 8
     # Clothing Closet", "Pop-up Counselor: Dr. Dylan Harrell".
     r"\bfood pantry\s*(\([^)]*\))?\s*$|\bclothing closet\s*$|^\s*pop-?up counselor\b|"
@@ -377,6 +382,10 @@ _DEADLINE_TITLE = _rx(
     # to West House", "Rotaract Club Membership Application", "Thanksgiving To
     # Go Order Pick Up".
     r"\bopen call to artists\b|"
+    # "Call for Participants: Humanities Data Visualization", "... Order by Tuesday.",
+    # "All Aboard the Polar Express! - PROGRAM FULL", "Herbal Tea Blends (RSVP Full)".
+    r"^\s*call for participants\b|\border by (mon|tues|wednes|thurs|fri|satur|sun)day\b|"
+    r"\bprogram full\s*$|\(rsvp full\)\s*$|"
     r"\bcall for (proposals|artists|papers|submissions|entries)\b|^\s*register for\b|"
     r"\[\w+ sign-?ups\]|^\s*apply (to|for)\b|\bmembership application\b|"
     r"\bapply\b.*\btoday!?\s*$|\border pick ?-?up\b|^\s*\[(class )?full\]|^\s*tour full\b"
@@ -487,6 +496,10 @@ _INTERNAL_TITLE = _rx(
     # "OB-GYN POCUS Practice".
     r"^\s*defense announ\w*ment\b|\bmandatory\)? training\b|^\s*exec interviews\b|"
     r"\bpocus practice\b|"
+    # "Ph.D. Students and Postdocs: AGU Practice Presentations", "Dissertation Talk:
+    # Sensing Molecules", "Panama Participant Training", "Research Funding Strategies".
+    r"\bpractice presentations?\b|^\s*dissertation talk\b|\bparticipant training\s*$|"
+    r"\bresearch funding strateg(y|ies)\b|"
     # "Officer Check In - Indianapolis", "MCBGP first-year rotation reports", "Faculty
     # Entrepreneur Connect", "Your Teaching, Your Evidence, Your SoTL Story", "Teaching
     # Book Club Fall 2026".
