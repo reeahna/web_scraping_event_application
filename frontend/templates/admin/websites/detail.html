@@ -126,6 +126,7 @@
         <tr><th>Pagination</th><td>{{ r.pagination_kind }}</td></tr>
         <tr><th>Referer preserved</th><td>{{ "Yes" if r.referer_present else "No" }}</td></tr>
         <tr><th>Public token</th><td>{% if r.public_token_present %}<span class="badge badge-muted">present</span> <span class="audit-meta">{{ r.public_token_hint or "redacted" }}</span>{% else %}None{% endif %}</td></tr>
+        <tr><th>Token step</th><td>{% if r.token_step %}Fetched each run from <code>{{ r.token_step.url }}</code> into <code>{{ r.token_step.query_param }}</code> (never stored){% else %}None{% endif %}</td></tr>
       </tbody>
     </table>
   </details>

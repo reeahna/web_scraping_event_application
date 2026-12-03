@@ -222,6 +222,29 @@ array (`[{...}, ...]`), which lets the same mapping serve other event APIs of
 that shape, such as library calendars that answer with a bare list. Pair it with
 a `request_recipe` when the API needs a date window in its query.
 
+**Token step.** Some Simpleview sites only answer the `find/` API when the
+request carries a short-lived public token that the site's own page first asks
+for from a small endpoint on the same site. A `request_recipe` can say so with
+`token_step: {"url": "<token URL on the endpoint's site>", "query_param":
+"token"}`. Each HTTP run then makes one GET to that URL through the same
+SSRF-safe fetch layer (same Referer as the listing request), reads at most 512
+bytes, accepts only one URL-safe token (8 to 256 of `A-Z a-z 0-9 _ -`, bare or
+as a JSON string) and puts it in that query parameter on every page of that run.
+Every hop of the token request, and of each listing request that carries the
+token, must share the endpoint's scheme, host and port; this is checked before
+each hop connects, so a cross-site redirect is refused, not followed. An error
+status, an oversized body or anything that isn't a token stops the run as
+blocked (`token_step:...`) before the listing is requested.
+
+The token is never stored. The configuration holds only the URL and the
+parameter name (that is all the admin page shows), the token is removed from
+every URL and header the run records, and while the run uses it the token is
+replaced with `[redacted]` in app log lines, logged tracebacks and Sentry events
+and breadcrumbs (`app/core/redaction.py`). The next run fetches a fresh one.
+Sources without a `token_step` behave exactly as before. A browser-executed
+source ignores the token step (the page fetches its own token).
+Nothing in the code names a site: the token URL is configuration.
+
 **`paged_json_events`.** First-party event APIs shaped like a Spring Data
 page: records in a top-level `content` array (or `items`/`results`/`records`/
 `data` beside page metadata such as `totalPages`, `number`, `last`). Record key
