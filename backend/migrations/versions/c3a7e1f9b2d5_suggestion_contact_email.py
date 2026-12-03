@@ -1,7 +1,7 @@
 """anonymous feedback: contact email and daily counter
 
 Revision ID: c3a7e1f9b2d5
-Revises: c3f7a2d9e1b4
+Revises: c1e5a9d3f7b2
 
 Lets visitors who are not signed in send feature ideas and bug reports:
 
@@ -17,7 +17,7 @@ import sqlalchemy as sa
 from alembic import op
 
 revision: str = "c3a7e1f9b2d5"
-down_revision: str | None = "c3f7a2d9e1b4"
+down_revision: str | None = "c1e5a9d3f7b2"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 

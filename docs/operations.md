@@ -74,6 +74,11 @@ and `docs/scheduler.md`. The scheduler is the single owner of all background wor
 - **Geocode cache / alert deliveries**: retain; both are deduplication ledgers.
 - **Visitor log** (`site_visitor_days`, `site_page_days`): deleted automatically
   after `VISIT_RETENTION_DAYS` (default 180) by the web process itself, once a day.
+- **Sign-in history** (`sign_in_history`), **email sign-in codes** and **their
+  limit counters**: deleted automatically by the scheduler's hourly
+  `sign_in_retention` job (history after `SIGN_IN_HISTORY_RETENTION_DAYS`,
+  default 180; codes and counters after a day), whether or not anyone asks for
+  a code. Deleting an account deletes its codes and history at once.
 
 ## Privacy & deletion
 
