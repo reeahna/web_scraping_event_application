@@ -21,8 +21,10 @@ from app.core.templating import render
 from app.dependencies import ClientIp, CorrelationId, DbSession
 from app.models.ai_label_batch import AiLabelBatch
 from app.models.ai_label_evaluation import AiLabelEvaluation
+from app.models.ai_label_reuse import AiLabelReuse
 from app.models.event import Event
 from app.models.user import User
+from app.services import ai_label_reuse
 from app.services.ai_categorization import (
     label_models,
     model_cooldown_until,
@@ -49,6 +51,7 @@ OverrideCategory = Annotated[User, Depends(require_permission("events.override_c
 
 RECENT_BATCHES = 50
 NEEDS_REVIEW_SHOWN = 100
+REUSED_SHOWN = 50
 
 
 def _models(db: DbSession) -> list[dict]:
@@ -87,6 +90,17 @@ def overview_page(request: Request, current_user: ViewEvents, db: DbSession):
     evaluations = (
         db.query(AiLabelEvaluation).order_by(AiLabelEvaluation.id.desc()).limit(10).all()
     )
+    reused = (
+        db.query(AiLabelReuse)
+        .filter(
+            AiLabelReuse.mode == ai_label_reuse.APPLIED,
+            AiLabelReuse.reverted_at.is_(None),
+            AiLabelReuse.staled_at.is_(None),
+        )
+        .order_by(AiLabelReuse.id.desc())
+        .limit(REUSED_SHOWN)
+        .all()
+    )
     return render(
         request,
         "admin/ai_labeling.html",
@@ -96,6 +110,7 @@ def overview_page(request: Request, current_user: ViewEvents, db: DbSession):
             "batches": batches,
             "needs_review": needs_review,
             "evaluations": evaluations,
+            "reused": reused,
             "candidate_model": get_settings().groq_eval_candidate_model,
         },
     )
@@ -168,6 +183,43 @@ async def retry_event(
     target = next if next.startswith("/admin/") and not next.startswith("//") else "/admin"
     response = RedirectResponse(target, status_code=303)
     set_flash(response, "Event sent back for AI labeling.")
+    return response
+
+
+@router.post("/events/{event_id}/revert-reuse")
+async def revert_reuse(
+    event_id: int,
+    request: Request,
+    db: DbSession,
+    correlation_id: CorrelationId,
+    ip_address: ClientIp,
+    current_user: OverrideCategory,
+    csrf_token: str = Form(...),
+):
+    """Undo a reused category: the event gets back exactly what it had and
+    returns to the normal queue. Visibility is not touched."""
+    verify_csrf(request, csrf_token)
+    await reject_unexpected_form_fields(request, {"csrf_token"})
+    if db.get(Event, event_id) is None:
+        raise NotFoundError("Event not found")
+    db.commit()
+    count = ai_label_reuse.revert(db, event_id=event_id)
+    record_audit(
+        db,
+        actor_id=current_user.id,
+        action="ai_label_reuse_reverted",
+        entity_type="event",
+        entity_id=event_id,
+        after={"reverted": count},
+        correlation_id=correlation_id,
+        ip_address=ip_address,
+    )
+    response = RedirectResponse("/admin/ai-labeling", status_code=303)
+    set_flash(
+        response,
+        "Reused category reverted; the event is back in the queue."
+        if count else "Nothing to revert for that event.",
+    )
     return response
 
 

@@ -371,6 +371,12 @@ class SchedulerRuntime:
             return
         now = datetime.now(UTC)
         if self._categorization_cooldown_until and now < self._categorization_cooldown_until:
+            # Category reuse costs no model quota, so it keeps working while
+            # the model waits (it does nothing unless AI_LABEL_REUSE_MODE is
+            # set; it never raises).
+            from app.services.ai_categorization import reuse_maintenance
+
+            await asyncio.to_thread(reuse_maintenance, self._session_factory)
             return
         from app.services.ai_categorization import batch_size as categorization_batch_size
         from app.services.ai_categorization import drain_categorization_queue
