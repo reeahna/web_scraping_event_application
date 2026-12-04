@@ -455,6 +455,8 @@ def test_title_naming_another_campus(title, other):
         ("Practice for Women's VB Club @ Purdue Indy", True),
         ("Purdue Fort Wayne Mastodons Watch", True),
         ("Purdue Indy 500 Watch Party", False),
+        ("Advisor Drop In - Indianapolis", True),
+        ("Indianapolis Colts Watch Party", False),
         ("Purdue Women's Volleyball vs Indiana", False),
     ],
 )
@@ -525,6 +527,9 @@ def test_other_schools_tournament(title, away):
         ("Away Games: A Band Night", False),
         ("D2 at University of Illinois", True),
         ("D2 Hockey vs Iowa State", False),
+        ("Ice Hockey Game @ Indiana 12/4", True),
+        ("Ice Hockey Club Game vs. Indiana 12/5", False),
+        ("Board Game @ The Bluebird", False),
     ],
 )
 def test_away_regatta(title, away):

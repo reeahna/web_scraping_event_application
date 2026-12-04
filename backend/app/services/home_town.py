@@ -121,7 +121,10 @@ _OTHER_CAMPUS_TITLES_BY_TOWN = {
         r"[-–]\s*(Indianapolis|Indy|Fort Wayne|Evansville|South Bend|Gary)\s*$"
     ),
     # "Practice for Women's VB Club @ Purdue Indy".
-    "west lafayette": re.compile(r"\bPurdue (Indy|Indianapolis|Fort Wayne|Northwest)\b(?! ?500)"),
+    "west lafayette": re.compile(
+        # "Advisor Drop In - Indianapolis": the Indianapolis campus's own listing.
+        r"\bPurdue (Indy|Indianapolis|Fort Wayne|Northwest)\b(?! ?500)|[-–]\s*Indianapolis\s*$"
+    ),
     # Alumni chapters elsewhere: "Los Angeles Canes | 2026 ACC Championship Game Watch".
     "coral gables": re.compile(
         r"^\s*(?!(Miami|Candy)\b)[A-Z][A-Za-z.]*( [A-Z][A-Za-z.]*)? Canes \|"
@@ -241,7 +244,10 @@ _AWAY_GAME = re.compile(
 # Or a club's own listing: "Away Games v.s. Ohio University".
 _AWAY_TAILGATE = re.compile(
     # "D2 at University of Illinois": a club hockey team's road game.
-    r"\baway game tailgate\b|^\s*away games? (v\.?s\.?|at|@)\s|^\s*D[123] at\s", re.IGNORECASE
+    r"\baway game tailgate\b|^\s*away games? (v\.?s\.?|at|@)\s|^\s*D[123] at\s"
+    # "Ice Hockey Game @ Indiana 12/4".
+    r"|\b(hockey|soccer|lacrosse|rugby|volleyball|basketball|baseball|softball) game @\s",
+    re.IGNORECASE
 )
 _WATCH_PARTY = re.compile(r"\b(watch|viewing|screening)\b", re.IGNORECASE)
 
