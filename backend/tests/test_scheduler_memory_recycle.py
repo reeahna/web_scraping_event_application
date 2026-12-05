@@ -1,0 +1,133 @@
+"""The scheduler logs its memory and restarts itself when idle and over a cap.
+
+A long-lived scheduler keeps the memory its busiest imports reached, so the
+container total climbed a step every scrape window (Dec 2026). Each process now
+logs its resident size, and an idle scheduler over the cap stops so start.sh can
+start a fresh one, releasing the leader row so the new one takes over at once.
+"""
+
+from __future__ import annotations
+
+import logging
+from datetime import UTC, datetime
+
+import pytest
+
+from app.config import get_settings
+from app.core.process_memory import current_rss_mb, memory_log_line
+from app.models import SchedulerLeader
+from app.scheduler.runtime import SchedulerRuntime
+from app.services.scheduler import LEADER_ROW_ID, release_leadership, try_become_leader
+
+
+@pytest.fixture
+def recycle_settings(monkeypatch):
+    settings = get_settings()
+    monkeypatch.setattr(settings, "scheduler_recycle_rss_mb", 250)
+    monkeypatch.setattr(settings, "scheduler_recycle_min_uptime_seconds", 0)
+    monkeypatch.setattr(settings, "memory_log_seconds", 3600)
+    return settings
+
+
+def _runtime(rss: float | None, calls: list[str]) -> SchedulerRuntime:
+    return SchedulerRuntime(
+        holder="test-holder",
+        on_recycle=lambda: calls.append("recycle"),
+        rss_reader=lambda: rss,
+    )
+
+
+def test_current_rss_mb_reads_vmrss(tmp_path):
+    status = tmp_path / "status"
+    status.write_text("Name:\tpython\nVmRSS:\t  262144 kB\nThreads:\t4\n")
+    assert current_rss_mb(status) == 256
+
+
+def test_current_rss_mb_none_without_proc(tmp_path):
+    assert current_rss_mb(tmp_path / "missing") is None
+    assert memory_log_line("web", None) == "memory web: rss unavailable"
+    assert memory_log_line("web", 301.4) == "memory web: rss=301MB"
+
+
+@pytest.mark.asyncio
+async def test_idle_over_cap_recycles_once(recycle_settings):
+    calls: list[str] = []
+    runtime = _runtime(300, calls)
+    await runtime._memory_tick()
+    await runtime._memory_tick()
+    assert calls == ["recycle"]
+
+
+@pytest.mark.asyncio
+async def test_under_cap_does_not_recycle(recycle_settings):
+    calls: list[str] = []
+    runtime = _runtime(200, calls)
+    await runtime._memory_tick()
+    assert calls == []
+
+
+@pytest.mark.asyncio
+async def test_busy_does_not_recycle(recycle_settings):
+    calls: list[str] = []
+    runtime = _runtime(300, calls)
+    runtime._queued_website_ids.add(7)
+    await runtime._memory_tick()
+    assert calls == []
+    runtime._queued_website_ids.clear()
+    async with runtime._sweep_lock:
+        await runtime._memory_tick()
+    assert calls == []
+    await runtime._memory_tick()
+    assert calls == ["recycle"]
+
+
+@pytest.mark.asyncio
+async def test_min_uptime_and_switches(recycle_settings, monkeypatch):
+    calls: list[str] = []
+    monkeypatch.setattr(recycle_settings, "scheduler_recycle_min_uptime_seconds", 3600)
+    await _runtime(300, calls)._memory_tick()
+    assert calls == []
+
+    monkeypatch.setattr(recycle_settings, "scheduler_recycle_min_uptime_seconds", 0)
+    monkeypatch.setattr(recycle_settings, "scheduler_recycle_rss_mb", 0)
+    await _runtime(300, calls)._memory_tick()
+    await _runtime(None, calls)._memory_tick()
+    assert calls == []
+
+    monkeypatch.setattr(recycle_settings, "scheduler_recycle_rss_mb", 250)
+    no_callback = SchedulerRuntime(holder="x", rss_reader=lambda: 300)
+    await no_callback._memory_tick()  # nothing to call; must not raise
+
+
+@pytest.mark.asyncio
+async def test_memory_line_logged_hourly(recycle_settings, caplog):
+    runtime = _runtime(120, [])
+    with caplog.at_level(logging.INFO):
+        await runtime._memory_tick()
+        await runtime._memory_tick()
+    lines = [r.getMessage() for r in caplog.records if r.getMessage().startswith("memory ")]
+    assert lines == ["memory scheduler: rss=120MB"]
+
+
+def test_release_leadership_only_by_holder(db_session):
+    assert try_become_leader(db_session, "a") is True
+    assert release_leadership(db_session, "b") is False
+    assert db_session.get(SchedulerLeader, LEADER_ROW_ID) is not None
+    assert release_leadership(db_session, "a") is True
+    db_session.expire_all()
+    assert db_session.get(SchedulerLeader, LEADER_ROW_ID) is None
+    # The next process takes over at once rather than waiting for staleness.
+    assert try_become_leader(db_session, "b") is True
+
+
+@pytest.mark.asyncio
+async def test_shutdown_releases_leadership(db_session):
+    db_session.add(SchedulerLeader(id=LEADER_ROW_ID, holder="old", heartbeat_at=datetime.now(UTC)))
+    db_session.commit()
+    runtime = SchedulerRuntime(holder="old")
+    runtime._is_leader = True
+    runtime._scheduler.start(paused=True)
+    await runtime.shutdown()
+    db_session.expire_all()
+    assert db_session.get(SchedulerLeader, LEADER_ROW_ID) is None
+    assert try_become_leader(db_session, "new") is True

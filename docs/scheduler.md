@@ -30,6 +30,23 @@ python -m app.scheduler
 
 If a second scheduler process is started by mistake it claims the DB leader row
 only if the current leader's heartbeat has gone stale; otherwise it stays idle.
+A scheduler that shuts down cleanly gives up the leader row, so its
+replacement takes over on its first heartbeat instead of after 90 seconds.
+
+### Memory recycle
+
+The scheduler and the web server share one 512 MB instance. A long-lived
+scheduler keeps the memory its biggest imports reached, so the container total
+climbs a step every scrape window. Every 10 minutes the scheduler checks its
+resident memory; when it is idle (no import running or queued, no sweep) and
+over `SCHEDULER_RECYCLE_RSS_MB` (default 250, 0 = off), and has been up at least
+`SCHEDULER_RECYCLE_MIN_UPTIME_SECONDS` (default 3600), it stops itself the same
+way SIGTERM does and `start.sh` starts a fresh one 5 seconds later. The web
+server is not restarted. A fresh scheduler re-runs the on-start jobs (sweeps
+at +2 and +7 minutes), as after a deploy.
+
+Both processes log `memory web: rss=...MB` / `memory scheduler: rss=...MB`
+every `MEMORY_LOG_SECONDS` (default 3600, 0 = off).
 This is a safety net, not a substitute for running a single instance.
 
 ## How it works
