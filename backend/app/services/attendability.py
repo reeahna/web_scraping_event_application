@@ -191,7 +191,7 @@ _AUDIENCE_TITLE = _rx(
     # "Central- Read to a Therapy Cat", "Hora de cuentos", "Story Starters Welcome &
     # Wonder", "Brown Club of Baltimore Holiday Happy Hour".
     r"^\s*([\w ]+-\s*)?read to (a (therapy )?(dog|cat)|(therapy )?(dogs|cats))|rainbow elders|"
-    r"^\s*hora de cuentos\b|^\s*story starters\b|^\s*brown club of (?!(rhode island|providence)\b)|"
+    r"^\s*hora de cuentos\b|^\s*story starters\b|\bbrown club of (?!(rhode island|providence)\b)|"
     # "Time for A,B,C's & 1,2,3's", "Youth Drop-in Chess", "Memory Cafe".
     r"a, ?b, ?c['’]?s|^\s*youth drop[- ]in chess|^\s*memory caf[eé]|"
     # "Bilingual Baby Bounce", "Building Little Readers", "Discovery Tykes", "Little

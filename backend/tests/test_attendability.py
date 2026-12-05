@@ -407,6 +407,7 @@ from tests.extraction_helpers import html_handler, patched_http_fetch
         ("Hora de cuentos", AUDIENCE),
         ("Story Starters Welcome & Wonder: Where curiosity and kindness begin", AUDIENCE),
         ("Brown Club of Baltimore Holiday Happy Hour", AUDIENCE),
+        ("2027 Brown Club of Boston: Volunteering at Cradles to Crayons", AUDIENCE),
         ("Memory Screening with ADRC (15-minute appointments)", INTERNAL),
         ("College Application Workshop", INTERNAL),
         ("God of Carnage Rehearsal (event ID# 472033)", INTERNAL),
