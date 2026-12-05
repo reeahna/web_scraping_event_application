@@ -188,7 +188,10 @@ _AUDIENCE_TITLE = _rx(
     # Chess Club", "Matt Heaton Family Sing-along", "Read to a Dog!", "Rainbow Elders".
     r"\d(st|nd|rd|th)( (and|&) \d(st|nd|rd|th))? grade|block play|"
     r"^\s*youth (chess|animation|art|lego|coding) club|family sing-?along|"
-    r"^\s*read to (a dog|dogs|cats)|rainbow elders|"
+    # "Central- Read to a Therapy Cat", "Hora de cuentos", "Story Starters Welcome &
+    # Wonder", "Brown Club of Baltimore Holiday Happy Hour".
+    r"^\s*([\w ]+-\s*)?read to (a (therapy )?(dog|cat)|(therapy )?(dogs|cats))|rainbow elders|"
+    r"^\s*hora de cuentos\b|^\s*story starters\b|^\s*brown club of (?!(rhode island|providence)\b)|"
     # "Time for A,B,C's & 1,2,3's", "Youth Drop-in Chess", "Memory Cafe".
     r"a, ?b, ?c['’]?s|^\s*youth drop[- ]in chess|^\s*memory caf[eé]|"
     # "Bilingual Baby Bounce", "Building Little Readers", "Discovery Tykes", "Little
@@ -288,6 +291,9 @@ _SERVICE_TITLE = _rx(
     # Help", "Habitat Homeowner Program Informational Meeting".
     r"^\s*advisor drop[- ]in\b|^\s*tech time drop[- ]in\s*$|^\s*one-on-one career services\b|"
     r"\bhomeowner program informational\b|"
+    # "Memory Screening with ADRC (15-minute appointments)", "College Application
+    # Workshop" (a high school program at a library teen center).
+    r"\bmemory screening\b|^\s*college application workshop\b|"
     r"\bwriting assistance at\b|\beviction defense center\b|^\s*esl conversation\b|"
     # "Nutritious U Food Pantry (West Bank Skyway)", "West Bank Skyway December 8
     # Clothing Closet", "Pop-up Counselor: Dr. Dylan Harrell".
@@ -506,9 +512,11 @@ _INTERNAL_TITLE = _rx(
     r"\bpocus practice\b|"
     # "Ph.D. Students and Postdocs: AGU Practice Presentations", "Dissertation Talk:
     # Sensing Molecules", "Panama Participant Training".
+    r"\bpractice presentations?\b|^\s*dissertation talk\b|\bparticipant training\s*$|"
     # "AI in 2026: What Faculty Need to Know", "Hannukah Faculty Bagel Brunch".
     r"\bwhat faculty need to know\b|\bfaculty (bagel )?(brunch|breakfast)\b|"
-    r"\bpractice presentations?\b|^\s*dissertation talk\b|\bparticipant training\s*$|"
+    # "God of Carnage Rehearsal (event ID# 472033)", "God of Carnage Designer Run".
+    r"\brehearsal \(event id#|\bdesigner run\b|"
     # "Officer Check In - Indianapolis", "MCBGP first-year rotation reports", "Faculty
     # Entrepreneur Connect", "Your Teaching, Your Evidence, Your SoTL Story", "Teaching
     # Book Club Fall 2026".
