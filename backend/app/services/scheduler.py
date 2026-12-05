@@ -323,6 +323,18 @@ def leader_heartbeat(db: Session, holder: str, *, now: datetime | None = None) -
     return True
 
 
+def release_leadership(db: Session, holder: str) -> bool:
+    """Give up the leader row on a clean shutdown, so the next scheduler takes
+    over on its first heartbeat instead of waiting for the row to go stale.
+    Only the current holder can release it."""
+    leader = db.get(SchedulerLeader, LEADER_ROW_ID)
+    if leader is None or leader.holder != holder:
+        return False
+    db.delete(leader)
+    db.commit()
+    return True
+
+
 @dataclass(frozen=True)
 class SchedulerHealth:
     leader_holder: str | None

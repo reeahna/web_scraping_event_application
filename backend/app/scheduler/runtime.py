@@ -17,6 +17,8 @@ from __future__ import annotations
 import asyncio
 import os
 import socket
+import time
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
@@ -24,6 +26,7 @@ from sqlalchemy import select
 
 from app.core.logging import get_logger
 from app.core.monitoring import report_exception, scheduler_checkin
+from app.core.process_memory import current_rss_mb, memory_log_line
 from app.database import SessionLocal
 from app.models.scheduler import SchedulerJobState
 from app.services.scheduler import (
@@ -31,6 +34,7 @@ from app.services.scheduler import (
     leader_heartbeat,
     reclaim_stale_locks,
     reconcile,
+    release_leadership,
     try_become_leader,
 )
 from app.services.scheduler_runner import run_scheduled_extraction
@@ -39,6 +43,8 @@ logger = get_logger("scheduler.runtime")
 
 DEFAULT_DISPATCH_INTERVAL_SECONDS = 60
 DEFAULT_HEARTBEAT_INTERVAL_SECONDS = 30
+# How often the memory job checks whether to log and whether to recycle.
+MEMORY_CHECK_INTERVAL_SECONDS = 600
 # Shared with the manual bulk-import runner (app.services.scheduler).
 DEFAULT_MAX_CONCURRENT_RUNS = MAX_CONCURRENT_RUNS
 
@@ -56,6 +62,8 @@ class SchedulerRuntime:
         dispatch_interval_seconds: int = DEFAULT_DISPATCH_INTERVAL_SECONDS,
         heartbeat_interval_seconds: int = DEFAULT_HEARTBEAT_INTERVAL_SECONDS,
         max_concurrent_runs: int = DEFAULT_MAX_CONCURRENT_RUNS,
+        on_recycle: Callable[[], None] | None = None,
+        rss_reader: Callable[[], float | None] = current_rss_mb,
     ) -> None:
         self.holder = holder or default_holder()
         self._session_factory = session_factory
@@ -89,6 +97,15 @@ class SchedulerRuntime:
         # They take turns under this lock, so a deploy (which schedules both
         # for the same moment) never has two of them in memory at once.
         self._sweep_lock = asyncio.Lock()
+        # Memory: a long-lived scheduler keeps the memory its busiest imports
+        # reached, so the container total climbs a step each scrape window.
+        # When it is idle and over the cap it asks __main__ to stop; start.sh
+        # starts a fresh process, which hands back that memory.
+        self._on_recycle = on_recycle
+        self._rss_reader = rss_reader
+        self._started_at = time.monotonic()
+        self._last_memory_log: float | None = None
+        self._recycle_requested = False
 
     def start(self) -> None:
         db = self._session_factory()
@@ -204,6 +221,11 @@ class SchedulerRuntime:
             id="sign_in_retention", max_instances=1, coalesce=True, misfire_grace_time=None,
             next_run_time=datetime.now(UTC) + timedelta(minutes=10),
         )
+        if self._on_recycle is not None or settings.memory_log_seconds > 0:
+            self._scheduler.add_job(
+                self._memory_tick, "interval", seconds=MEMORY_CHECK_INTERVAL_SECONDS,
+                id="memory", max_instances=1, coalesce=True,
+            )
         self._scheduler.start()
 
     async def _heartbeat_tick(self) -> None:
@@ -539,9 +561,68 @@ class SchedulerRuntime:
         finally:
             self._queued_website_ids.discard(website_id)
 
+    def _is_idle(self) -> bool:
+        """No import running or waiting for a slot, and no sweep in progress."""
+        return (
+            not self._active_tasks
+            and not self._queued_website_ids
+            and not self._sweep_lock.locked()
+        )
+
+    def _should_recycle(self, rss_mb: float | None) -> bool:
+        from app.config import get_settings
+
+        settings = get_settings()
+        cap = settings.scheduler_recycle_rss_mb
+        if self._on_recycle is None or self._recycle_requested or cap <= 0 or rss_mb is None:
+            return False
+        uptime = time.monotonic() - self._started_at
+        if uptime < settings.scheduler_recycle_min_uptime_seconds:
+            return False
+        return rss_mb > cap and self._is_idle()
+
+    async def _memory_tick(self) -> None:
+        from app.config import get_settings
+
+        try:
+            rss_mb = self._rss_reader()
+            interval = get_settings().memory_log_seconds
+            now = time.monotonic()
+            if interval > 0 and (
+                self._last_memory_log is None or now - self._last_memory_log >= interval
+            ):
+                logger.info(memory_log_line("scheduler", rss_mb))
+                self._last_memory_log = now
+            if self._should_recycle(rss_mb):
+                self._recycle_requested = True
+                logger.info(
+                    "scheduler %s recycling: idle at rss=%.0fMB, over the %dMB cap; "
+                    "start.sh starts a fresh process",
+                    self.holder, rss_mb, get_settings().scheduler_recycle_rss_mb,
+                )
+                self._on_recycle()
+        except Exception as exc:  # noqa: BLE001 - a tick must never kill the loop
+            logger.warning("memory tick failed: %s", exc)
+            report_exception(exc, job="memory")
+
+    def _release_leadership(self) -> None:
+        if not self._is_leader:
+            return
+        db = self._session_factory()
+        try:
+            if release_leadership(db, self.holder):
+                logger.info("scheduler %s released leadership", self.holder)
+            self._is_leader = False
+        except Exception as exc:  # noqa: BLE001 - shutting down regardless
+            logger.warning("could not release leadership: %s", exc)
+        finally:
+            db.close()
+
     async def shutdown(self) -> None:
-        """Graceful: stop scheduling new work, let in-flight runs finish."""
+        """Graceful: stop scheduling new work, let in-flight runs finish, then
+        give up the leader row so the next process takes over at once."""
         self._scheduler.shutdown(wait=False)
         if self._active_tasks:
             await asyncio.gather(*self._active_tasks, return_exceptions=True)
+        self._release_leadership()
         logger.info("scheduler %s shut down", self.holder)
