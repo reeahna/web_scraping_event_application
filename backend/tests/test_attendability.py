@@ -411,6 +411,7 @@ from tests.extraction_helpers import html_handler, patched_http_fetch
         ("Memory Screening with ADRC (15-minute appointments)", INTERNAL),
         ("College Application Workshop", INTERNAL),
         ("Bilingual Sensation Station / Estación sensorial bilingüe", AUDIENCE),
+        ("Sensation Stations", AUDIENCE),
         ("School's Off, Movie's On!", AUDIENCE),
         ("Discover the Oregon MBA", INTERNAL),
         ("Master of Science in Analytics On-Site Small Group Chat", INTERNAL),

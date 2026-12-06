@@ -193,7 +193,7 @@ _AUDIENCE_TITLE = _rx(
     r"^\s*([\w ]+-\s*)?read to (a (therapy )?(dog|cat)|(therapy )?(dogs|cats))|rainbow elders|"
     # "Bilingual Sensation Station", "School's Off, Movie's On!" (a library school-break
     # movie for kids).
-    r"\bsensation station\b|^\s*school['’]s off\b|"
+    r"\bsensation stations?\b|^\s*school['’]s off\b|"
     r"^\s*hora de cuentos\b|^\s*story starters\b|\bbrown club of (?!(rhode island|providence)\b)|"
     # "Time for A,B,C's & 1,2,3's", "Youth Drop-in Chess", "Memory Cafe".
     r"a, ?b, ?c['’]?s|^\s*youth drop[- ]in chess|^\s*memory caf[eé]|"
