@@ -191,6 +191,9 @@ _AUDIENCE_TITLE = _rx(
     # "Central- Read to a Therapy Cat", "Hora de cuentos", "Story Starters Welcome &
     # Wonder", "Brown Club of Baltimore Holiday Happy Hour".
     r"^\s*([\w ]+-\s*)?read to (a (therapy )?(dog|cat)|(therapy )?(dogs|cats))|rainbow elders|"
+    # "Bilingual Sensation Station", "School's Off, Movie's On!" (a library school-break
+    # movie for kids).
+    r"\bsensation station\b|^\s*school['’]s off\b|"
     r"^\s*hora de cuentos\b|^\s*story starters\b|\bbrown club of (?!(rhode island|providence)\b)|"
     # "Time for A,B,C's & 1,2,3's", "Youth Drop-in Chess", "Memory Cafe".
     r"a, ?b, ?c['’]?s|^\s*youth drop[- ]in chess|^\s*memory caf[eé]|"
@@ -315,6 +318,8 @@ _SERVICE_TITLE = _rx(
     # How to apply to a program: "Learn How to Apply for the 2027 Rural
     # Placemaking Studio", "MBA Information Session".
     r"\b(learn )?how to apply\b|\binfo(rmation(al)?)? sessions?\b|"
+    # "Discover the Oregon MBA", "Master of Science in Analytics On-Site Small Group Chat".
+    r"^\s*discover the [\w ]+ mba\b|\bon-site small group chat\b|"
     r"\b(volunteer|new member|mentor|tutor|employee) (orientation|training)\b|"
     r"\borientation session\b|"
     # Appointments with a clinic or service: "Corvalan Collab_Individual Clients".
