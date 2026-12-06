@@ -121,7 +121,16 @@ _OTHER_CAMPUS_TITLES_BY_TOWN = {
         r"[-–]\s*(Indianapolis|Indy|Fort Wayne|Evansville|South Bend|Gary)\s*$"
     ),
     # "Practice for Women's VB Club @ Purdue Indy".
-    "west lafayette": re.compile(r"\bPurdue (Indy|Indianapolis|Fort Wayne|Northwest)\b(?! ?500)"),
+    "west lafayette": re.compile(
+        # "Advisor Drop In - Indianapolis": the Indianapolis campus's own listing.
+        r"\bPurdue (Indy|Indianapolis|Fort Wayne|Northwest)\b(?! ?500)|[-–]\s*Indianapolis\s*$"
+    ),
+    # Alumni chapters elsewhere: "Los Angeles Canes | 2026 ACC Championship Game Watch".
+    "coral gables": re.compile(
+        r"^\s*(?!(Miami|Candy)\b)[A-Z][A-Za-z.]*( [A-Z][A-Za-z.]*)? Canes \|"
+    ),
+    # "UF Jacksonville Meet & Greet - Brass Tacks Coffee Co.".
+    "gainesville": re.compile(r"\bUF (Health )?Jacksonville\b"),
 }
 
 
@@ -234,7 +243,11 @@ _AWAY_GAME = re.compile(
 # A tailgate held at the other team's stadium: "IU vs Michigan Away Game Tailgate".
 # Or a club's own listing: "Away Games v.s. Ohio University".
 _AWAY_TAILGATE = re.compile(
-    r"\baway game tailgate\b|^\s*away games? (v\.?s\.?|at|@)\s", re.IGNORECASE
+    # "D2 at University of Illinois": a club hockey team's road game.
+    r"\baway game tailgate\b|^\s*away games? (v\.?s\.?|at|@)\s|^\s*D[123] at\s"
+    # "Ice Hockey Game @ Indiana 12/4".
+    r"|\b(hockey|soccer|lacrosse|rugby|volleyball|basketball|baseball|softball) game @\s",
+    re.IGNORECASE
 )
 _WATCH_PARTY = re.compile(r"\b(watch|viewing|screening)\b", re.IGNORECASE)
 
@@ -405,7 +418,9 @@ def _within_one_edit(a: str, b: str) -> bool:
 _NOT_A_TOWN = re.compile(
     r"\b(st|street|ave|avenue|rd|road|dr|drive|blvd|boulevard|ln|lane|way|pl|place|ct|court|"
     r"pkwy|parkway|hwy|highway|pike|trail|circle|sq|square|room|rm|suite|ste|floor|fl|hall|"
-    r"building|bldg|center|centre|auditorium|theater|theatre|campus|park|lobby|gallery)\.?$",
+    r"building|bldg|center|centre|auditorium|theater|theatre|campus|park|lobby|gallery|"
+    # "Building 550, Peterson Laboratory".
+    r"lab|labs|laboratory|laboratories|library|arena|stadium|museum|pavilion|annex|studio)\.?$",
     re.IGNORECASE,
 )
 
