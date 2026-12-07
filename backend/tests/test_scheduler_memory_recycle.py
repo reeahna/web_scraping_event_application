@@ -8,6 +8,7 @@ start a fresh one, releasing the leader row so the new one takes over at once.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from datetime import UTC, datetime
 
@@ -131,3 +132,85 @@ async def test_shutdown_releases_leadership(db_session):
     db_session.expire_all()
     assert db_session.get(SchedulerLeader, LEADER_ROW_ID) is None
     assert try_become_leader(db_session, "new") is True
+
+
+@pytest.mark.asyncio
+async def test_running_non_extraction_job_blocks_recycle(recycle_settings):
+    """A bulk import, onboarding drain, AI label batch or any other tick still
+    running keeps the scheduler from recycling."""
+    calls: list[str] = []
+    runtime = _runtime(300, calls)
+    release = asyncio.Event()
+
+    async def slow_bulk_import() -> None:
+        await release.wait()
+
+    job = asyncio.create_task(runtime._tracked(slow_bulk_import)())
+    await asyncio.sleep(0)
+    assert runtime._is_idle() is False
+    await runtime._memory_tick()
+    assert calls == []
+
+    release.set()
+    await job
+    assert runtime._is_idle() is True
+    await runtime._memory_tick()
+    assert calls == ["recycle"]
+
+
+@pytest.mark.asyncio
+async def test_shutdown_waits_for_running_job_and_starts_no_new_one(db_session):
+    db_session.add(SchedulerLeader(id=LEADER_ROW_ID, holder="old", heartbeat_at=datetime.now(UTC)))
+    db_session.commit()
+    runtime = SchedulerRuntime(holder="old")
+    runtime._is_leader = True
+    release = asyncio.Event()
+    finished: list[str] = []
+
+    async def slow_onboarding() -> None:
+        await release.wait()
+        finished.append("onboarding")
+
+    async def later_tick() -> None:
+        finished.append("should not run")
+
+    job = asyncio.create_task(runtime._tracked(slow_onboarding)())
+    await asyncio.sleep(0)
+    stopping = asyncio.create_task(runtime.shutdown())
+    await asyncio.sleep(0.05)
+
+    # Still waiting on the job: leadership is held and no new tick starts.
+    assert stopping.done() is False
+    db_session.expire_all()
+    assert db_session.get(SchedulerLeader, LEADER_ROW_ID).holder == "old"
+    await runtime._tracked(later_tick)()
+
+    release.set()
+    await job
+    await stopping
+    assert finished == ["onboarding"]
+    db_session.expire_all()
+    assert db_session.get(SchedulerLeader, LEADER_ROW_ID) is None
+
+
+def test_release_never_deletes_a_new_holders_row(db_session):
+    """Old holder 'a' still has its row loaded when 'b' takes it over from
+    another connection: a's release must leave b's row alone."""
+    from app.database import SessionLocal
+
+    stale = datetime(2026, 1, 1, tzinfo=UTC)
+    db_session.add(SchedulerLeader(id=LEADER_ROW_ID, holder="a", heartbeat_at=stale))
+    db_session.commit()
+    loaded = db_session.get(SchedulerLeader, LEADER_ROW_ID)  # a's view, still in memory
+    assert loaded.holder == "a"
+
+    other = SessionLocal()
+    try:
+        assert try_become_leader(other, "b") is True  # takeover of the stale row
+    finally:
+        other.close()
+
+    assert release_leadership(db_session, "a") is False
+    db_session.expire_all()
+    row = db_session.get(SchedulerLeader, LEADER_ROW_ID)
+    assert row is not None and row.holder == "b"

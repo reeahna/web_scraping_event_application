@@ -18,7 +18,7 @@ import asyncio
 import os
 import socket
 import time
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
 
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
@@ -106,6 +106,13 @@ class SchedulerRuntime:
         self._started_at = time.monotonic()
         self._last_memory_log: float | None = None
         self._recycle_requested = False
+        # Scheduler jobs (ticks) running right now, including any thread work
+        # they await. Recycling waits for none, and a stopping process starts
+        # no new tick, so nothing overlaps the next process.
+        self._running_jobs = 0
+        self._jobs_done = asyncio.Event()
+        self._jobs_done.set()
+        self._stopping = False
 
     def start(self) -> None:
         db = self._session_factory()
@@ -127,17 +134,17 @@ class SchedulerRuntime:
             db.close()
 
         self._scheduler.add_job(
-            self._heartbeat_tick, "interval", seconds=self._heartbeat_interval,
+            self._tracked(self._heartbeat_tick), "interval", seconds=self._heartbeat_interval,
             id="heartbeat", max_instances=1, coalesce=True,
         )
         self._scheduler.add_job(
-            self._dispatch_tick, "interval", seconds=self._dispatch_interval,
+            self._tracked(self._dispatch_tick), "interval", seconds=self._dispatch_interval,
             id="dispatch", max_instances=1, coalesce=True,
         )
         # The Phase 8C onboarding queue is drained from this same dedicated
         # process rather than from a web worker.
         self._scheduler.add_job(
-            self._onboarding_tick, "interval", seconds=self._dispatch_interval,
+            self._tracked(self._onboarding_tick), "interval", seconds=self._dispatch_interval,
             id="onboarding", max_instances=1, coalesce=True,
         )
         # Async geocoding (Phase 11) drains from this process too, and only when
@@ -149,13 +156,13 @@ class SchedulerRuntime:
         if settings.geocoding_enabled:
             self._geocoder = get_geocoder(settings)
             self._scheduler.add_job(
-                self._geocoding_tick, "interval", seconds=self._dispatch_interval,
+                self._tracked(self._geocoding_tick), "interval", seconds=self._dispatch_interval,
                 id="geocoding", max_instances=1, coalesce=True,
             )
         # Registered-user alert maintenance (Phase 13): saved-event reminders
         # and batched email digests. Runs from this process too.
         self._scheduler.add_job(
-            self._alerts_tick, "interval", seconds=self._dispatch_interval,
+            self._tracked(self._alerts_tick), "interval", seconds=self._dispatch_interval,
             id="alerts", max_instances=1, coalesce=True,
         )
         # Admin "import all active websites" operations are enqueued by the web
@@ -163,7 +170,7 @@ class SchedulerRuntime:
         # isolated process under the shared concurrency ceiling — never inside a
         # web request, and never altering any site's next_run_at.
         self._scheduler.add_job(
-            self._bulk_import_tick, "interval", seconds=self._dispatch_interval,
+            self._tracked(self._bulk_import_tick), "interval", seconds=self._dispatch_interval,
             id="bulk_import", max_instances=1, coalesce=True,
         )
         # Background AI categorization (opt-in): label events the daily scrape
@@ -173,7 +180,8 @@ class SchedulerRuntime:
 
         if scheduled_categorization_enabled():
             self._scheduler.add_job(
-                self._categorization_tick, "interval", seconds=self._dispatch_interval,
+                self._tracked(self._categorization_tick), "interval",
+                seconds=self._dispatch_interval,
                 id="categorization", max_instances=1, coalesce=True,
             )
         # Placeholder photos for imageless events: refill the pool from
@@ -181,7 +189,7 @@ class SchedulerRuntime:
         # hourly, and a full pool is left alone.
         if settings.unsplash_access_key:
             self._scheduler.add_job(
-                self._category_photos_tick, "interval", hours=1,
+                self._tracked(self._category_photos_tick), "interval", hours=1,
                 id="category_photos", max_instances=1, coalesce=True, misfire_grace_time=None,
                 next_run_time=datetime.now(UTC),
             )
@@ -191,7 +199,7 @@ class SchedulerRuntime:
         # them without a manual script run, then daily.
         if settings.home_town_filter_enabled:
             self._scheduler.add_job(
-                self._home_town_sweep_tick, "interval", hours=24,
+                self._tracked(self._home_town_sweep_tick), "interval", hours=24,
                 id="home_town_sweep", max_instances=1, coalesce=True, misfire_grace_time=None,
                 next_run_time=datetime.now(UTC) + self._ON_START_DELAYS["home_town_sweep"],
             )
@@ -200,7 +208,7 @@ class SchedulerRuntime:
         # was imported takes it down without waiting for its source to re-list it.
         if settings.attendability_filter_enabled:
             self._scheduler.add_job(
-                self._attendability_sweep_tick, "interval", hours=24,
+                self._tracked(self._attendability_sweep_tick), "interval", hours=24,
                 id="attendability_sweep", max_instances=1, coalesce=True, misfire_grace_time=None,
                 next_run_time=datetime.now(UTC) + self._ON_START_DELAYS["attendability_sweep"],
             )
@@ -209,7 +217,7 @@ class SchedulerRuntime:
         # then daily. The onboarding tick processes the queued jobs.
         if settings.college_town_import_enabled:
             self._scheduler.add_job(
-                self._college_towns_tick, "interval", hours=24,
+                self._tracked(self._college_towns_tick), "interval", hours=24,
                 id="college_towns", max_instances=1, coalesce=True, misfire_grace_time=None,
                 next_run_time=datetime.now(UTC),
             )
@@ -217,7 +225,7 @@ class SchedulerRuntime:
         # counters): hourly, so the retention period holds whether or not
         # anyone asks for an email code. A cheap indexed delete.
         self._scheduler.add_job(
-            self._sign_in_retention_tick, "interval", hours=1,
+            self._tracked(self._sign_in_retention_tick), "interval", hours=1,
             id="sign_in_retention", max_instances=1, coalesce=True, misfire_grace_time=None,
             next_run_time=datetime.now(UTC) + timedelta(minutes=10),
         )
@@ -561,10 +569,32 @@ class SchedulerRuntime:
         finally:
             self._queued_website_ids.discard(website_id)
 
+    def _tracked(self, tick: Callable[[], Awaitable[None]]) -> Callable[[], Awaitable[None]]:
+        """Wrap a scheduler job so the runtime knows while it runs, and so a
+        stopping process starts no new run of it."""
+
+        async def run() -> None:
+            if self._stopping:
+                return
+            self._running_jobs += 1
+            self._jobs_done.clear()
+            try:
+                await tick()
+            finally:
+                self._running_jobs -= 1
+                if self._running_jobs == 0:
+                    self._jobs_done.set()
+
+        run.__name__ = getattr(tick, "__name__", "tick")
+        return run
+
     def _is_idle(self) -> bool:
-        """No import running or waiting for a slot, and no sweep in progress."""
+        """No scheduler job running (imports, onboarding, bulk import,
+        geocoding, AI labels, sweeps, ...), no import running or waiting for a
+        slot, and no sweep in progress."""
         return (
-            not self._active_tasks
+            self._running_jobs == 0
+            and not self._active_tasks
             and not self._queued_website_ids
             and not self._sweep_lock.locked()
         )
@@ -619,10 +649,17 @@ class SchedulerRuntime:
             db.close()
 
     async def shutdown(self) -> None:
-        """Graceful: stop scheduling new work, let in-flight runs finish, then
-        give up the leader row so the next process takes over at once."""
-        self._scheduler.shutdown(wait=False)
-        if self._active_tasks:
-            await asyncio.gather(*self._active_tasks, return_exceptions=True)
+        """Graceful: start no new work, let every in-flight job and import
+        finish, then stop APScheduler and give up the leader row so the next
+        process takes over at once (and never while this one is still busy)."""
+        self._stopping = True
+        if self._scheduler.running:
+            self._scheduler.pause()
+        while self._running_jobs or self._active_tasks:
+            if self._active_tasks:
+                await asyncio.gather(*self._active_tasks, return_exceptions=True)
+            await self._jobs_done.wait()
+        if self._scheduler.running:
+            self._scheduler.shutdown(wait=False)
         self._release_leadership()
         logger.info("scheduler %s shut down", self.holder)
