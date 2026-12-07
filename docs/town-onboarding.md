@@ -21,11 +21,17 @@ what each approval covers.
 
 These hold at every stage. When a stage below seems to say otherwise, these win.
 
-1. **Nothing reaches production without the owner's approval of that step.** A
-   push to `main` deploys (Render auto-deploys every push) and queues
-   onboarding. Approving, activating, scheduling, blocking, archiving and
-   marking duplicates are each a separate approval.
-2. **No new paid services.** Bright Data is used only by the existing research
+1. **The owner approves each town once.** A push to `main` deploys (Render
+   auto-deploys every push) and queues onboarding, so no town is pushed until
+   the owner approves its research package. That one approval also authorizes
+   the whole source pipeline for the sources in that package: drafts,
+   configuration, previews, ordinary fixes, approval, activation, imports,
+   schedules and first-run checks, within the limits below (see
+   [Delegated source onboarding](#delegated-source-onboarding)). Only the
+   [exceptions](#exceptions-that-go-back-to-the-owner) come back to the owner.
+   Anything outside the approved package (a source not in it, an existing
+   approved source, another town) is not covered.
+2. **No new paid services or unexpected costs.** Bright Data is used only by the existing research
    routine, for search and for opening candidate listing pages. It is never used
    to import events, never to get past a site that refuses Bulletin (403,
    Cloudflare, a bot wall), and never added to a source's configuration.
@@ -54,20 +60,26 @@ These hold at every stage. When a stage below seems to say otherwise, these win.
 | 0. Pick the town | Routine | No | Nothing |
 | 1. Research sources | Routine (Bright Data search and page reads) | No | Nothing |
 | 2. Research package | Routine | No | Nothing; the package is the request |
-| 3. Deployment gate and push | Routine | Yes: deploy, town created, sources queued | Owner approves the package and the push |
-| 4. Onboarding results package | Claude reads the admin, read-only | No | Nothing; the package is the request |
-| 5. Approve, activate, block | Admin action | Yes | Owner approves per source |
-| 6. One manual import each, then schedules | Admin action | Yes | Owner approves the imports and the exact times |
-| 7. First scheduled runs | Claude reads runs, read-only | No | Nothing |
-| 8. Routine monitoring | Daily checks and inbox review | Only as approved | Per change |
+| 3. Deployment gate and push | Routine | Yes: deploy, town created, sources queued | **Owner approves the package** (this is the one approval) |
+| 4. Review the onboarding batch | Routine | No | Nothing: covered by the package approval |
+| 5. Fix, approve, activate | Routine | Yes | Nothing, unless a source hits an exception |
+| 6. One manual import each, then schedules | Routine | Yes | Nothing, within the resource limits |
+| 7. First runs and the onboarding report | Routine | No | Nothing; the report lists any exceptions |
+| 8. Routine monitoring | Daily checks and inbox review | Only as their own rules allow | Per change |
 
-Since December 1, 2026 the daily routine in the Bright Data thread is
-approval-first: each run first pushes at most one town the owner has already
-approved, then researches the next town, posts its research package and stops.
-No town reaches `main` until the owner approves its exact package. The routine's
-prompt is kept in the project files at
-`town-onboarding/routine-prompt-2026-12-01.md`, and approvals are tracked in
+The daily routine in the Bright Data thread researches one town a day, posts its
+research package and stops. Once the owner approves a package, the routine
+pushes the town (one per deploy, after the deployment gate) and then carries
+every source in the package through stages 4 to 7 on its own. The owner gets
+one consolidated onboarding report per town instead of a request per source.
+The routine's prompt is kept in the project files under `town-onboarding/`
+(the newest `routine-prompt-<date>.md`), and towns are tracked in
 `event-sites/pending-towns.md` (see [Approval tracking](#approval-tracking)).
+
+This restores how onboarding worked in November, when a pushed town's sources
+were reviewed, approved, activated and scheduled by the daily "Daily source
+approvals and config fixes" run without a request per source, and keeps the
+package approval and safeguards added since then.
 
 ## Stage 0: pick the town
 
@@ -155,15 +167,24 @@ pushed; the routine moves on to the next town by its usual rules.
 `event-sites/pending-towns.md` has one row per town: Day, town and slug, package
 date and link, CSV file, CSV SHA-256, the `cities.csv` row for a new town,
 status, approval date and link to the owner's message, and the commit SHA once
-pushed. Statuses: Waiting on ahna, Approved, Pushing, Pushed, Needs
-re-approval, Rejected, Deferred.
+pushed. Statuses: Waiting on ahna, Approved, Pushing, Pushed, Onboarding,
+Monitoring, Needs re-approval, Rejected, Deferred. Pushed means the commit is
+on `main`; Onboarding means stages 4 to 7 are under way; Monitoring means the
+onboarding report has been posted and the town is in routine monitoring.
 
 - An approval covers only the exact package and CSV version reviewed (its
   checksum). If the CSV changes afterwards, the row goes to Needs re-approval
   and a new package is posted.
-- An approval authorizes only adding that town to the repository and pushing
-  it. It never approves source configuration, activation, imports, schedules,
-  blocking or archiving; those are stages 5 and 6.
+- An approval authorizes adding that town to the repository, pushing it, and
+  onboarding the sources in that exact CSV under
+  [Delegated source onboarding](#delegated-source-onboarding). It never covers
+  a source that is not in the CSV, an existing approved source, or any of the
+  [exceptions](#exceptions-that-go-back-to-the-owner).
+- Approvals given before delegated onboarding took effect (Columbia, SC,
+  approved 2026-12-03) cover only the push, unless the owner extends them.
+- Never expand an approved package. A replacement or extra source found later
+  goes into a new package (for an existing town, an expansion package) and
+  needs its own approval.
 
 ## Stage 3: deployment gate and push
 
@@ -225,95 +246,183 @@ town is never changed) and queues the file once as an onboarding batch
 (correlation id `college-towns:<file name>`, so a redeploy never queues it
 twice). Each job fetches the page, detects the pattern, drafts a configuration
 and previews it without saving events. Automatic approval and activation are
-off, so every source waits for review. A source whose first fetch is refused
-still gets a Website, in Blocked or Draft, inactive and unscheduled, with the
-reason kept.
+off in the app, so every source waits in Detected, Needs review, Unsupported,
+Blocked or Draft until the routine works through it in stages 4 to 6. A source
+whose first fetch is refused still gets a Website, in Blocked or Draft,
+inactive and unscheduled, with the reason kept.
 
-## Stage 4: onboarding results package
+## Delegated source onboarding
 
-Read-only. Open the batch (`/admin/onboarding/batches/<id>`) and each Website it
-created (`/admin/websites/<id>`), and write the results package (template
-below). For each source record:
+The owner's approval of a town package covers every source in that package from
+draft to first imports. The routine works through stages 4 to 7 without asking
+again, and asks only about the [exceptions](#exceptions-that-go-back-to-the-owner).
+It never asks for per-source approval of a source that meets the criteria below.
+
+### Criteria for approving a source
+
+The routine approves and activates a source on its own only when all of these
+hold, judged from its preview and the source page:
+
+1. **Legitimate and public.** It is the organization's own public listing, with
+   no sign-in, paywall or access restriction.
+2. **Serves the approved town.** Its events are in the approved town or on its
+   university's campus there. The out-of-town filter may drop a few events (a
+   touring concert), but the source as a whole belongs to the town.
+3. **Upcoming, relevant events.** The preview shows real events dated from
+   today on, not news or blog posts, past-year or 1900 dates, or listings that
+   are mostly closures, deadlines or staff-only items.
+4. **Preview quality.** The preview passes the conservative default policy's
+   thresholds (at least 3 valid events, at least 60% valid, date parsing at
+   least 60%, event links at least 80%), and a spot check of two or three events
+   against the source page matches on day, time, timezone and all-day.
+5. **Duplicate check.** It does not mostly repeat a source already in the town or
+   another source in the same batch.
+6. **No bypass.** It works over plain HTTP from Render, with no bot-protection
+   workaround, no browser extraction and no Bright Data in its configuration.
+7. **Fits the resource limits** in stage 6.
+
+A source that meets all seven is approved, activated and scheduled. A source
+that fails one and can't be fixed by an ordinary fix is not approved: it stays
+inactive and is reported under Not approved, with the reason. It comes back to
+the owner only when the routine wants to propose an exception.
+
+### Source audit record
+
+For every source in the package, the routine keeps an entry in
+`town-onboarding/audit/<day>-<slug>.md` in the project files: Website id, name,
+URL, detected pattern, each preview's found, valid and rejected counts, the spot
+checks, every fix made (with the configuration version), the decision
+(Approved, Not approved, Blocked, Unsupported, Exception), the criterion or
+reason behind it, the schedule time, the first import's counts, and the date and
+time of each step. The app keeps its own record too: the onboarding decision,
+the frozen configuration snapshot and the audit log entry for each approval and
+status change.
+
+## Stage 4: review the onboarding batch
+
+As soon as the push's batch has run (`/admin/onboarding/batches/<id>`), the
+routine marks the town's row Onboarding and reads each Website it created
+(`/admin/websites/<id>`):
 
 - its status (Detected, Needs review, Blocked by site, Unsupported, Draft);
 - the detected type and format, and whether it needs the browser;
 - the preview: found, valid, rejected, with the reason for rejects;
-- duplicates: events that match ones already in the town, and overlap with
-  another source in the same batch;
-- geography: events dropped or flagged as out of town;
-- not attendable: deadlines, closures, staff-only items;
-- dates and times: spot-check two or three events against the source page for
-  the right day, time and timezone, and for all-day events;
-- venue: whether events carry a venue or address;
-- a verdict: **Ready to approve**, **Fix the configuration first** (say what),
-  **Blocked** (say the response), or **Unsupported** (say why).
-
-Then list Blocked and Unsupported sources apart from the rest, and, if fewer
-than 8 sources are ready, say why and what could replace them.
+- duplicates, geography, attendability, dates and times, and venues, as in the
+  criteria above.
 
 Watch for:
 
 - **Self-duplicates.** A job killed mid-run starts over and can match the
-  Website it already created (Jule Collins Smith Museum, Nov 24). Report it; do
-  not retry the job until that is fixed.
-- **Browser strategy detected.** Never preview it. Record it as needing a feed.
+  Website it already created (Jule Collins Smith Museum, Nov 24). Don't retry
+  the job; report it as an exception.
+- **Browser strategy detected.** Never preview it. Look for a feed instead
+  (stage 5); if there is none, it is Unsupported.
 - **Page or event caps.** A run that stopped at the limit shows "Listing read
-  to the end: No" and sends a notification. Report it with the count.
+  to the end: No" and sends a notification. Record the count.
 
-Don't change configurations, approve or retry anything in this stage. Draft
-configurations may be previewed again (previews save nothing) when the package
-needs the numbers.
+## Stage 5: fix, approve, activate
 
-## Stage 5: approve, activate, block
+For each source in the package:
 
-Only the sources the owner names, in the way they name. Typical decisions:
+1. **Ordinary fixes.** If the preview falls short for an ordinary reason, fix it
+   and preview again (previews save nothing). Ordinary fixes are: selectors,
+   field mappings and transformations, date and time formats, timezone, pagination
+   and page budgets within the limits, switching to the same organization's own
+   public feed (ICS, RSS, JSON, a Localist, LiveWhale, Trumba or The Events
+   Calendar feed), a moved URL on the same site, and a hand-built
+   `generic_html_cards` configuration. The configuration playbook is the one in
+   the "Daily source approvals and config fixes" run's stored instructions.
+   Never set `execution_strategy` to `browser`, and never weaken extraction
+   safeguards to make a source pass.
+2. **Approve and activate** a source that meets every criterion: approve the
+   configuration (this freezes the snapshot), set the status to Active, and
+   pause its automatic imports until its schedule slot (stage 6). A corrected
+   draft may be approved once a fresh preview of that exact version passes.
+3. **Blocked.** A source whose site refuses Bulletin (HTTP 403, Cloudflare or
+   another challenge page, a 202 bot check, a captcha) goes to Blocked with its
+   reason kept, inactive and unscheduled. Nothing further is tried: no retries,
+   no other access route, no extra visit. It is listed as an exception.
+4. **Unsupported.** A source no pattern can read without the browser or a
+   workaround (events built by JavaScript with no feed, dates without a year, a
+   feed over about 1,500 events) stays Unsupported with a note saying why.
+5. **Not approved.** A readable source that fails a criterion (wrong town, no
+   upcoming events, mostly duplicates, poor quality after fixes) stays inactive
+   in Needs review with a note. It is not archived, and nothing about it is
+   deleted.
 
-- **Approve and activate with automatic imports off.** Approval freezes the
-  configuration snapshot; activation makes the source eligible for scheduling.
-  Keeping imports off at first lets one manual import be checked before a
-  schedule exists.
-- **Move to Blocked**, keeping the reason (for example a Cloudflare 403).
-- **Leave Unsupported** with an investigation note; it stays visible under
-  Problem.
-- **Prepare a corrected draft** and preview it, then come back with the numbers.
-  A corrected draft is never approved in the same step.
-
-After acting, re-read each Website and confirm its status matches what was
-approved.
+After acting, re-read each Website and confirm its status matches the decision,
+then write the audit entry.
 
 ## Stage 6: one manual import each, then schedules
 
-1. With approval, run one manual import per active source
-   (`/admin/websites/<id>`, run now) and report found, rejected, new, updated,
-   duplicates skipped, out of town and not attendable. A partial run (for
-   example one card with no title) is reported, not retried.
-2. Propose a daily slot for each source, staggered about 20 minutes apart and
-   away from the evening window where most existing daily runs sit. Give the
-   times in Eastern time and in the town's local time.
-3. With approval of the exact times, turn each schedule on (24-hour interval,
-   `interval_minutes: 1440`). **A daily slot is fixed by the moment the schedule
-   is turned on**, so turn each one on at its approved time. The scheduler runs
-   a fixed interval in UTC, so local run times shift by an hour at daylight
+Within the resource limits:
+
+- **Memory.** Before each import or schedule change, production memory must have
+  the same headroom as the deployment gate, with no out-of-memory restarts since
+  the last deploy settled. If not, hold the rest and continue on a later run;
+  the town stays Onboarding.
+- **Batch size.** Turn on at most 5 schedules per run. A source with more than
+  500 events goes in a run of its own, and memory is checked the next day before
+  more are added. A feed over about 1,500 events is not activated.
+- **One at a time.** One import at a time (the app's `MAX_CONCURRENT_RUNS=1`),
+  and no imports while a deploy or its startup sweeps are running.
+
+Steps:
+
+1. Run one manual import per active source (`/admin/websites/<id>`, run now)
+   and record found, rejected, new, updated, duplicates skipped, out of town and
+   not attendable. A partial run is recorded, not retried.
+2. Pick a daily slot for each source, staggered about 20 minutes apart and away
+   from the evening window where most existing daily runs sit, and turn its
+   schedule on at that time (24-hour interval, `interval_minutes: 1440`). **A
+   daily slot is fixed by the moment the schedule is turned on.** The scheduler
+   runs a fixed interval in UTC, so local run times shift by an hour at daylight
    saving changes; record the next change date on the source follow-up list.
-4. Confirm each source has **exactly one** enabled scheduler job.
+3. Confirm each source has **exactly one** enabled scheduler job.
 
-## Stage 7: first scheduled runs
+## Stage 7: first runs and the onboarding report
 
-Read-only, the day after schedules start:
+The day after the schedules start, the routine checks:
 
 - every run's status and counts, with any failure or page-cap warning;
 - Render memory through the runs and any restarts;
 - public check: the town appears on the home page (towns with no upcoming
   events are hidden), its page lists the events, the "Listings checked" line is
   current, and each duplicate shows once;
-- new duplicates (for example a feed that publishes each date twice). List the
-  exact pairs for review; mark them `confirmed_duplicate` only after approval;
-- the AI labeling backlog: new events join the queue, and Groq's free daily
-  token limit sets the pace. Report the added count; don't change labeling
+- new duplicates (for example a feed that publishes each date twice): list the
+  exact pairs in the report; marking them `confirmed_duplicate` stays with the
+  owner;
+- the AI labeling backlog: report the added count; don't change labeling
   settings.
 
-When every run passes, the town moves to routine monitoring. Mark the Workboard
-row Completed with the date, what was verified and any open items.
+A source whose first scheduled run fails gets one ordinary fix and one more
+import. If it still fails, its schedule is paused and it is reported.
+
+Then the routine posts **one onboarding report** for the town in the Bright Data
+thread (template below), with Approved, Not approved, Blocked and Unsupported
+sources in separate lists and every exception in one "Waiting on you" list,
+marks the town's row Monitoring, and updates the Workboard row: Completed if
+nothing waits on the owner, otherwise Waiting on Me with only the exceptions.
+
+## Exceptions that go back to the owner
+
+A source goes into the report's "Waiting on you" list, stays inactive, and gets
+no further action until the owner decides, when:
+
+- its geographic coverage is ambiguous (a county or regional calendar, a venue
+  just outside the town, a campus in another city);
+- it has questionable or sensitive content;
+- its site blocks Bulletin or making it work would need any workaround;
+- it would need a new paid service or any unexpected cost;
+- its extraction would need a new safety exception (the browser, a raised cap,
+  a weaker safeguard, a new secret);
+- it fails the quality criteria and the routine wants to propose an exception;
+- something unexpected happens that the runbook does not cover (a self-duplicate,
+  a 500 from the app, a deploy or memory problem).
+
+Each exception names the source, what was found and the specific decision
+needed. The rest of the town's sources carry on; one exception never holds the
+whole town.
 
 ## Stage 8: routine monitoring
 
@@ -331,20 +440,23 @@ row Completed with the date, what was verified and any open items.
 
 ## What needs approval
 
-| Action | Allowed without asking | Needs the owner's approval |
-|---|---|---|
-| Research with Bright Data search and page reads, inside the routine | Yes | |
-| Write CSVs, spreadsheet rows and progress logs in the project files | Yes | |
-| Read admin pages, batches, runs, Render metrics and logs | Yes | |
-| Preview a draft configuration (saves no events) | Yes | |
-| Push a town to `main` | | Yes: approval of that exact package (checksum), then the gate |
-| Approve, activate, deactivate, block or archive a source | | Yes, per source |
-| Change an approved configuration | | Yes |
-| Manual import, schedule on or off, schedule time | | Yes, with exact times |
-| Mark duplicates, change or hide events | | Yes, with the exact ids |
-| Any extra visit to a site that blocks Bulletin or that Bright Data refused | | Yes, one visit at a time |
-| Change environment variables or the routine itself | | Yes |
-| Any new paid service or paid Bright Data use | | Not planned; ask first |
+| Action | Who decides |
+|---|---|
+| Research with Bright Data search and page reads, inside the routine | Routine |
+| Write CSVs, spreadsheet rows, progress logs and audit records in the project files | Routine |
+| Read admin pages, batches, runs, Render metrics and logs | Routine |
+| Push a town to `main` | **Owner**: approval of that exact package (checksum), then the deployment gate |
+| For a source in an approved package: draft, configure, preview, make ordinary fixes | Routine (delegated) |
+| For a source in an approved package: approve and activate when it meets every criterion | Routine (delegated) |
+| For a source in an approved package: one manual import, schedule on at a staggered slot, first-run checks, one fix and retry after a failed first run | Routine (delegated), within the resource limits |
+| For a source in an approved package: record Blocked or Unsupported, or leave Not approved, with the reason | Routine (delegated); Blocked ones are reported as exceptions |
+| Any source with an [exception](#exceptions-that-go-back-to-the-owner) | **Owner** |
+| Any source not in the approved CSV, or adding sources to an approved package | **Owner**: a new package |
+| Change, pause, deactivate, block or archive an existing approved source outside its town's onboarding | **Owner**, unless another routine's own approved rules cover it |
+| Archive a source, mark duplicates, change or hide events | **Owner**, with the exact ids |
+| Any extra visit to a site that blocks Bulletin or that Bright Data refused | **Owner**, one visit at a time |
+| Change environment variables, production settings or the routine itself | **Owner** |
+| Any new paid service, paid Bright Data use or unexpected cost | **Owner** |
 
 ## Where things are recorded
 
@@ -353,10 +465,13 @@ row Completed with the date, what was verified and any open items.
   Done with the date).
 - Repository: `backend/data/college_towns/`.
 - Approvals: `event-sites/pending-towns.md` (one row per town, with checksum,
-  approval link and commit).
-- Packages and decisions: the Bright Data thread, plus one Project Workboard row
-  per town.
-- The routine's current prompt: `town-onboarding/routine-prompt-2026-12-01.md`.
+  approval link, commit and status).
+- Source decisions: `town-onboarding/audit/<day>-<slug>.md`, one entry per
+  source (see [Source audit record](#source-audit-record)), plus the app's own
+  onboarding decisions and configuration snapshots.
+- Packages, onboarding reports and exceptions: the Bright Data thread, plus one
+  Project Workboard row per town.
+- The routine's current prompt: the newest `town-onboarding/routine-prompt-<date>.md`.
 - Open items and recheck dates: `source-review/follow-ups.md`.
 
 ## Package templates
@@ -389,29 +504,28 @@ Fewer than 8: <only if it applies: why, and what was tried>.
 Already in Bulletin: <none, or Website ids checked>.
 Needs-check (Bright Data refused, not retried): <source and the refusal>.
 
-Asking for: approval to add this exact CSV (checksum above) to the repository and push it once the deployment gate passes. This does not approve any source configuration, activation, import or schedule.
+Asking for: approval to add this exact CSV (checksum above) to the repository, push it once the deployment gate passes, and onboard these sources under the runbook's delegated source onboarding (drafts through first imports). Only the runbook's exceptions come back to you, in the onboarding report.
 ```
 
-### Onboarding results package (stage 4)
+### Onboarding report (stage 7)
 
 ```markdown
-**Onboarding results: <City>, <ST>** (batch <id>, deploy <commit>, peak memory <MB>, restarts <n>)
+**Onboarding report: <City>, <ST>** (batch <id>, deploy <commit>, peak memory <MB>, restarts <n>)
 
-| Website | Source | Status | Type | Found | Valid | Rejected | Duplicates | Out of town | Not attendable | Verdict |
-|---|---|---|---|---|---|---|---|---|---|---|
-| <id> | <name> | Detected | Localist | 31 | 31 | 0 | 0 | 0 | 2 | Ready to approve |
+Approved and importing (<n>):
+| Website | Source | Type | Fixes made | First import: found / new / duplicates / out of town / not attendable | Daily at (ET, local) |
+|---|---|---|---|---|---|
+| <id> | <name> | Localist | none | 31 / 29 / 2 / 0 / 1 | 6:20 AM (5:20 AM) |
 
-Spot checks: <event, source date and time, Bulletin date and time, match yes or no>.
+Not approved (<n>): <Website id, name, criterion it fails, what was tried>.
+Blocked (<n>): <Website id, name, response (for example HTTP 403, Cloudflare "Just a moment...")>. Nothing further tried.
+Unsupported (<n>): <Website id, name, why, what would fix it (feed, plain-HTTP page)>.
 
-Blocked: <Website id, name, response (for example HTTP 403, Cloudflare "Just a moment...")>.
-Unsupported: <Website id, name, why, what would fix it (feed, plain-HTTP page)>.
-Needs a browser: <Website id, name> (not previewed).
-Fewer than 8 ready: <why, and possible replacements>.
+First scheduled runs: <all OK, or which failed and what was done>.
+Duplicates found: <exact pairs, or none>. Memory: <peak MB>, restarts <n>.
+Audit record: town-onboarding/audit/<day>-<slug>.md
 
-Asking for:
-1. Approve and activate (imports off): <ids>
-2. Move to Blocked: <ids>
-3. One manual import each, then daily at: <id> <time ET> (<local time>), ...
+Waiting on you: <only exceptions, one line each with the decision needed, or "nothing">.
 ```
 
 ## Related
