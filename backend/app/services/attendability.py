@@ -133,6 +133,8 @@ _PROFESSIONAL_TITLE = _rx(
     r"project echo|"
     r"(grow|strengthen|start|scale|build) (a |your )?(small )?(\w+ ){0,2}business|"
     r"business owners?|small business working session|money is expensive|"
+    # "Holiday Connections: Building Business Relationships."
+    r"building business relationships|"
     r"for (executives|people leaders|managers|supervisors)|project management|buying event|"
     r"access mba)\b"
 )
@@ -193,6 +195,8 @@ _AUDIENCE_TITLE = _rx(
     r"^\s*([\w ]+-\s*)?read to (a (therapy )?(dog|cat)|(therapy )?(dogs|cats))|rainbow elders|"
     # "Bilingual Sensation Station", "School's Off, Movie's On!" (a library school-break
     # movie for kids).
+    # "Kindermusik with Beyond Arts & Music", "Central- Sensory Friendly Playtime".
+    r"\bkindermusik\b|\bsensory[- ]friendly playtime\b|"
     r"\bsensation stations?\b|^\s*school['’]s off\b|"
     r"^\s*hora de cuentos\b|^\s*story starters\b|\bbrown club of (?!(rhode island|providence)\b)|"
     # "Time for A,B,C's & 1,2,3's", "Youth Drop-in Chess", "Memory Cafe".
