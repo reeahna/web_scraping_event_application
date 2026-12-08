@@ -58,7 +58,7 @@ _CANCELLED_TITLE = _rx(
 # "Virtual reality" and "virtual tour of an exhibit you are standing in" are the
 # classic false positives, so "virtual reality/VR" is carved out.
 _VIRTUAL_TITLE = _rx(
-    r"\b(virtual(?!\s+reality)|online|webinar|web\s*cast|livestream(ed)?|live[- ]stream(ed)?|"
+    r"\b(virtual(?!\s+reality)|online|webinars?|web\s*cast|livestream(ed)?|live[- ]stream(ed)?|"
     r"zoom|teleconference)\b"
 )
 # A venue that names only platforms, in two or more parts: "Online - Zoom",
@@ -196,6 +196,8 @@ _AUDIENCE_TITLE = _rx(
     # "Bilingual Sensation Station", "School's Off, Movie's On!" (a library school-break
     # movie for kids).
     # "Kindermusik with Beyond Arts & Music", "Central- Sensory Friendly Playtime".
+    # "Spirituality and Religion as We Age", "Postpartum Support Group, December 15".
+    r"\bas we age\b|\bpostpartum support\b|"
     r"\bkindermusik\b|\bsensory[- ]friendly playtime\b|"
     r"\bsensation stations?\b|^\s*school['’]s off\b|"
     r"^\s*hora de cuentos\b|^\s*story starters\b|\bbrown club of (?!(rhode island|providence)\b)|"
@@ -301,6 +303,8 @@ _SERVICE_TITLE = _rx(
     # "Memory Screening with ADRC (15-minute appointments)", "College Application
     # Workshop" (a high school program at a library teen center).
     r"\bmemory screening\b|^\s*college application workshop\b|"
+    # "Cook County Clerk - Information Table".
+    r"\bclerk\b.*\binformation table\s*$|"
     r"\bwriting assistance at\b|\beviction defense center\b|^\s*esl conversation\b|"
     # "Nutritious U Food Pantry (West Bank Skyway)", "West Bank Skyway December 8
     # Clothing Closet", "Pop-up Counselor: Dr. Dylan Harrell".
@@ -526,6 +530,10 @@ _INTERNAL_TITLE = _rx(
     r"\bwhat faculty need to know\b|\bfaculty (bagel )?(brunch|breakfast)\b|"
     # "God of Carnage Rehearsal (event ID# 472033)", "God of Carnage Designer Run".
     r"\brehearsal \(event id#|\bdesigner run\b|"
+    # "Simon Music Building elevators out of service: December 7 - January 15",
+    # "Career Mentoring Residency Prep Series: Away Rotations", "Communications Committee".
+    r"\belevators? out of service\b|\bresidency prep\b|"
+    r"^\s*(communications|finance|steering|planning|membership|budget) committee\s*$|"
     # "Officer Check In - Indianapolis", "MCBGP first-year rotation reports", "Faculty
     # Entrepreneur Connect", "Your Teaching, Your Evidence, Your SoTL Story", "Teaching
     # Book Club Fall 2026".
