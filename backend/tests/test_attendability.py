@@ -633,6 +633,8 @@ def test_not_attendable_titles(title, reason):
         "Communications Committee Open Mic",
         "Club Fair Information Table",
         "How We Age: The Science of Longevity",
+        # A student org's watch-together event at UW: kept.
+        'Attend "How Food Shapes Brain Health As We Age" Together',
         "What Is Cancel Culture?",
         "Adult LEGO® Club",
         "Reading Period Study Break",

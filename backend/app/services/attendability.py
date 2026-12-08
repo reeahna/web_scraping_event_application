@@ -197,7 +197,7 @@ _AUDIENCE_TITLE = _rx(
     # movie for kids).
     # "Kindermusik with Beyond Arts & Music", "Central- Sensory Friendly Playtime".
     # "Spirituality and Religion as We Age", "Postpartum Support Group, December 15".
-    r"\bas we age\b|\bpostpartum support\b|"
+    r"\bas we age\s*$|\bpostpartum support\b|"
     r"\bkindermusik\b|\bsensory[- ]friendly playtime\b|"
     r"\bsensation stations?\b|^\s*school['’]s off\b|"
     r"^\s*hora de cuentos\b|^\s*story starters\b|\bbrown club of (?!(rhode island|providence)\b)|"
