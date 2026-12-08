@@ -371,7 +371,11 @@ Steps:
 
 1. Run one manual import per active source (`/admin/websites/<id>`, run now)
    and record found, rejected, new, updated, duplicates skipped, out of town and
-   not attendable. A partial run is recorded, not retried.
+   not attendable. A partial run is recorded, not retried. A source whose manual
+   import fails or comes back with no valid events gets no schedule: if the site
+   refused Bulletin, it goes straight to Blocked and the exception list (stage
+   5, step 3); otherwise it goes back to stage 5 and is scheduled only after a
+   fresh preview and a successful import show it meets every criterion again.
 2. Pick a daily slot for each source, staggered about 20 minutes apart and away
    from the evening window where most existing daily runs sit, and turn its
    schedule on at that time (24-hour interval, `interval_minutes: 1440`). **A
@@ -395,8 +399,16 @@ The day after the schedules start, the routine checks:
 - the AI labeling backlog: report the added count; don't change labeling
   settings.
 
-A source whose first scheduled run fails gets one ordinary fix and one more
-import. If it still fails, its schedule is paused and it is reported.
+If a first scheduled run fails:
+
+- **Refused by the site** (HTTP 403, a captcha, Cloudflare or another
+  challenge page, a 202 bot check): pause its schedule at once and move it to
+  Blocked with the reason kept. No retry, no fix and no other access route; it
+  goes straight to the report's exception list.
+- **Ordinary extraction failure** (a changed selector or date format, a moved
+  URL on the same site, a parse error): one ordinary fix and one more import.
+  If it still fails, or the fix leaves it short of the criteria, pause its
+  schedule and report it.
 
 Then the routine posts **one onboarding report** for the town in the Bright Data
 thread (template below), with Approved, Not approved, Blocked and Unsupported
@@ -448,7 +460,8 @@ whole town.
 | Push a town to `main` | **Owner**: approval of that exact package (checksum), then the deployment gate |
 | For a source in an approved package: draft, configure, preview, make ordinary fixes | Routine (delegated) |
 | For a source in an approved package: approve and activate when it meets every criterion | Routine (delegated) |
-| For a source in an approved package: one manual import, schedule on at a staggered slot, first-run checks, one fix and retry after a failed first run | Routine (delegated), within the resource limits |
+| For a source in an approved package: one manual import, schedule on at a staggered slot, first-run checks | Routine (delegated), within the resource limits |
+| For a source in an approved package: one ordinary fix and retry after a first run that failed for an ordinary extraction reason | Routine (delegated); never after a refusal or bot challenge, which pauses the schedule and becomes an exception |
 | For a source in an approved package: record Blocked or Unsupported, or leave Not approved, with the reason | Routine (delegated); Blocked ones are reported as exceptions |
 | Any source with an [exception](#exceptions-that-go-back-to-the-owner) | **Owner** |
 | Any source not in the approved CSV, or adding sources to an approved package | **Owner**: a new package |
