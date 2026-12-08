@@ -15,6 +15,7 @@ this process holds no durable state of its own and a restart simply resumes.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import os
 import socket
 import time
@@ -648,6 +649,20 @@ class SchedulerRuntime:
         finally:
             db.close()
 
+    async def _renew_lease_while_draining(self) -> None:
+        """Holder-checked heartbeat only, every heartbeat interval."""
+        while True:
+            await asyncio.sleep(self._heartbeat_interval)
+            db = self._session_factory()
+            try:
+                if not leader_heartbeat(db, self.holder):
+                    logger.warning("scheduler %s lost leadership while draining", self.holder)
+                    return
+            except Exception as exc:  # noqa: BLE001 - keep trying until drained
+                logger.warning("lease renewal while draining failed: %s", exc)
+            finally:
+                db.close()
+
     async def shutdown(self) -> None:
         """Graceful: start no new work, let every in-flight job and import
         finish, then stop APScheduler and give up the leader row so the next
@@ -655,10 +670,25 @@ class SchedulerRuntime:
         self._stopping = True
         if self._scheduler.running:
             self._scheduler.pause()
-        while self._running_jobs or self._active_tasks:
-            if self._active_tasks:
-                await asyncio.gather(*self._active_tasks, return_exceptions=True)
-            await self._jobs_done.wait()
+        # The paused heartbeat no longer renews the leader row, so a drain
+        # longer than the stale threshold would let a replacement take over
+        # while this process still runs a job. Keep renewing it (nothing else:
+        # no dispatch, no lock reclaim) until the drain is over.
+        renewal = (
+            asyncio.create_task(self._renew_lease_while_draining())
+            if self._is_leader
+            else None
+        )
+        try:
+            while self._running_jobs or self._active_tasks:
+                if self._active_tasks:
+                    await asyncio.gather(*self._active_tasks, return_exceptions=True)
+                await self._jobs_done.wait()
+        finally:
+            if renewal is not None:
+                renewal.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await renewal
         if self._scheduler.running:
             self._scheduler.shutdown(wait=False)
         self._release_leadership()

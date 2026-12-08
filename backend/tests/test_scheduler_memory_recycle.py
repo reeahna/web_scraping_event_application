@@ -214,3 +214,38 @@ def test_release_never_deletes_a_new_holders_row(db_session):
     db_session.expire_all()
     row = db_session.get(SchedulerLeader, LEADER_ROW_ID)
     assert row is not None and row.holder == "b"
+
+
+@pytest.mark.asyncio
+async def test_draining_leader_keeps_its_lease_past_the_stale_threshold(db_session, monkeypatch):
+    """A SIGTERM during a long job: the old process keeps renewing the leader
+    row while it drains, so a second runtime cannot take over until it is done."""
+    import app.services.scheduler as scheduler_service
+
+    monkeypatch.setattr(scheduler_service, "STALE_LEADER_SECONDS", 0.3)
+    old = SchedulerRuntime(holder="old", heartbeat_interval_seconds=0.05)
+    new = SchedulerRuntime(holder="new")
+    assert try_become_leader(db_session, "old") is True
+    old._is_leader = True
+
+    release = asyncio.Event()
+
+    async def slow_import() -> None:
+        await release.wait()
+
+    job = asyncio.create_task(old._tracked(slow_import)())
+    await asyncio.sleep(0)
+    stopping = asyncio.create_task(old.shutdown())
+
+    await asyncio.sleep(0.8)  # well past the stale threshold
+    await new._heartbeat_tick()
+    assert new._is_leader is False
+    db_session.expire_all()
+    assert db_session.get(SchedulerLeader, LEADER_ROW_ID).holder == "old"
+
+    release.set()
+    await job
+    await stopping
+    new._run_on_start_jobs_now = lambda: None
+    await new._heartbeat_tick()
+    assert new._is_leader is True
