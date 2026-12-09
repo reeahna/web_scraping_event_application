@@ -166,8 +166,8 @@ pushed; the routine moves on to the next town by its usual rules.
 
 `event-sites/pending-towns.md` has one row per town: Day, town and slug, package
 date and link, CSV file, CSV SHA-256, the `cities.csv` row for a new town,
-status, approval date and link to the owner's message, and the commit SHA once
-pushed. Statuses: Waiting on ahna, Approved, Pushing, Pushed, Onboarding,
+status, approval date and link to the owner's message, the approval's scope,
+and the commit SHA once pushed. Statuses: Waiting on ahna, Approved, Pushing, Pushed, Onboarding,
 Monitoring, Needs re-approval, Rejected, Deferred. Pushed means the commit is
 on `main`; Onboarding means stages 4 to 7 are under way; Monitoring means the
 onboarding report has been posted and the town is in routine monitoring.
@@ -180,8 +180,20 @@ onboarding report has been posted and the town is in routine monitoring.
   [Delegated source onboarding](#delegated-source-onboarding). It never covers
   a source that is not in the CSV, an existing approved source, or any of the
   [exceptions](#exceptions-that-go-back-to-the-owner).
-- Approvals given before delegated onboarding took effect (Columbia, SC,
-  approved 2026-12-03) cover only the push, unless the owner extends them.
+- **Scope** is either Full pipeline or Push only. Every approval given after
+  delegated onboarding took effect is Full pipeline. Approvals given before it
+  (Columbia, SC, approved 2026-12-03) are Push only, unless the owner extends
+  one, which changes that row to Full pipeline with a link to the owner's
+  message.
+- A Push only town's sources follow the earlier per-source process: after the
+  push the routine posts an onboarding results package (the stage 4 review,
+  read-only) and acts on each source only as the owner names it. Nothing about
+  it is delegated.
+- **One owner per town.** Every town in the tracker, whatever its scope or
+  status, is handled only by this routine. The "Daily source approvals and
+  config fixes" run never approves, activates, schedules or reconfigures a
+  source from a town listed in `pending-towns.md`, so the two runs never act on
+  the same town and a Push only town is never approved by default.
 - Never expand an approved package. A replacement or extra source found later
   goes into a new package (for an existing town, an expansion package) and
   needs its own approval.
@@ -300,9 +312,11 @@ status change.
 
 ## Stage 4: review the onboarding batch
 
-As soon as the push's batch has run (`/admin/onboarding/batches/<id>`), the
-routine marks the town's row Onboarding and reads each Website it created
-(`/admin/websites/<id>`):
+For a Full pipeline town, as soon as the push's batch has run
+(`/admin/onboarding/batches/<id>`), the routine marks the town's row Onboarding
+and reads each Website it created (`/admin/websites/<id>`). A Push only town
+gets the same read-only review as a results package instead (see
+[Approval tracking](#approval-tracking)). For each source record:
 
 - its status (Detected, Needs review, Blocked by site, Unsupported, Draft);
 - the detected type and format, and whether it needs the browser;
