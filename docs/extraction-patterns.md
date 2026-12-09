@@ -122,6 +122,21 @@ Every stored event date and time is the event's **local wall clock**, and
   attendability filter reads as an online-only event (excluded like one whose
   venue says "Online"). A value that also names a place ("Kirk Hall and Online")
   is kept.
+- **Meeting links and passcodes** (`without_meeting_details` in
+  `app/extraction/locations.py`): a Zoom, Teams, Google Meet or Webex link, a
+  written meeting ID or a passcode is never stored as a venue or address,
+  because it lets anyone join the meeting. Normalization takes them out and
+  records `venue:meeting_details_removed`. The physical part of a hybrid
+  location stays ("Rockefeller Library and zoom: https://...zoom.us/j/..."
+  becomes "Rockefeller Library") and the event stays listed. A location that was
+  only meeting details is left empty and treated like "Zoom": an online-only
+  event, kept as a valid extraction result but left out by the attendability
+  filter. Platform wording with no link ("Online via Zoom") is unchanged and
+  follows the existing rules. Events stored before this rule are cleaned by the
+  daily attendability sweep (`hide_unattendable_events`, which also runs a few
+  minutes after the scheduler starts): it removes the details from active
+  events' venues, addresses and admin corrections, and hides active events
+  whose venue was only a meeting link.
 - **Locations** (`app/extraction/locations.py`): reads a schema.org `location`
   of any shape. The `json_ld_event` pattern uses it when `location.name` finds
   nothing, and `livewhale_json` falls back to `location_title`, `location_name`,
