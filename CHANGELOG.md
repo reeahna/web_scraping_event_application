@@ -72,6 +72,11 @@ lines. Lines may use `**bold**`, `` `code` `` and `[links](https://...)`.
 
 ## [Unreleased]
 
+### Admin and behind the scenes
+- Administrators can try the live site as an ordinary signed-in visitor with a dedicated test account. Its suggestions and bug reports skip notifications and stay out of the Suggestions list unless you tick **Show test submissions**, its visits are left out of the visitor log, and it can reset itself from My Account. (#162)
+
+## [1.14.0] - 2026-12-02
+
 ### For everyone
 - You can sign in with just your email address: enter it, and we email you a 6-digit code to type in. No password and no Google account needed. (#145)
 - You no longer need to sign in to suggest a feature or report a bug on **New features / bug fixes**. Leave your email if you'd like a reply. (#146)

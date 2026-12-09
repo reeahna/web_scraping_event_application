@@ -26,7 +26,7 @@ from urllib.parse import urlsplit
 
 from sqlalchemy.orm import Session
 
-from app.extraction.locations import is_online_only_location
+from app.extraction.locations import is_online_only_location, without_meeting_details
 from app.extraction.normalize import ONLINE_LOCATION_MARKER
 
 VIRTUAL = "virtual"
@@ -46,9 +46,11 @@ def _rx(pattern: str) -> re.Pattern[str]:
 # --- cancelled ----------------------------------------------------------------
 # University calendars keep a cancelled listing up with the word in front.
 _CANCELLED_TITLE = _rx(
-    r"^\W*(cancell?ed|postponed)\b|"
+    r"^\W*(cancell?ed|postponed|rescheduled)\b|"
     # Marked after the name: "Rethinking Peer Review *CANCELED*", "Talk (Cancelled)".
-    r"[*(\[]\s*(cancell?ed|postponed)\s*[*)\]]|[-–:]\s*(cancell?ed|postponed)\s*$"
+    r"[*(\[]\s*(cancell?ed|postponed)\s*[*)\]]|[-–:]\s*(cancell?ed|postponed)\s*$|"
+    # "DEC. 6 Open Mike Night IS CANCELED DUE TO A SEPARATE EVENT."
+    r"\bis (cancell?ed|postponed)\b"
 )
 
 
@@ -131,6 +133,8 @@ _PROFESSIONAL_TITLE = _rx(
     r"project echo|"
     r"(grow|strengthen|start|scale|build) (a |your )?(small )?(\w+ ){0,2}business|"
     r"business owners?|small business working session|money is expensive|"
+    # "Holiday Connections: Building Business Relationships."
+    r"building business relationships|"
     r"for (executives|people leaders|managers|supervisors)|project management|buying event|"
     r"access mba)\b"
 )
@@ -154,13 +158,14 @@ _AUDIENCE_TITLE = _rx(
     r"baby (time|playgroups?)|playgroups?|play ?dates?|kids \w+ club|youth thea(ter|tre)|"
     r"chair[- ]based exercise|"
     # "Children's Drawing from the Masters"; a restaurant's "Kids Eat Free" night.
-    r"children['’]s (drawing|art|story|programs?|class(es)?|workshops?)|kids eat free|"
+    r"children['’]s (drawing|art|story|holiday|programs?|class(es)?|workshops?)|kids eat free|"
     # Library and parks programs for little ones, kids and older adults:
     # "Babytime", "ToddlerTime", "Terrific Twos", "MMSD Play & Learn",
     # "Kids LEGO Masters", "Tween Manga Club", "Get to Know the Guitar: Kids
     # Edition", "Children's Learn to Swim", "Flag Football - 10U Coed Division",
     # "Zumba Gold", "Senior Ballet Programming", "Chair Yoga".
     r"baby ?play|babytime|toddler ?time|wonderful ones|terrific twos|play (&|and) learn|"
+    r"play, learn, create|"
     r"^\s*kids\b|kids (edition|art workshop)|tweens?|children['’]s learn to swim|"
     r"youth martial arts?|4-h|\d{1,2}u (coed )?division|cuentos familiares|"
     r"zumba gold|senior ballet|(therapy|fitness|yoga|exercise|tech help) for seniors|"
@@ -171,8 +176,47 @@ _AUDIENCE_TITLE = _rx(
     # Kindergarten", "After School Snack", "Chair Aerobics".
     r"baby (laptime|lapsit|movers)|with your baby|mama (&|and) baby|story hour|"
     r"stay[- ]?(n|and|&)[- ]?play|\btk-\d+(st|nd|rd|th)?|littlest|wee[- ]ones?|my grown-?up|"
-    r"\bkids(?=\s*(\||:|$))|kindergarten|younger listeners|after[- ]school|chair aerobics|"
+    r"\bkids(?=\s*(\||:|$))|kindergarten|younger listeners|after[- ]?school|chair aerobics|"
     r"chair yoga|ageless grace|"
+    # "Teensy Weensy Tales", "Family Time", "Youth Research Class", "Music and Movement".
+    r"teensy weensy|^\s*family time(?=\s*$)|youth research class(es)?|music (and|&) movement|"
+    # "Art for Little Ones", "Tiny to Two", "Little Makers", "Senior Cardio Sculpt".
+    r"for little ones|tiny to two|^\s*little makers|senior cardio|"
+    # "Baby Gym", "Thriving After Your 40s", "Dream Bus at Creekside Elementary".
+    # "Movement for Oldish Folks", "Read on the Rug".
+    r"\boldish folks\b|^\s*read on the rug\b|"
+    r"^\s*baby gym\s*$|after your [4-9]0s|\bat [\w'’]+ elementary( school)?\s*$|"
+    # "1st and 2nd Grade Book Club", "Little Builders: Books and Block Play", "Youth
+    # Chess Club", "Matt Heaton Family Sing-along", "Read to a Dog!", "Rainbow Elders".
+    r"\d(st|nd|rd|th)( (and|&) \d(st|nd|rd|th))? grade|block play|"
+    r"^\s*youth (chess|animation|art|lego|coding) club|family sing-?along|"
+    # "Central- Read to a Therapy Cat", "Hora de cuentos", "Story Starters Welcome &
+    # Wonder", "Brown Club of Baltimore Holiday Happy Hour".
+    r"^\s*([\w ]+-\s*)?read to (a (therapy )?(dog|cat)|(therapy )?(dogs|cats))|rainbow elders|"
+    # "Bilingual Sensation Station", "School's Off, Movie's On!" (a library school-break
+    # movie for kids).
+    # "Kindermusik with Beyond Arts & Music", "Central- Sensory Friendly Playtime".
+    r"\bkindermusik\b|\bsensory[- ]friendly playtime\b|"
+    r"\bsensation stations?\b|^\s*school['’]s off\b|"
+    r"^\s*hora de cuentos\b|^\s*story starters\b|\bbrown club of (?!(rhode island|providence)\b)|"
+    # "Time for A,B,C's & 1,2,3's", "Youth Drop-in Chess", "Memory Cafe".
+    r"a, ?b, ?c['’]?s|^\s*youth drop[- ]in chess|^\s*memory caf[eé]|"
+    # "Bilingual Baby Bounce", "Building Little Readers", "Discovery Tykes", "Little
+    # Beats", "Dance for People with Parkinson's".
+    r"baby bounce|little readers|tykes|^\s*little beats(?=\s*$)|for people with parkinson['’]?s|"
+    # "Little Sparks", "Eik the Read Dog", "Community Toy Swap Kids Zone", "Breakfast
+    # with Santa", "Sensory-Friendly Photos with Santa".
+    r"^\s*little sparks|read dog|kids zone|(breakfast|photos) with santa|"
+    # "Girl Scout Troop 3780", "Arts & Crafts Fun with Brown Alumni in Palo Alto".
+    r"scout troop|with (\w+ )?alumni in|"
+    # "Junior Readers Book Club", "Sequoya Kids' Chess Club", "Messy Sensory Play",
+    # "Dementia Program: Journeys & Stories", "Midlife Women's Wellness Collective".
+    r"junior readers|kids['’]? (chess|lego|art|book|coding) club|sensory play|"
+    r"^\s*dementia program|midlife women|"
+    # "Reading with Rover", "Letters To Santa", "Get to Know Brown Pre-College 2027",
+    # "Young Brunonians in London", "M.S. in Business Analytics Application Strategy Session".
+    r"reading with rover|letters to santa|pre-college (20\d\d|program)|^\s*young brunonians|"
+    r"application strategy session|"
     r"(trunk|trick)[- ]or[- ]treats?|prospective (\w+ )?students?|"
     r"senior (expo|citizens?|center)|seniors (55|60|62|65)|older adults|retirees|"
     r"(50|55|60|62|65)\s*(\+|and (up|over|older))|teens?|tots?|emeriti|"
@@ -220,13 +264,53 @@ _SERVICE_TITLE = _rx(
     # Help", "College & Career Drop In", "Free Legal Clinic", "Time/Task
     # Management Coaching (one-on-one appointments)", "Connect with Your Area
     # Coordinator: Kim!", "Digital Skills for Life - Google Apps", "ESOL Class".
-    r"\btech(nology)? help\b|\bcareer drop[- ]in\b|\bfree legal (help|clinic)\b|"
+    r"\btech(nology)? help\b|\bcareer drop[- ]ins?\b|\bfree legal (advice )?(help|clinic)\b|"
     r"\bone-on-one appointments?\b|^\s*connect with your area coordinator\b|"
-    r"^\s*digital skills for life\b|\bneighborhood social worker\b|"
+    r"^\s*digital skills for life\b|\bneighborhood social worker\b|\bsocial work intern\b|"
     r"\bpeer recovery supporter\b|\bhome energy assistance\b|"
     r"^\s*(citizenship|esol) class\b|^\s*school help\s*$|"
+    # "Homework Help", "Peer Career Advisor Open Hours", "Research Computing and
+    # Data Drop-in Support", "No-Fee Yard Waste Pickup".
+    r"^\s*homework help\b|\bcareer (advis(or|ing)|fellow) open hours\b|\bdrop[- ]in support\s*$|"
+    r"\byard waste (pickup|collection)\b|"
+    # "Drop in for resume help", "Lease Review Clinic", "Free HIV & HCV Testing".
+    r"\bdrop[- ]in for resume help\b|\blease review clinic\b|\bhiv (& hcv )?testing\b|"
+    # "Drop in with the Dietitian", "Drop-In Math Help", "Chemistry Final Exams
+    # Tutoring", "One-on-One Computer Assistance", "Digital Skills Hub", "Grocery
+    # Shuttle - Trader Joes", "WellSpace Drop-In Series: Nurse Is In", "Connect and
+    # Assist with Seattle Public Utilities".
+    r"\bdrop[- ]in with the dietitian\b|\bmath help\b|\bexams? tutoring\b|"
+    r"\bcomputer assistance\b|^\s*digital skills hub\b|^\s*grocery shuttle\b|"
+    r"\bnurse is in\b|^\s*connect and assist with\b|"
+    # "Mobile Vaccine Clinic", "Drop-in for ear acupuncture", "Learn English at the Library".
+    r"\bvaccine clinic\b|\bdrop[- ]in for ear acupuncture\b|^\s*learn english at the library\b|"
+    # "Math Tutoring with New Haven Math Partners", "Tutoring session", "Resume, Job
+    # Application, and Tech Support", "Business Recycling Drive-Thru".
+    # "Community Notary Day", "Drop-in Support at Let's Talk".
+    r"\bnotary\b|\bdrop[- ]in support at\b|\bmobile pantry\b|"
+    # "Benefits Lawyer in the Library", "Career Advice with MassHire", "Health Careers
+    # Advising | FlexMed Drop-Ins", "ISS Study Week + Express Travel Signatures".
+    r"\blawyer in the library\b|\bmasshire\b|\badvising\b.*\bdrop[- ]ins?\b|"
+    r"\btravel signatures?\b|"
+    # "Madison Writing Assistance at Hawthorne", "Eviction Defense Center @Central Com",
+    # "ESL Conversation Club @West".
+    # "Advisor Drop In - Indianapolis", "Tech Time Drop-In", "One-on-one Career Services
+    # Help", "Habitat Homeowner Program Informational Meeting".
+    r"^\s*advisor drop[- ]in\b|^\s*tech time drop[- ]in\s*$|^\s*one-on-one career services\b|"
+    r"\bhomeowner program informational\b|"
+    # "Memory Screening with ADRC (15-minute appointments)", "College Application
+    # Workshop" (a high school program at a library teen center).
+    r"\bmemory screening\b|^\s*college application workshop\b|"
+    r"\bwriting assistance at\b|\beviction defense center\b|^\s*esl conversation\b|"
+    # "Nutritious U Food Pantry (West Bank Skyway)", "West Bank Skyway December 8
+    # Clothing Closet", "Pop-up Counselor: Dr. Dylan Harrell".
+    r"\bfood pantry\s*(\([^)]*\))?\s*$|\bclothing closet\s*$|^\s*pop-?up counselor\b|"
+    r"\bmath tutoring\b|^\s*tutoring sessions?\s*$|\btech support\s*$|\brecycling drive-?thru\b|"
+    # "ELL - Conversation Practice at the Library", "Project READ Tutoring".
+    r"^\s*ell\s+-\s|\b(project read|literacy) tutoring\b|"
     # A study group's own booking: "Motor Speech Study Session", "LGSA Study Hour".
     r"\bstudy (sesh\w*|sessions?|hours?|nights?|days?)\b|^\s*study groups?\b|"
+    r"\bcareer study halls?\b|"
     # A course's exam review: "Introduction to IP Review Session: Patents".
     r"\breview sessions?\b|"
     # "Study hall event", "Study w/ the SIAs".
@@ -238,6 +322,8 @@ _SERVICE_TITLE = _rx(
     # How to apply to a program: "Learn How to Apply for the 2027 Rural
     # Placemaking Studio", "MBA Information Session".
     r"\b(learn )?how to apply\b|\binfo(rmation(al)?)? sessions?\b|"
+    # "Discover the Oregon MBA", "Master of Science in Analytics On-Site Small Group Chat".
+    r"^\s*discover the [\w ]+ mba\b|\bon-site small group chat\b|"
     r"\b(volunteer|new member|mentor|tutor|employee) (orientation|training)\b|"
     r"\borientation session\b|"
     # Appointments with a clinic or service: "Corvalan Collab_Individual Clients".
@@ -299,20 +385,33 @@ _DEADLINE_TITLE = _rx(
     # Closures and holiday notices: "Library Early Closure", "Closed – Main Library",
     # "Walter Center Closed", "Close at 5:00 p.m. for Thanksgiving", "UNIVERSITY
     # HOLIDAY - Thanksgiving Day", "Thanksgiving Holiday - City Facilities Closed".
+    # "Norris Mini Courses Early Registration", "Donations Accepted For Toy Swap".
+    r"\bearly registration\s*$|^\s*donations accepted\b|\bleader registration\s*$|"
+    # "Seller Item Drop-Off: Hoofer Ski Resale", "Open for Recreational Play from 11am-5pm".
+    r"\bitem drop-?off\b|^\s*open for recreational play\b|"
+    # An academic calendar line: "WCAS Reading Period begins", "Reading/Review/Recitation Week".
+    r"\breading period (begins|ends)\b|^\s*reading/review/recitation week\b|"
     r"^\s*closed\b|^[\w .'’-]{0,40}\bclosed\s*$|\b(early )?closures?\b|"
     r"\bclos(e|es|ing) early\b|^\s*close at [\w:. ]+ for\b|"
     r"\b(library|center|building|office) closes\b|"
     r"\bclosed for\b|\bis closed\b|\bfacilities closed\b|"
     r"^\s*(academic and administrative|university|town|city) holiday\b|"
     r"^\s*(thanksgiving( day| holidays?)?|friday after thanksgiving|labor thanksgiving)\s*$|"
-    r"\bthanksgiving hours\b|"
+    r"\bthanksgiving hours\b|\bspecial (saturday |sunday |holiday )?hours\s*$|"
     # Calls and sign-ups: "Women's Week 2027 Call for Proposals", "Register for
     # OFA Dance Community Courses", "Involvement Fair [Tuesday Sign-Ups]", "Apply
     # to West House", "Rotaract Club Membership Application", "Thanksgiving To
     # Go Order Pick Up".
+    r"\bopen call to artists\b|"
+    # "Call for Participants: Humanities Data Visualization", "... Order by Tuesday.",
+    # "All Aboard the Polar Express! - PROGRAM FULL", "Herbal Tea Blends (RSVP Full)".
+    r"^\s*call for participants\b|\border by (mon|tues|wednes|thurs|fri|satur|sun)day\b|"
+    # "At-Home Wreathmaking Kit (pick-up)".
+    r"\(pick-?up\)\s*$|"
+    r"\bprogram full\s*$|\(rsvp full\)\s*$|"
     r"\bcall for (proposals|artists|papers|submissions|entries)\b|^\s*register for\b|"
     r"\[\w+ sign-?ups\]|^\s*apply (to|for)\b|\bmembership application\b|"
-    r"\bapply\b.*\btoday!?\s*$|\border pick ?-?up\b|^\s*\[class full\]"
+    r"\bapply\b.*\btoday!?\s*$|\border pick ?-?up\b|^\s*\[(class )?full\]|^\s*tour full\b"
 )
 # Bare academic-calendar entries: the whole title is the break or exam period,
 # so "Spring Break Bash" or "Finals Week Pancake Breakfast" still get through.
@@ -408,7 +507,34 @@ _INTERNAL_TITLE = _rx(
     r"\b(deepen|improve|enhance) student learning\b|\binto your (course|curriculum|syllabus)\b|"
     r"\bscholarship of teaching and learning\b|"
     # A teaching tool demo for instructors: "Google NotebookLM for Teaching and Learning".
-    r"\bfor teaching and learning\s*$|"
+    r"\bfor teaching and learning\s*$|\bturnitin\b|"
+    # Exam software and course tool sessions: "Examplify Help Sessions", "How Students Use Ally".
+    r"\bexamplify\b|\bhow students use (ally|canvas|blackboard)\b|"
+    # Defenses, talk rehearsals and staff courses: "SEES Grad Defense: ... PhD Defense",
+    # "AGU Poster & Talk Practice", "Joint Seminar 237 - ...", "BPM 102 People
+    # Management", "Lead@State: Strategic Planning".
+    r"\b(phd|grad) defense\b|\bposter (&|and) talk practice\b|^\s*joint seminar \d{3}\b|"
+    r"^\s*bpm \d{3}\b|^\s*lead@state\b|"
+    # "Defense Announcement - Alp Sahin", "SFAB (Mandatory) Training", "Exec Interviews",
+    # "OB-GYN POCUS Practice".
+    r"^\s*defense announ\w*ment\b|\bmandatory\)? training\b|^\s*exec interviews\b|"
+    r"\bpocus practice\b|"
+    # "Ph.D. Students and Postdocs: AGU Practice Presentations", "Dissertation Talk:
+    # Sensing Molecules", "Panama Participant Training".
+    r"\bpractice presentations?\b|^\s*dissertation talk\b|\bparticipant training\s*$|"
+    # "AI in 2026: What Faculty Need to Know", "Hannukah Faculty Bagel Brunch".
+    r"\bwhat faculty need to know\b|\bfaculty (bagel )?(brunch|breakfast)\b|"
+    # "God of Carnage Rehearsal (event ID# 472033)", "God of Carnage Designer Run".
+    r"\brehearsal \(event id#|\bdesigner run\b|"
+    # "Officer Check In - Indianapolis", "MCBGP first-year rotation reports", "Faculty
+    # Entrepreneur Connect", "Your Teaching, Your Evidence, Your SoTL Story", "Teaching
+    # Book Club Fall 2026".
+    r"^\s*officer check[- ]in\b|\brotation reports?\b|^\s*faculty entrepreneur\b|"
+    r"\bsotl\b|^\s*teaching book club\b|"
+    # Hiring searches and teaching tips: "Dean of the College of Engineering Finalist
+    # Open Forum", "IRIM Executive Director Search Vision Talk: Candidate 1", "Using
+    # Technology to Increase Student Engagement".
+    r"\bfinalist (open )?forum\b|\bsearch vision talk\b|\bincrease student engagement\b|"
     # Staff training: "Academic Leader Learning Series: Team Design",
     # "LARC R3 Facility Basic Orientation-In-Person Training".
     r"\bacademic leader(ship)? learning series\b|\bfacility (basic )?orientation\b|"
@@ -622,22 +748,69 @@ def event_not_attendable_reason(event) -> str | None:
     )
 
 
-def hide_unattendable_events(db: Session, *, apply: bool) -> list[tuple[Any, str]]:
+_LOCATION_FIELDS = ("venue", "address", "corrected_venue", "corrected_address")
+
+
+def stored_meeting_details_cleanup(event) -> dict[str, str | None]:
+    """What taking meeting links, meeting IDs and passcodes out of a stored
+    event's venue and address (and their admin corrections) would leave, as
+    {field: new value}, keeping any physical place written with them. Empty
+    when there is nothing to take out. Changes nothing."""
+    changes: dict[str, str | None] = {}
+    for field in _LOCATION_FIELDS:
+        cleaned, found = without_meeting_details(getattr(event, field))
+        if found:
+            changes[field] = cleaned
+    return changes
+
+
+def remove_stored_meeting_details(event) -> dict[str, str | None]:
+    """Apply stored_meeting_details_cleanup to the event. A change to what a
+    visitor sees (the public venue or address) marks the event's content as
+    updated, like any other change to its details."""
+    from app.services.event_freshness import mark_if_changed, visitor_snapshot
+
+    changes = stored_meeting_details_cleanup(event)
+    if changes:
+        before = visitor_snapshot(event)
+        for field, value in changes.items():
+            setattr(event, field, value)
+        mark_if_changed(event, before)
+    return changes
+
+
+def hide_unattendable_events(
+    db: Session, *, apply: bool, cleaned: list[tuple[Any, dict]] | None = None
+) -> list[tuple[Any, str]]:
     """Find active, unarchived events that are not attendable; deactivate them
     when `apply` is set. Returns (event, reason) for each one found, so a dry
     run can be reviewed first. Used to clean up events imported before the
     import-time filter existed. Reads the events in batches
-    (app.services.event_sweeps), so memory stays flat as the table grows."""
+    (app.services.event_sweeps), so memory stays flat as the table grows.
+
+    It also takes meeting links and passcodes out of every active event's
+    venue and address (with `apply`; a dry run only reports it), so details
+    stored before the import rule existed stop showing without waiting for the
+    source to be imported again. Each such event is appended to `cleaned`, when
+    given, as (event, {field: value it is or would be set to})."""
     from app.services.event_sweeps import active_event_batches
 
     found: list[tuple[Any, str]] = []
     for batch in active_event_batches(db):
         for event in batch:
+            # Decided on the stored values: a venue that is only a meeting
+            # link marks the event as online.
             reason = event_not_attendable_reason(event)
             if reason:
                 found.append((event, reason))
                 if apply:
                     event.is_active = False
+            if apply:
+                changes = remove_stored_meeting_details(event)
+            else:
+                changes = stored_meeting_details_cleanup(event)
+            if changes and cleaned is not None:
+                cleaned.append((event, changes))
         # Committing each batch keeps its work if the process is stopped part
         # way, and lets the unchanged events of the batch be freed.
         if apply:

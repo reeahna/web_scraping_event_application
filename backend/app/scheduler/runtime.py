@@ -109,19 +109,29 @@ class SchedulerRuntime:
         finally:
             db.close()
 
+        # The frequent ticks may start up to one interval late and still run.
+        # APScheduler's default grace is 1 second: once the process is busy
+        # enough that every start slips by a second or two, a tick with that
+        # default is skipped every time, and the work it does silently stops
+        # (AI labeling stopped for hours this way while sources kept running).
+        # coalesce=True still folds a backlog of missed starts into one run.
+        frequent = self._dispatch_interval
         self._scheduler.add_job(
             self._heartbeat_tick, "interval", seconds=self._heartbeat_interval,
             id="heartbeat", max_instances=1, coalesce=True,
+            misfire_grace_time=self._heartbeat_interval,
         )
         self._scheduler.add_job(
             self._dispatch_tick, "interval", seconds=self._dispatch_interval,
             id="dispatch", max_instances=1, coalesce=True,
+            misfire_grace_time=frequent,
         )
         # The Phase 8C onboarding queue is drained from this same dedicated
         # process rather than from a web worker.
         self._scheduler.add_job(
             self._onboarding_tick, "interval", seconds=self._dispatch_interval,
             id="onboarding", max_instances=1, coalesce=True,
+            misfire_grace_time=frequent,
         )
         # Async geocoding (Phase 11) drains from this process too, and only when
         # a provider is actually enabled — the default makes no live call.
@@ -134,12 +144,14 @@ class SchedulerRuntime:
             self._scheduler.add_job(
                 self._geocoding_tick, "interval", seconds=self._dispatch_interval,
                 id="geocoding", max_instances=1, coalesce=True,
+                misfire_grace_time=frequent,
             )
         # Registered-user alert maintenance (Phase 13): saved-event reminders
         # and batched email digests. Runs from this process too.
         self._scheduler.add_job(
             self._alerts_tick, "interval", seconds=self._dispatch_interval,
             id="alerts", max_instances=1, coalesce=True,
+            misfire_grace_time=frequent,
         )
         # Admin "import all active websites" operations are enqueued by the web
         # app and drained here, so a browser-heavy bulk import runs in this
@@ -148,6 +160,7 @@ class SchedulerRuntime:
         self._scheduler.add_job(
             self._bulk_import_tick, "interval", seconds=self._dispatch_interval,
             id="bulk_import", max_instances=1, coalesce=True,
+            misfire_grace_time=frequent,
         )
         # Background AI categorization (opt-in): label events the daily scrape
         # adds so they get an accurate category without a manual script run.
@@ -158,6 +171,7 @@ class SchedulerRuntime:
             self._scheduler.add_job(
                 self._categorization_tick, "interval", seconds=self._dispatch_interval,
                 id="categorization", max_instances=1, coalesce=True,
+                misfire_grace_time=frequent,
             )
         # Placeholder photos for imageless events: refill the pool from
         # Unsplash when it is small. Only with an Access Key configured; checks
@@ -482,17 +496,26 @@ class SchedulerRuntime:
             return
         from app.services.attendability import hide_unattendable_events
 
-        def sweep() -> list[tuple[str, str]]:
+        def sweep() -> tuple[list[tuple[str, str]], list[int]]:
             db = self._session_factory()
             try:
-                found = hide_unattendable_events(db, apply=True)
-                return [(event.title, reason) for event, reason in found]
+                cleaned: list = []
+                found = hide_unattendable_events(db, apply=True, cleaned=cleaned)
+                return [(event.title, reason) for event, reason in found], [
+                    event.id for event, _ in cleaned
+                ]
             finally:
                 db.close()
 
         try:
             async with self._sweep_lock:
-                hidden = await asyncio.to_thread(sweep)
+                hidden, cleaned_ids = await asyncio.to_thread(sweep)
+            if cleaned_ids:
+                logger.info(
+                    "removed meeting links from the venue of %d event(s): %s",
+                    len(cleaned_ids),
+                    ", ".join(str(event_id) for event_id in cleaned_ids),
+                )
             for title, reason in hidden:
                 logger.info("took down %s event: %s", reason, title)
             if hidden:

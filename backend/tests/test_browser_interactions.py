@@ -262,6 +262,16 @@ def test_town_filters_apply_and_clear(open_page, site):
     assert _results_count(page) == 2
     expect(page.get_by_text("Lecture on Great Lakes Transit")).to_have_count(0)
 
+    # "Not started yet" is a labelled checkbox; every event here is in the
+    # coming days, so ticking it keeps all three.
+    page.goto("/city/ann-arbor")
+    page.locator("summary.filter-more-toggle").click()
+    page.get_by_label("Not started yet").check()
+    page.get_by_role("button", name="Apply filters").click()
+    page.wait_for_url(re.compile(r"upcoming_only=1"))
+    expect(page.get_by_label("Not started yet")).to_be_checked()
+    assert _results_count(page) == 3
+
     # Search by title.
     page.goto("/city/ann-arbor")
     page.locator("#q").fill("Orchestra")
@@ -440,6 +450,50 @@ def test_feedback_form(open_page, site):
     form.get_by_role("button").last.click()
     expect(page).to_have_url(re.compile(r"/feedback"))
     expect(page.locator(".flash")).to_be_visible()
+
+
+def test_test_account_reset_asks_for_confirmation(open_page, site, make_user, db_session,
+                                                  live_server):
+    from app.config import get_settings
+    from app.services.auth import create_session
+
+    tester = make_user(email="tester@example.invalid", role_name=REGISTERED_USER)
+    tester.is_test_account = True
+    db_session.add(SavedEvent(user_id=tester.id, event_id=site["events"][0].id))
+    db_session.commit()
+    page = open_page()
+    page.context.add_cookies([{
+        "name": get_settings().session_cookie_name,
+        "value": create_session(db_session, tester),
+        "url": live_server,
+    }])
+    page.goto("/account")
+
+    zone = page.locator(".test-account-zone")
+    reset = zone.get_by_role("button", name="Reset the test account")
+    expect(reset).to_be_hidden()
+    zone.locator("summary").click()
+    expect(zone.get_by_text("Saved events", exact=True)).to_be_visible()
+    expect(zone.get_by_text("Its sign-in history and the audit log")).to_be_visible()
+
+    # Nothing is sent until the confirmation word is typed (a wrong word is
+    # refused by the server too: tests/test_test_account.py).
+    reset.click()
+    expect(page).to_have_url(re.compile(r"/account$"))
+    assert page.evaluate("document.getElementById('reset_confirmation').validity.valueMissing")
+    assert db_session.query(SavedEvent).filter_by(user_id=tester.id).count() == 1
+
+    page.locator("#reset_confirmation").fill("RESET")
+    page.get_by_role("button", name="Reset the test account").click()
+    expect(page.locator(".flash")).to_contain_text("The test account has been reset.")
+    db_session.expire_all()
+    assert db_session.query(SavedEvent).filter_by(user_id=tester.id).count() == 0
+
+
+def test_ordinary_accounts_have_no_reset(open_page, site):
+    page = open_page("member")
+    page.goto("/account")
+    expect(page.locator(".test-account-zone")).to_have_count(0)
 
 
 # ---------------------------------------------------------------- admin

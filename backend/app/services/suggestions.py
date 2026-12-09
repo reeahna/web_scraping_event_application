@@ -244,10 +244,16 @@ def create_suggestion(
         details=data.details or None,
         # Only kept for visitors without an account; an account has its own.
         contact_email=(data.contact_email or None) if user is None else None,
+        # Same checks and storage as anyone's; only how it is classified,
+        # notified and listed differs (app.services.test_user). Anonymous
+        # messages are never test ones.
+        is_test=bool(user is not None and user.is_test_account),
     )
     db.add(suggestion)
     db.commit()
     db.refresh(suggestion)
+    if suggestion.is_test:
+        return suggestion
 
     if data.kind == KIND_TOWN:
         what = f"New town suggested: {suggestion.title}"
@@ -297,12 +303,16 @@ def list_suggestions(
     *,
     kind: str | None = None,
     status: str | None = None,
+    include_test: bool = False,
     page: int = 1,
     per_page: int = 25,
 ) -> tuple[list[Suggestion], int]:
-    """`status` is one status, "all", or anything else (including nothing)
-    for the open ones: New, Needs more info and Planned."""
+    """Admin list. `status` is one status, "all", or anything else (including
+    nothing) for the open ones: New, Needs more info and Planned. Test-account
+    submissions are left out unless `include_test` ("Show test submissions")."""
     query = db.query(Suggestion)
+    if not include_test:
+        query = query.filter(Suggestion.is_test.is_(False))
     if kind in SUGGESTION_KINDS:
         query = query.filter(Suggestion.kind == kind)
     if status in SUGGESTION_STATUSES:
@@ -401,6 +411,8 @@ def possible_duplicates(
         .filter(
             Suggestion.id != suggestion.id,
             Suggestion.kind == suggestion.kind,
+            # Test-account submissions are only matched with each other.
+            Suggestion.is_test.is_(bool(suggestion.is_test)),
             func.lower(Suggestion.title) == title.lower(),
         )
         .order_by(Suggestion.created_at.asc(), Suggestion.id.asc())

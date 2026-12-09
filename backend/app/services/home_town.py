@@ -53,10 +53,11 @@ _AP_STATES = {
     "nev": "NV", "n.h": "NH", "n.j": "NJ", "n.m": "NM", "n.y": "NY", "n.c": "NC",
     "n.d": "ND", "okla": "OK", "ore": "OR", "pa": "PA", "r.i": "RI", "s.c": "SC",
     "s.d": "SD", "tenn": "TN", "tex": "TX", "vt": "VT", "va": "VA", "wash": "WA",
-    "w.va": "WV", "wis": "WI", "wyo": "WY",
+    "w.va": "WV", "wis": "WI", "wyo": "WY", "d.c": "DC",
 }
 
-# "Town, ST", "Town, ST 47401", "Town, Indiana, 47401". The town is the last
+# "Town, ST", "Town, ST 47401", "Town, Indiana, 47401", "Aventura, Florida - 33180",
+# "Washington, D.C. (Medstar Capitals IcePlex)". The town is the last
 # comma-separated part before the state.
 _STATE_ALTERNATIVES = "|".join(
     [
@@ -68,7 +69,7 @@ _STATE_ALTERNATIVES = "|".join(
 )
 _TOWN_STATE = re.compile(
     rf"(?:^|,)\s*([^,]*?)\s*,\s*({_STATE_ALTERNATIVES})\.?"
-    r"(?=\s*(?:,|\d{5}|$|\s*USA?\b|\s*United States\b))",
+    r"(?=\s*(?:,|-?\s*\d{5}|$|\s*USA?\b|\s*United States\b))",
 )
 
 
@@ -119,6 +120,17 @@ _OTHER_CAMPUS_TITLES_BY_TOWN = {
         # Another city named as the place: "Free Community ... Screening - Indianapolis".
         r"[-–]\s*(Indianapolis|Indy|Fort Wayne|Evansville|South Bend|Gary)\s*$"
     ),
+    # "Practice for Women's VB Club @ Purdue Indy".
+    "west lafayette": re.compile(
+        # "Advisor Drop In - Indianapolis": the Indianapolis campus's own listing.
+        r"\bPurdue (Indy|Indianapolis|Fort Wayne|Northwest)\b(?! ?500)|[-–]\s*Indianapolis\s*$"
+    ),
+    # Alumni chapters elsewhere: "Los Angeles Canes | 2026 ACC Championship Game Watch".
+    "coral gables": re.compile(
+        r"^\s*(?!(Miami|Candy)\b)[A-Z][A-Za-z.]*( [A-Z][A-Za-z.]*)? Canes \|"
+    ),
+    # "UF Jacksonville Meet & Greet - Brass Tacks Coffee Co.".
+    "gainesville": re.compile(r"\bUF (Health )?Jacksonville\b"),
 }
 
 
@@ -229,7 +241,14 @@ _AWAY_GAME = re.compile(
     re.IGNORECASE,
 )
 # A tailgate held at the other team's stadium: "IU vs Michigan Away Game Tailgate".
-_AWAY_TAILGATE = re.compile(r"\baway game tailgate\b", re.IGNORECASE)
+# Or a club's own listing: "Away Games v.s. Ohio University".
+_AWAY_TAILGATE = re.compile(
+    # "D2 at University of Illinois": a club hockey team's road game.
+    r"\baway game tailgate\b|^\s*away games? (v\.?s\.?|at|@)\s|^\s*D[123] at\s"
+    # "Ice Hockey Game @ Indiana 12/4".
+    r"|\b(hockey|soccer|lacrosse|rugby|volleyball|basketball|baseball|softball) game @\s",
+    re.IGNORECASE
+)
 _WATCH_PARTY = re.compile(r"\b(watch|viewing|screening)\b", re.IGNORECASE)
 
 # A team entered in a tournament named for its host: "Indiana University Men's
@@ -399,7 +418,9 @@ def _within_one_edit(a: str, b: str) -> bool:
 _NOT_A_TOWN = re.compile(
     r"\b(st|street|ave|avenue|rd|road|dr|drive|blvd|boulevard|ln|lane|way|pl|place|ct|court|"
     r"pkwy|parkway|hwy|highway|pike|trail|circle|sq|square|room|rm|suite|ste|floor|fl|hall|"
-    r"building|bldg|center|centre|auditorium|theater|theatre|campus|park|lobby|gallery)\.?$",
+    r"building|bldg|center|centre|auditorium|theater|theatre|campus|park|lobby|gallery|"
+    # "Building 550, Peterson Laboratory".
+    r"lab|labs|laboratory|laboratories|library|arena|stadium|museum|pavilion|annex|studio)\.?$",
     re.IGNORECASE,
 )
 
@@ -435,6 +456,11 @@ def address_town(address: str | None) -> tuple[str, str | None] | None:
     if not address:
         return None
     # "Indianapolis,, IN" and "(Delaware Township), NJ" as some listings write them.
+    # "Washington, D.C. (Medstar Capitals IcePlex)": a trailing note in parentheses.
+    # Dropped only when what is left ends with a town and state.
+    note = re.match(r"^(.*?)\s*\([^()]*\)\s*$", address)
+    if note and any(m.end() == len(note.group(1)) for m in _TOWN_STATE.finditer(note.group(1))):
+        address = note.group(1)
     address = re.sub(r"[()]", "", re.sub(r",\s*(,\s*)+", ", ", address.replace("\n", ", ")))
     matches = list(_TOWN_STATE.finditer(address))
     if not matches:

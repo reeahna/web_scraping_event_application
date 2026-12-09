@@ -1,7 +1,7 @@
 """suggestion review: notes, duplicates and the town a suggestion became
 
 Revision ID: 628a79c07ccd
-Revises: c3a7e1f9b2d5
+Revises: d4b8e2f6a1c3
 
 Gives admins a proper review screen for suggestions and bug reports:
 
@@ -24,7 +24,7 @@ import sqlalchemy as sa
 from alembic import op
 
 revision: str = "628a79c07ccd"
-down_revision: str | None = "c3a7e1f9b2d5"
+down_revision: str | None = "d4b8e2f6a1c3"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 

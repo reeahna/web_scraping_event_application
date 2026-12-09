@@ -29,6 +29,10 @@ class FetchRequest:
     headers: dict[str, str] = field(default_factory=dict)
     params: dict[str, str] = field(default_factory=dict)
     json_body: dict[str, Any] | None = None
+    # When set, every hop (the first request and each redirect) must share
+    # this URL's scheme, host and port, checked before connecting; otherwise
+    # the fetch stops as blocked "cross_origin_redirect".
+    same_origin_as: str | None = None
 
 
 @dataclass(frozen=True)

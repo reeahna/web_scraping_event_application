@@ -152,7 +152,7 @@ async def test_the_two_sweeps_never_overlap(monkeypatch):
     lock = threading.Lock()
 
     def slow(name):
-        def sweep(db, *, apply):
+        def sweep(db, *, apply, **_):
             nonlocal running, peak
             with lock:
                 running += 1

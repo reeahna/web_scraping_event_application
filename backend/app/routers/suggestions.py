@@ -209,13 +209,16 @@ def admin_suggestions(
     db: DbSession,
     kind: OptionalText = None,
     status: OptionalText = None,
+    test: OptionalText = None,
     page: int = 1,
 ):
     # Open (New, Needs more info, Planned) unless another filter is chosen.
     if status not in svc.SUGGESTION_STATUSES and status != svc.STATUS_FILTER_ALL:
         status = svc.STATUS_FILTER_OPEN
+    show_test = test == "1"
     rows, total = svc.list_suggestions(
-        db, kind=kind, status=status, page=page, per_page=ADMIN_PER_PAGE
+        db, kind=kind, status=status, include_test=show_test, page=page,
+        per_page=ADMIN_PER_PAGE,
     )
     return render(
         request,
@@ -231,7 +234,11 @@ def admin_suggestions(
             "statuses": svc.SUGGESTION_STATUSES,
             "kind_labels": svc.KIND_LABELS,
             "status_label": svc.status_label,
-            "base_url": f"/admin/suggestions?kind={kind or ''}&status={status}",
+            "show_test": show_test,
+            "base_url": (
+                f"/admin/suggestions?kind={kind or ''}&status={status}"
+                + ("&test=1" if show_test else "")
+            ),
             "can_manage": user_has_permission(db, current_user, "reports.manage"),
         },
     )

@@ -21,6 +21,10 @@
     <option value="{{ value }}" {% if status == value %}selected{% endif %}>{{ label }}</option>
     {% endfor %}
   </select>
+  <label class="filter-check">
+    <input type="checkbox" name="test" value="1" {% if show_test %}checked{% endif %} />
+    Show test submissions
+  </label>
   <button type="submit">Filter</button>
 </form>
 
@@ -37,7 +41,7 @@
   {% for s in suggestions %}
     <tr>
       <td>{{ s.created_at | admin_datetime }}</td>
-      <td>{{ kind_labels.get(s.kind, s.kind) }}</td>
+      <td>{{ kind_labels.get(s.kind, s.kind) }}{% if s.is_test %} <span class="badge badge-muted" title="Sent from the test account">Test</span>{% endif %}</td>
       <td>
         <strong><a href="/admin/suggestions/{{ s.id }}">{{ s.title }}{% if s.region %}, {{ s.region }}{% endif %}</a></strong>
         {% if s.duplicate_of_id %}<br /><span class="audit-meta">Duplicate of <a href="/admin/suggestions/{{ s.duplicate_of_id }}">#{{ s.duplicate_of_id }}</a></span>{% endif %}

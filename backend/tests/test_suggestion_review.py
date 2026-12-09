@@ -267,3 +267,24 @@ def test_old_notes_box_shows_as_a_note_and_in_history(client, admin, db_session)
     db_session.commit()
     html = client.get(f"/admin/suggestions/{row.id}").text
     assert "Found 9 calendars" in html and "Earlier notes box" in html
+
+
+def test_test_account_submissions_are_labelled_and_kept_apart(client, admin, db_session):
+    real = _add(db_session, kind="town", title="Athens", region="GA", university="UGA")
+    test = _add(
+        db_session, kind="town", title="Athens", region="GA", university="UGA", is_test=True
+    )
+    test_page = client.get(f"/admin/suggestions/{test.id}").text
+    assert "Sent from the test account" in test_page
+    # A test submission is never offered as a duplicate of a real one.
+    assert f'href="/admin/suggestions/{test.id}"' not in client.get(
+        f"/admin/suggestions/{real.id}"
+    ).text
+    assert "Sent from the test account" not in client.get(
+        f"/admin/suggestions/{real.id}"
+    ).text
+    # The Open list hides it unless test submissions are asked for.
+    assert f'href="/admin/suggestions/{test.id}"' not in client.get("/admin/suggestions").text
+    assert f'href="/admin/suggestions/{test.id}"' in client.get(
+        "/admin/suggestions?test=1"
+    ).text

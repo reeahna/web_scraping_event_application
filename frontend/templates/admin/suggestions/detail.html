@@ -5,6 +5,7 @@
 {% block admin_content %}
 <p class="audit-meta"><a href="/admin/suggestions">&laquo; All suggestions</a></p>
 <h1>{{ kind_labels.get(s.kind, s.kind) }} #{{ s.id }}: {{ s.title }}{% if s.region %}, {{ s.region }}{% endif %}</h1>
+{% if s.is_test %}<p><span class="badge badge-muted">Test</span> Sent from the test account. It is hidden from the normal list and sent no notification.</p>{% endif %}
 
 <div class="suggestion-review">
 <section class="suggestion-review-main" aria-labelledby="sent-heading">
