@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import time
+import zlib
 from typing import Protocol
 from urllib.parse import urljoin
 
@@ -170,6 +171,43 @@ def _blocked_response(
     )
 
 
+_GZIP_MAGIC = b"\x1f\x8b"
+# Content types that are text: a body of one of these that starts with the
+# gzip magic bytes was compressed once more than its headers say.
+_TEXT_TYPE_FRAGMENTS = ("json", "text", "xml", "calendar", "javascript", "html")
+
+
+def _undo_extra_gzip(
+    body: bytes, content_type: str | None, max_bytes: int
+) -> tuple[bytes, bool]:
+    """A text body that is still gzip data after the declared content-encoding
+    was removed, decompressed once more.
+
+    Some servers and CDN caches compress a response twice while declaring
+    one `Content-Encoding: gzip`, so httpx undoes one layer and hands back
+    binary gzip (Clemson's LiveWhale feed, Dec 2026: a 55 KB body that was
+    "not valid JSON" where the feed is 350 KB of JSON). Decompression is
+    capped at `max_bytes`, like the original read, so a small body can never
+    expand without limit; past the cap the body is reported truncated. A body
+    that is not valid gzip is returned unchanged."""
+    if not body.startswith(_GZIP_MAGIC):
+        return body, False
+    kind = (content_type or "").lower()
+    if kind and not any(fragment in kind for fragment in _TEXT_TYPE_FRAGMENTS):
+        return body, False
+    decompressor = zlib.decompressobj(wbits=31)
+    try:
+        inflated = decompressor.decompress(body, max_bytes + 1)
+    except zlib.error:
+        return body, False
+    if len(inflated) > max_bytes:
+        return inflated[:max_bytes], True
+    if not decompressor.eof:
+        # Incomplete gzip data: keep what the server sent.
+        return body, False
+    return inflated, False
+
+
 class HttpFetchStrategy:
     """The one real FetchStrategy implementation.
 
@@ -232,8 +270,12 @@ class HttpFetchStrategy:
                 current_url = urljoin(safe_url, response_headers["location"])
                 continue
 
-            blocked_reason = _blocked_marker(status_code, body[:8000], response_headers)
             content_type = response_headers.get("content-type")
+            if not truncated:
+                body, truncated = _undo_extra_gzip(
+                    body, content_type, config.max_response_bytes
+                )
+            blocked_reason = _blocked_marker(status_code, body[:8000], response_headers)
             # Content-type mismatch is surfaced via `content_type` for the
             # caller to reject as `failed` — it is not itself a `blocked`
             # signal, so it never overrides an already-detected block marker.
