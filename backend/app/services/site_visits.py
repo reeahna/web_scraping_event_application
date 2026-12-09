@@ -450,6 +450,10 @@ class VisitTrackingMiddleware:
             return
         if state.get("authenticated_by_api_key"):
             return
+        if state.get("visit_test_account"):
+            # Signed in as the test account (app.services.test_user). Its
+            # views before sign-in are anonymous and still counted.
+            return
         hit = Hit(
             path=scope["path"],
             ip=_client_ip(scope),

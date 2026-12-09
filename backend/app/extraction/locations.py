@@ -45,9 +45,97 @@ def is_placeholder_venue(value: Any) -> bool:
     return isinstance(value, str) and bool(_PLACEHOLDER_RE.match(value))
 
 
+# Meeting links and joining details: a Zoom, Teams, Google Meet or Webex link
+# lets anyone join the meeting, and a meeting ID or passcode is a credential.
+# Neither is a place, and neither may be shown publicly as a venue.
+_MEETING_HOST = (
+    r"(?:[a-z0-9-]+\.)*(?:zoom\.us|zoomgov\.com|teams\.microsoft\.com|teams\.live\.com|"
+    r"meet\.google\.com|webex\.com)"
+)
+_MEETING_URL_RE = re.compile(
+    r"(?:https?://)?" + _MEETING_HOST + r"(?:[/?#][^\s<>\"')\]]*)?", re.IGNORECASE
+)
+_MEETING_CREDENTIAL_RE = re.compile(
+    r"\b(?:meeting|webinar|conference)\s*(?:id|number|no\.?|#)\s*[:#]?\s*\d[\d\s-]{4,}\d"
+    r"|\bpass\s*code\b\s*[:=#]?\s*\S+"
+    r"|\b(?:password|pwd|access\s*code|pin)\s*[:=#]\s*\S+",
+    re.IGNORECASE,
+)
+
+# Online wording left around a removed meeting link: "and online at Zoom (...)",
+# "Join via Zoom". It is trimmed from the ends of what is left, so only the
+# place remains. A place that merely contains one of these words keeps it.
+_ONLINE_WORDING = frozenset(
+    {
+        "online", "virtual", "zoom", "teams", "webex", "meet", "livestream", "livestreamed",
+        "stream", "streamed", "streaming", "webcast", "webcasts", "webinar", "internet",
+        "via", "on", "through", "at", "using", "in", "with", "and", "or", "the", "a", "an", "to",
+        "be", "announced", "tbd", "only", "event", "events", "meeting", "meetings", "session",
+        "sessions", "call", "conference", "link", "links", "register", "registration", "required",
+        "for", "microsoft", "google", "live", "web", "cast", "join", "click", "here"
+    }
+)
+
+
+def has_meeting_details(value: Any) -> bool:
+    """True when a value holds a meeting link, meeting ID or passcode."""
+    if not isinstance(value, str):
+        return False
+    return bool(_MEETING_URL_RE.search(value) or _MEETING_CREDENTIAL_RE.search(value))
+
+
+def _trim_online_words(text: str) -> str:
+    """Drops online wording and separators left at either end once a link is
+    removed: "Rockefeller Library and zoom:" becomes "Rockefeller Library"."""
+    parts = re.split(r"(\s+|[,;:|/()\[\]&+-])", text)
+
+    def removable(part: str) -> bool:
+        word = part.casefold().strip(".")
+        return not word.isalnum() or word in _ONLINE_WORDING
+
+    kept = [n for n, part in enumerate(parts) if part.strip() and not removable(part)]
+    if not kept:
+        return ""
+    first, last = kept[0], kept[-1]
+    trimmed = "".join(parts[first : last + 1])
+    # Close a bracket the kept text opened: "Lits Building (Historic Store)".
+    for opener, closer in (("(", ")"), ("[", "]")):
+        if trimmed.count(opener) > trimmed.count(closer):
+            trimmed += closer
+    return trimmed.strip()
+
+
+def without_meeting_details(value: Any) -> tuple[Any, bool]:
+    """The value with meeting links, meeting IDs and passcodes taken out, and
+    whether any were found. A value that held nothing else comes back as None.
+    A value without meeting details is returned unchanged."""
+    if not has_meeting_details(value):
+        return value, False
+    text = strip_to_text(_MEETING_URL_RE.sub(" ", value)) or ""
+    text = _MEETING_URL_RE.sub(" ", text)
+    text = _MEETING_CREDENTIAL_RE.sub(" ", text)
+    text = re.sub(r"\(\s*\)|\[\s*\]", " ", text)
+    text = re.sub(r"\s+", " ", text).strip()
+    text = _trim_online_words(text)
+    if not text or _ONLINE_ONLY_RE.match(text):
+        return None, True
+    return text, True
+
+
 def is_online_only_location(value: Any) -> bool:
-    """True when a venue or address names only an online platform or stream."""
-    return isinstance(value, str) and bool(_ONLINE_ONLY_RE.match(strip_to_text(value)))
+    """True when a venue or address names only an online platform, stream or
+    meeting link."""
+    if not isinstance(value, str):
+        return False
+    text = strip_to_text(value)
+    if not text:
+        return False
+    if _ONLINE_ONLY_RE.match(text):
+        return True
+    if has_meeting_details(value):
+        cleaned, _ = without_meeting_details(value)
+        return cleaned is None
+    return False
 
 
 def has_venue(raw: dict[str, Any]) -> bool:
