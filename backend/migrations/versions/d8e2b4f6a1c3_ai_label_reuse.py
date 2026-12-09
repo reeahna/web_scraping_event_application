@@ -1,7 +1,7 @@
 """ai label reuse
 
 Revision ID: d8e2b4f6a1c3
-Revises: c3a7e1f9b2d5
+Revises: d4b8e2f6a1c3
 
 Category reuse for AI labeling (app.services.ai_label_reuse), off unless
 AI_LABEL_REUSE_MODE says otherwise:
@@ -23,7 +23,7 @@ import sqlalchemy as sa
 from alembic import op
 
 revision: str = "d8e2b4f6a1c3"
-down_revision: str | None = "c3a7e1f9b2d5"
+down_revision: str | None = "d4b8e2f6a1c3"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 
