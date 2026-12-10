@@ -101,7 +101,9 @@ _CONFERENCE_TITLE = _rx(
 _CERTIFICATION_TITLE = _rx(
     r"\b(certification|certificate (program|course|training)|accreditation|"
     r"credential(ing)?|exam prep|test prep|ceus?|continuing education|cpe credits?|licensure|"
-    r"pmp|capm|itil|six sigma|scrum master|safe agilist|prince2|cissp|comptia|cert prep)\b"
+    r"pmp|capm|itil|six sigma|scrum master|safe agilist|prince2|cissp|comptia|cert prep|"
+    # Architects' continuing-education units: "SB 2030 ... (4 AIA LU/HSW)".
+    r"aia lu)\b"
 )
 
 # --- aimed at working professionals, or at money rather than fun --------------
@@ -200,6 +202,9 @@ _AUDIENCE_TITLE = _rx(
     r"\bas we age\s*$|\bpostpartum support\b|"
     # "Fine Motor Fridays", "Sensory Crawl, December 16", "Movers & Shakers: BABY RAVE".
     r"^\s*fine motor\b|^\s*sensory crawl\b|\bbaby rave\b|"
+    # "Creative Aging Seated Yoga", "Kiwanis Key Club of Bloomington Meeting" (a high
+    # school club), "Family Fun Night | Read to the Dogs", "... Workshop for Youth".
+    r"\bcreative aging\b|\bkey club (of|meeting)\b|\bread to the (dogs|cats)\s*$|\bfor youth\s*$|"
     r"\bkindermusik\b|\bsensory[- ]friendly playtime\b|"
     r"\bsensation stations?\b|^\s*school['’]s off\b|"
     r"^\s*hora de cuentos\b|^\s*story starters\b|\bbrown club of (?!(rhode island|providence)\b)|"
@@ -309,6 +314,9 @@ _SERVICE_TITLE = _rx(
     r"\bclerk\b.*\binformation table\s*$|"
     # "Need Medical Care @Central", "Veteran Support Services @Central", "American
     # Job Center tabling @ Ives" (help tables at a library branch).
+    # "VITAL English Language Group - Conversation with Tom B.", "Community Health
+    # Access Program Drop-in", "Eviction & Housing Legal Clinic".
+    r"\benglish language group\b|\bhealth access program\b|\blegal clinic\s*$|"
     r"^\s*need medical care\b|^\s*veteran support services\b|\bamerican job center\b|"
     r"\bwriting assistance at\b|\beviction defense center\b|^\s*esl conversation\b|"
     # "Nutritious U Food Pantry (West Bank Skyway)", "West Bank Skyway December 8
@@ -542,6 +550,10 @@ _INTERNAL_TITLE = _rx(
     # "Improving Consent Form Readability for Human Participants", "Campus Mail 101".
     r"\bfor postdocs\s*$|\bconsent form readability\b|"
     r"^\s*campus mail\b|"
+    # "BB Practice (Finals)" (a team's practice booking), "Senior Study @ Maddock",
+    # "WFHB Quarterly Meet-up for station volunteers and staff", "Bloomington Rotary Club".
+    r"^\s*bb practice\b|^\s*senior study\b|\bfor (station )?volunteers and staff\b|"
+    r"^\s*[\w ]+ rotary club\s*$|"
     r"^\s*(communications|finance|steering|planning|membership|budget) committee\s*$|"
     # "Officer Check In - Indianapolis", "MCBGP first-year rotation reports", "Faculty
     # Entrepreneur Connect", "Your Teaching, Your Evidence, Your SoTL Story", "Teaching
