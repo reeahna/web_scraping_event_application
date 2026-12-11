@@ -339,3 +339,108 @@ def test_describe_block_reason_only_explains_edge():
     assert describe_block_reason("http_403") is None
     assert describe_block_reason(None) is None
     assert "browser session" in describe_block_reason("edge_protection:http_403")
+
+
+# --- A body compressed twice (Clemson's LiveWhale feed, Dec 2026) ---
+
+
+def _double_gzip_handler(payload: bytes, content_type: str = "application/json; charset=UTF-8"):
+    import gzip
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            content=gzip.compress(gzip.compress(payload)),
+            headers={"content-type": content_type, "content-encoding": "gzip"},
+        )
+
+    return handler
+
+
+@pytest.mark.asyncio
+async def test_json_body_compressed_twice_is_decompressed():
+    import json
+
+    payload = json.dumps(
+        {"meta": {"total_pages": 20}, "data": [{"title": "Concert", "id": 1}]}
+    ).encode()
+    with _patched_dns():
+        strategy = HttpFetchStrategy(transport=httpx.MockTransport(_double_gzip_handler(payload)))
+        response = await strategy.fetch(
+            FetchRequest(url="https://example.com/live/json/events"), FetchConfig()
+        )
+    assert response.body == payload
+    assert response.truncated is False
+    assert json.loads(response.text)["data"][0]["title"] == "Concert"
+
+
+@pytest.mark.asyncio
+async def test_extra_gzip_layer_is_capped_at_max_response_bytes():
+    payload = b"[" + b"0," * 50_000 + b"0]"
+    with _patched_dns():
+        strategy = HttpFetchStrategy(transport=httpx.MockTransport(_double_gzip_handler(payload)))
+        response = await strategy.fetch(
+            FetchRequest(url="https://example.com/events.json"),
+            FetchConfig(max_response_bytes=10_000),
+        )
+    assert response.truncated is True
+    assert len(response.body) == 10_000
+
+
+@pytest.mark.asyncio
+async def test_binary_gzip_download_is_left_alone():
+    payload = b"not text"
+    with _patched_dns():
+        strategy = HttpFetchStrategy(
+            transport=httpx.MockTransport(_double_gzip_handler(payload, "application/gzip"))
+        )
+        response = await strategy.fetch(
+            FetchRequest(url="https://example.com/archive.gz"), FetchConfig()
+        )
+    assert response.body.startswith(b"\x1f\x8b")
+
+
+def test_undo_extra_gzip_keeps_invalid_or_incomplete_gzip_unchanged():
+    import gzip
+
+    from app.extraction.fetch import _undo_extra_gzip
+
+    broken = b"\x1f\x8b" + b"garbage"
+    assert _undo_extra_gzip(broken, "application/json", 1000) == (broken, False)
+    partial = gzip.compress(b'{"data": []}' * 100)[:20]
+    assert _undo_extra_gzip(partial, "application/json", 1000) == (partial, False)
+    plain = b'{"data": []}'
+    assert _undo_extra_gzip(plain, "application/json", 1000) == (plain, False)
+
+
+def test_undo_extra_gzip_reads_every_concatenated_member():
+    import gzip
+
+    from app.extraction.fetch import _undo_extra_gzip
+
+    first, second = b'{"data": [1, 2', b', 3]}'
+    body = gzip.compress(first) + gzip.compress(second)
+    assert _undo_extra_gzip(body, "application/json", 1000) == (first + second, False)
+
+
+def test_undo_extra_gzip_caps_concatenated_members_together():
+    import gzip
+
+    from app.extraction.fetch import _undo_extra_gzip
+
+    body = gzip.compress(b"a" * 600) + gzip.compress(b"b" * 600)
+    inflated, truncated = _undo_extra_gzip(body, "application/json", 1000)
+    assert truncated is True
+    assert inflated == b"a" * 600 + b"b" * 400
+
+
+def test_undo_extra_gzip_keeps_body_with_trailing_garbage_unchanged():
+    import gzip
+
+    from app.extraction.fetch import _undo_extra_gzip
+
+    body = gzip.compress(b'{"data": []}') + b"trailing bytes"
+    assert _undo_extra_gzip(body, "application/json", 1000) == (body, False)
+    # A complete first member followed by a broken second one.
+    broken = gzip.compress(b'{"data": []}') + gzip.compress(b"more")[:12]
+    assert _undo_extra_gzip(broken, "application/json", 1000) == (broken, False)
