@@ -28,7 +28,7 @@ from app.core.middleware import (
     SecurityHeadersMiddleware,
 )
 from app.core.monitoring import init_monitoring
-from app.core.process_memory import current_rss_mb, memory_log_line
+from app.core.web_memory import WebMemoryWatch
 from app.paths import STATIC_DIR
 from app.routers import (
     account,
@@ -68,15 +68,6 @@ init_monitoring(settings, component="web")
 logger = get_logger("main")
 
 
-async def _log_memory_forever(interval_seconds: int) -> None:
-    """Log this web process's resident memory every interval (the scheduler
-    logs its own), so a climb in Render's container total can be pinned on
-    one process."""
-    while True:
-        logger.info(memory_log_line("web", current_rss_mb()))
-        await asyncio.sleep(interval_seconds)
-
-
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     # The web process deliberately starts NO scheduler and makes no external
@@ -84,10 +75,13 @@ async def lifespan(app: FastAPI):
     # scheduler process (`python -m app.scheduler`), never per web worker — see
     # app.scheduler and docs/scheduler.md.
     logger.info("New app starting up (env=%s, port=%s)", settings.app_env, settings.app_port)
+    memory_watch = WebMemoryWatch(
+        log_seconds=settings.memory_log_seconds,
+        recycle_rss_mb=settings.web_recycle_rss_mb,
+        min_uptime_seconds=settings.web_recycle_min_uptime_seconds,
+    )
     memory_task = (
-        asyncio.create_task(_log_memory_forever(settings.memory_log_seconds))
-        if settings.memory_log_seconds > 0
-        else None
+        asyncio.create_task(memory_watch.run_forever()) if memory_watch.enabled else None
     )
     yield
     if memory_task is not None:

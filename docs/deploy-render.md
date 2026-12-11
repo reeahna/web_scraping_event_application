@@ -160,7 +160,9 @@ changes apply themselves.
 
 - `backend/Dockerfile` — Python 3.13 + Chromium/Playwright, installs
   `requirements.txt`, copies `backend/` and `frontend/`, runs `start.sh`.
-- `backend/start.sh` — runs migrations, then launches the scheduler and uvicorn
-  together; if either dies the container restarts (keeping them in lockstep).
+- `backend/start.sh`: runs migrations, then launches the scheduler (restarted
+  by a loop if it exits) and the web app (one uvicorn worker under a gunicorn
+  master, which replaces the worker if it exits; the container restarts only
+  if the master dies).
 - `render.yaml` — the web service, the persistent disk mounted at `/data`, and
   the production env vars.

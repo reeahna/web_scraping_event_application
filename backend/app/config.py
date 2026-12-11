@@ -108,6 +108,12 @@ class Settings(BaseSettings):
     memory_log_seconds: int = 3600
     scheduler_recycle_rss_mb: int = 250
     scheduler_recycle_min_uptime_seconds: int = 3600
+    # The web worker restarts itself once it is over `web_recycle_rss_mb`
+    # after at least `web_recycle_min_uptime_seconds`. 0 (the default) turns
+    # that off; start.sh turns it on, because only there does a gunicorn
+    # master hold the socket and start a new worker at once.
+    web_recycle_rss_mb: int = 0
+    web_recycle_min_uptime_seconds: int = 600
 
     # Restricted browser-assisted recovery (app.services.browser_recovery).
     # Off by default: the restricted Playwright fetch strategy exists but is

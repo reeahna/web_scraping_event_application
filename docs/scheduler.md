@@ -45,8 +45,18 @@ way SIGTERM does and `start.sh` starts a fresh one 5 seconds later. The web
 server is not restarted. A fresh scheduler re-runs the on-start jobs (sweeps
 at +2 and +7 minutes), as after a deploy.
 
+The web process grows too, mostly when a crawler pages through every town at
+once. In production `start.sh` runs it as one uvicorn worker under a gunicorn
+master. Every minute the worker checks its resident memory; once it is over
+`WEB_RECYCLE_RSS_MB` (200 in `start.sh`; the app default 0 = off, as under
+plain `uvicorn`) and has been up at least `WEB_RECYCLE_MIN_UPTIME_SECONDS`
+(default 600), it ends itself the way SIGTERM does: requests in flight finish,
+and the master, which keeps the listening socket, starts a new worker right
+away while new requests wait on the socket. The scheduler is not touched.
+
 Both processes log `memory web: rss=...MB` / `memory scheduler: rss=...MB`
-every `MEMORY_LOG_SECONDS` (default 3600, 0 = off).
+every `MEMORY_LOG_SECONDS` (default 3600, 0 = off), and a line ending in
+`recycling` when they restart for memory.
 This is a safety net, not a substitute for running a single instance.
 
 ## How it works
