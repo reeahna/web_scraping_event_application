@@ -223,6 +223,14 @@ class Settings(BaseSettings):
     # override, and every event it labels stays queued for groq_model to
     # verify. Not enabled until the evaluation results are reviewed.
     groq_fallback_model: str | None = None
+    # Category reuse (app.services.ai_label_reuse): give a waiting event the
+    # category that genuine main-model labels already agree on for the very
+    # same words in the same town and source, instead of asking the model
+    # again. "off" (default) runs none of it; "shadow" only records what it
+    # would have done (every event is still sent to the model and no event is
+    # changed), so its agreement with the model can be measured; "on" applies
+    # it. Category only: a reused label never hides or shows an event.
+    ai_label_reuse_mode: str = "off"
 
     # Asynchronous geocoding (app.services.geocoding). Disabled by default: the
     # application is fully functional without it and no live third-party

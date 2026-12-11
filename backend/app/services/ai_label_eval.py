@@ -184,7 +184,10 @@ def select_sample(
     for event in sorted(chosen.values(), key=lambda e: e.id):
         stored = (
             category_slugs.get(event.category_id)
-            if event.category_source == "ai" and event.ai_prompt_version == PROMPT_VERSION
+            # Only a label the model itself gave; a reused category is not one.
+            if event.category_source == "ai"
+            and event.ai_prompt_version == PROMPT_VERSION
+            and event.ai_label_origin is None
             else None
         )
         sample.append({
