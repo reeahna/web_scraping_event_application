@@ -411,3 +411,36 @@ def test_undo_extra_gzip_keeps_invalid_or_incomplete_gzip_unchanged():
     assert _undo_extra_gzip(partial, "application/json", 1000) == (partial, False)
     plain = b'{"data": []}'
     assert _undo_extra_gzip(plain, "application/json", 1000) == (plain, False)
+
+
+def test_undo_extra_gzip_reads_every_concatenated_member():
+    import gzip
+
+    from app.extraction.fetch import _undo_extra_gzip
+
+    first, second = b'{"data": [1, 2', b', 3]}'
+    body = gzip.compress(first) + gzip.compress(second)
+    assert _undo_extra_gzip(body, "application/json", 1000) == (first + second, False)
+
+
+def test_undo_extra_gzip_caps_concatenated_members_together():
+    import gzip
+
+    from app.extraction.fetch import _undo_extra_gzip
+
+    body = gzip.compress(b"a" * 600) + gzip.compress(b"b" * 600)
+    inflated, truncated = _undo_extra_gzip(body, "application/json", 1000)
+    assert truncated is True
+    assert inflated == b"a" * 600 + b"b" * 400
+
+
+def test_undo_extra_gzip_keeps_body_with_trailing_garbage_unchanged():
+    import gzip
+
+    from app.extraction.fetch import _undo_extra_gzip
+
+    body = gzip.compress(b'{"data": []}') + b"trailing bytes"
+    assert _undo_extra_gzip(body, "application/json", 1000) == (body, False)
+    # A complete first member followed by a broken second one.
+    broken = gzip.compress(b'{"data": []}') + gzip.compress(b"more")[:12]
+    assert _undo_extra_gzip(broken, "application/json", 1000) == (broken, False)

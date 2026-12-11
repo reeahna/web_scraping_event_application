@@ -188,24 +188,39 @@ def _undo_extra_gzip(
     binary gzip (Clemson's LiveWhale feed, Dec 2026: a 55 KB body that was
     "not valid JSON" where the feed is 350 KB of JSON). Decompression is
     capped at `max_bytes`, like the original read, so a small body can never
-    expand without limit; past the cap the body is reported truncated. A body
-    that is not valid gzip is returned unchanged."""
+    expand without limit; past the cap the body is reported truncated.
+
+    Every gzip member is read (a gzip file may be several members back to
+    back), all under the one `max_bytes` budget. A body that is not valid
+    gzip, ends mid-member, or has anything other than another gzip member
+    after a member is returned unchanged: reading only the first member would
+    silently drop the rest of the feed and call the result complete."""
     if not body.startswith(_GZIP_MAGIC):
         return body, False
     kind = (content_type or "").lower()
     if kind and not any(fragment in kind for fragment in _TEXT_TYPE_FRAGMENTS):
         return body, False
-    decompressor = zlib.decompressobj(wbits=31)
-    try:
-        inflated = decompressor.decompress(body, max_bytes + 1)
-    except zlib.error:
-        return body, False
-    if len(inflated) > max_bytes:
-        return inflated[:max_bytes], True
-    if not decompressor.eof:
-        # Incomplete gzip data: keep what the server sent.
-        return body, False
-    return inflated, False
+    parts: list[bytes] = []
+    total = 0
+    remaining = body
+    while remaining:
+        if not remaining.startswith(_GZIP_MAGIC):
+            # Trailing data that is not another gzip member.
+            return body, False
+        decompressor = zlib.decompressobj(wbits=31)
+        try:
+            inflated = decompressor.decompress(remaining, max_bytes - total + 1)
+        except zlib.error:
+            return body, False
+        total += len(inflated)
+        parts.append(inflated)
+        if total > max_bytes:
+            return b"".join(parts)[:max_bytes], True
+        if not decompressor.eof:
+            # Incomplete gzip data: keep what the server sent.
+            return body, False
+        remaining = decompressor.unused_data
+    return b"".join(parts), False
 
 
 class HttpFetchStrategy:
