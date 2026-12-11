@@ -18,7 +18,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from sqlalchemy.orm import Session
 
 from app.core.onboarding import ACTIVE
@@ -321,6 +321,21 @@ def leader_heartbeat(db: Session, holder: str, *, now: datetime | None = None) -
     leader.heartbeat_at = now
     db.commit()
     return True
+
+
+def release_leadership(db: Session, holder: str) -> bool:
+    """Give up the leader row on a clean shutdown, so the next scheduler takes
+    over on its first heartbeat instead of waiting for the row to go stale.
+    Only the current holder can release it."""
+    # One conditional DELETE, so a process that took over between a read and
+    # a delete can never lose its row to the old holder.
+    result = db.execute(
+        delete(SchedulerLeader).where(
+            SchedulerLeader.id == LEADER_ROW_ID, SchedulerLeader.holder == holder
+        )
+    )
+    db.commit()
+    return result.rowcount == 1
 
 
 @dataclass(frozen=True)
