@@ -563,6 +563,9 @@ def test_title_naming_another_county(title, town, other):
         ("Indianapolis Colts Watch Party", "IMU Georgian Room", "Bloomington", False),
         ("Trip Recap - Greenwood Edition", "IMU", "Bloomington", False),
         ("Movie Night", "Regal Greenwood & RPX", "Bethlehem", False),  # no list for town
+        ("Sports Cards and More Holiday Shopping Show",
+         "Orland Park Civic Center, 14750 S Ravinia Ave, Orland Park", "Evanston", True),
+        ("Naperville Trip Info Session", "Norris University Center", "Evanston", False),
     ],
 )
 def test_venue_or_title_naming_nearby_town(title, venue, town, nearby):
