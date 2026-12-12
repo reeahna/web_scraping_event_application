@@ -36,7 +36,9 @@ _MAX_VENUE_LENGTH = 200
 _ONLINE_ONLY_RE = re.compile(
     r"^\s*(via\s+)?(online( event| only)?|virtual( event| only)?|zoom( meeting)?|"
     r"microsoft teams|teams|webex|google meet|livestream|web(inar)?|internet|tbd online|"
-    r"to be announced online|(live\s+)?web\s*cast|live[- ]?stream(ed)?)\s*\.?\s*$",
+    r"to be announced online|(live\s+)?web\s*cast|live[- ]?stream(ed)?|"
+    # NYC Parks lists its online meetings at "Virtual/Online Events".
+    r"(virtual\s*/\s*online|online\s*/\s*virtual)( events?| workshops?)?)\s*\.?\s*$",
     re.IGNORECASE,
 )
 

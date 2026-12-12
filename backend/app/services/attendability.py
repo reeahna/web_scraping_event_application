@@ -137,6 +137,9 @@ _PROFESSIONAL_TITLE = _rx(
     r"business owners?|small business working session|money is expensive|"
     # "Holiday Connections: Building Business Relationships."
     r"building business relationships|"
+    # "Job Seekers: Holiday Networking Social", and orthopedic residents' lectures
+    # ("Digit Amputations and Replantation", "Distal Humerus Fractures + Cases").
+    r"^\s*job seekers?(?=\s*:)|replantation|(distal|proximal) (humerus|radius|ulna|femur|tibia)|"
     r"for (executives|people leaders|managers|supervisors)|project management|buying event|"
     r"access mba)\b"
 )
@@ -207,6 +210,11 @@ _AUDIENCE_TITLE = _rx(
     r"\bcreative aging\b|\bkey club (of|meeting)\b|\bread to the (dogs|cats)\s*$|\bfor youth\s*$|"
     r"\bkindermusik\b|\bsensory[- ]friendly playtime\b|"
     r"\bsensation stations?\b|^\s*school['’]s off\b|"
+    # "Dance Party - Scarves and Shaker Eggs" (toddlers), "Senior Community Day".
+    r"\bshaker eggs?\b|^\s*senior community day\s*$|"
+    # "Girl Scouts of Central Indiana Meeting - New Members Welcome", "Book Chat:
+    # Youth Edition".
+    r"\b(girl|boy) scouts of [\w ]+ meeting\b|\byouth edition\s*$|"
     r"^\s*hora de cuentos\b|^\s*story starters\b|\bbrown club of (?!(rhode island|providence)\b)|"
     # "Time for A,B,C's & 1,2,3's", "Youth Drop-in Chess", "Memory Cafe".
     r"a, ?b, ?c['’]?s|^\s*youth drop[- ]in chess|^\s*memory caf[eé]|"
@@ -554,6 +562,8 @@ _INTERNAL_TITLE = _rx(
     # "WFHB Quarterly Meet-up for station volunteers and staff", "Bloomington Rotary Club".
     r"^\s*bb practice\b|^\s*senior study\b|\bfor (station )?volunteers and staff\b|"
     r"^\s*[\w ]+ rotary club\s*$|"
+    # "TWW Teaching Hunker (Session #4)" (writing sessions for instructors).
+    r"\bteaching hunker\b|"
     r"^\s*(communications|finance|steering|planning|membership|budget) committee\s*$|"
     # "Officer Check In - Indianapolis", "MCBGP first-year rotation reports", "Faculty
     # Entrepreneur Connect", "Your Teaching, Your Evidence, Your SoTL Story", "Teaching

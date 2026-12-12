@@ -170,6 +170,7 @@ def campus_named_elsewhere(
 _NEARBY_TOWNS = {
     "bloomington": re.compile(r"\b(Greenwood|Indianapolis|Martinsville|Bedford)\b"),
     "iowa city": re.compile(r"\b(Cedar Rapids|Des Moines)\b"),
+    "evanston": re.compile(r"\b(Orland Park|Naperville|Schaumburg|Joliet)\b"),
 }
 
 

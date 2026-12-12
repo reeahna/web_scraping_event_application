@@ -80,6 +80,9 @@ from tests.extraction_helpers import html_handler, patched_http_fetch
         ("How to Start a Small Mobile Food Business", PROFESSIONAL),
         ("Grow Your Residual Income!", PROFESSIONAL),
         ("Holiday Connections: Building Business Relationships.", PROFESSIONAL),
+        ("Job Seekers: Holiday Networking Social", PROFESSIONAL),
+        ("Digit Amputations and Replantation", PROFESSIONAL),
+        ("Distal Humerus Fractures + Cases", PROFESSIONAL),
         ("Toddler Storytime", AUDIENCE),
         ("Smith 2 & Ed 3: Lucky Charms", AUDIENCE),
         ("Movie Night for Cravens Floor 1", AUDIENCE),
@@ -445,6 +448,11 @@ from tests.extraction_helpers import html_handler, patched_http_fetch
         ("Improving Consent Form Readability for Human Participants", INTERNAL),
         ("Campus Mail 101", INTERNAL),
         ("Sensation Stations", AUDIENCE),
+        ("Dance Party - Scarves and Shaker Eggs", AUDIENCE),
+        ("Girl Scouts of Central Indiana Meeting - New Members Welcome", AUDIENCE),
+        ("Book Chat: Youth Edition", AUDIENCE),
+        ("Senior Community Day", AUDIENCE),
+        ("TWW Teaching Hunker (Session #4)", INTERNAL),
         ("Kindermusik with Beyond Arts & Music", AUDIENCE),
         ("Central- Sensory Friendly Playtime", AUDIENCE),
         ("School's Off, Movie's On!", AUDIENCE),
@@ -671,6 +679,10 @@ def test_not_attendable_titles(title, reason):
         "Creative Writing Workshop: Aging Gracefully in Fiction",
         "Theater for Youth Empowerment: A Panel",
         "Legal Clinic Comedy Hour",
+        "Workshop for Job Seekers and Students",
+        "Senior Community Day of Service Kickoff",
+        "Former Girl Scouts Panel: Meeting the Moment",
+        "Youth Edition Hip Hop Showcase Afterparty",
         "Rotary Club Pancake Breakfast Fundraiser",
         "Senior Studio Art Exhibition",
         "English Language Learners Club Potluck",
@@ -1040,6 +1052,20 @@ _COURSE_PREP = (
     "your own course. This session is your last opportunity to place an order before "
     "materials are delivered to Canvas and students are billed."
 )
+
+
+@pytest.mark.parametrize(
+    "venue",
+    ["Virtual/Online Events", "Virtual/Online Workshop", "Online / Virtual", "Virtual Event"],
+)
+def test_online_only_venue_is_left_out(venue):
+    title = "Friends of Bronx River Forest Meeting"
+    assert not_attendable_reason(title=title, venue=venue) == VIRTUAL
+
+
+@pytest.mark.parametrize("venue", ["Virtual/Online Events Room 2", "Online Learning Center"])
+def test_rooms_named_for_online_things_are_kept(venue):
+    assert not_attendable_reason(title="Friends of Bronx River Forest Meeting", venue=venue) is None
 
 
 @pytest.mark.parametrize("venue", ["Online - Zoom", "Virtual - Teams", "Zoom - Online",
