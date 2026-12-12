@@ -212,6 +212,9 @@ _AUDIENCE_TITLE = _rx(
     r"\bsensation stations?\b|^\s*school['’]s off\b|"
     # "Dance Party - Scarves and Shaker Eggs" (toddlers), "Senior Community Day".
     r"\bshaker eggs?\b|^\s*senior community day\s*$|"
+    # "Girl Scouts of Central Indiana Meeting - New Members Welcome", "Book Chat:
+    # Youth Edition".
+    r"\b(girl|boy) scouts of [\w ]+ meeting\b|\byouth edition\s*$|"
     r"^\s*hora de cuentos\b|^\s*story starters\b|\bbrown club of (?!(rhode island|providence)\b)|"
     # "Time for A,B,C's & 1,2,3's", "Youth Drop-in Chess", "Memory Cafe".
     r"a, ?b, ?c['’]?s|^\s*youth drop[- ]in chess|^\s*memory caf[eé]|"
