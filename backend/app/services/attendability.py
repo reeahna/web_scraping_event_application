@@ -215,6 +215,8 @@ _AUDIENCE_TITLE = _rx(
     # "Girl Scouts of Central Indiana Meeting - New Members Welcome", "Book Chat:
     # Youth Edition".
     r"\b(girl|boy) scouts of [\w ]+ meeting\b|\byouth edition\s*$|"
+    # "Mini Class with the Little Gym" (a children's gym franchise).
+    r"\bthe little gym\b|"
     r"^\s*hora de cuentos\b|^\s*story starters\b|\bbrown club of (?!(rhode island|providence)\b)|"
     # "Time for A,B,C's & 1,2,3's", "Youth Drop-in Chess", "Memory Cafe".
     r"a, ?b, ?c['’]?s|^\s*youth drop[- ]in chess|^\s*memory caf[eé]|"
@@ -349,6 +351,8 @@ _SERVICE_TITLE = _rx(
     r"\b(learn )?how to apply\b|\binfo(rmation(al)?)? sessions?\b|"
     # "Discover the Oregon MBA", "Master of Science in Analytics On-Site Small Group Chat".
     r"^\s*discover the [\w ]+ mba\b|\bon-site small group chat\b|"
+    # "Tech + Communications: Exploring iSchool & Newhouse Dual Programs".
+    r"\bexploring [\w &]+ dual (degree )?programs?\b|"
     r"\b(volunteer|new member|mentor|tutor|employee) (orientation|training)\b|"
     r"\borientation session\b|"
     # Appointments with a clinic or service: "Corvalan Collab_Individual Clients".
@@ -564,6 +568,11 @@ _INTERNAL_TITLE = _rx(
     r"^\s*[\w ]+ rotary club\s*$|"
     # "TWW Teaching Hunker (Session #4)" (writing sessions for instructors).
     r"\bteaching hunker\b|"
+    # Employee and researcher programs: "Care Talk - Child care & parenting: ...",
+    # "RCR: The Publication Process" (responsible conduct of research training),
+    # "LRDC Cross Talk Series: Internal Award Presentation", "Beyond Compliance:
+    # Practical Strategies for Creating Accessible Course Content".
+    r"^\s*care talk\s*-|^\s*rcr\s*:|\binternal award\b|\baccessible course content\b|"
     r"^\s*(communications|finance|steering|planning|membership|budget) committee\s*$|"
     # "Officer Check In - Indianapolis", "MCBGP first-year rotation reports", "Faculty
     # Entrepreneur Connect", "Your Teaching, Your Evidence, Your SoTL Story", "Teaching
