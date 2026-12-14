@@ -48,28 +48,29 @@ at +2 and +7 minutes), as after a deploy.
 The web process grows too, mostly when a crawler pages through every town at
 once. In production `start.sh` runs it as one uvicorn worker under a gunicorn
 master. Every 15 seconds the worker checks its resident memory. Once it is
-over `WEB_RECYCLE_RSS_MB` (200 in `start.sh`; the app default 0 = off, as
+over `WEB_RECYCLE_RSS_MB` (180 in `start.sh`, lowered from 200 to pay for the preloaded master; the app default 0 = off, as
 under plain `uvicorn`) and has been up at least
 `WEB_RECYCLE_MIN_UPTIME_SECONDS` (default 120), it waits for a moment with no
 request in flight (up to 2 minutes) and then ends itself the way SIGTERM does.
-The master, which keeps the listening socket, starts a new worker about
-1.5 seconds later; new requests wait on the socket meanwhile instead of
-failing. A request still running 10 seconds into the shutdown is cancelled,
-so no slow request can hold everyone else for longer than that. The same
-10-second limit applies when a deploy stops the worker. The scheduler is not
-touched.
+The master, which keeps the listening socket, has the app preloaded
+(`app/core/gunicorn_conf.py`), so the new worker is a fork that serves within
+a second; new requests wait on the socket meanwhile instead of failing. A
+request still running 3 seconds into a memory restart is cancelled, so the
+whole pause stays under Render's 5-second health-check timeout (re-importing
+the app instead of forking takes about 7 seconds on the instance). A deploy
+stop allows running requests 10 seconds. The scheduler is not touched.
 
 #### Memory budget and limits
 
-Measured resident memory (prod hourly lines Dec 9 to 10, gunicorn locally):
+Measured memory (prod hourly lines Dec 9 to 10; gunicorn rows measured locally). Preloading costs about 18 MB in total (146 MB proportional set size for master and worker, against 128 MB without it):
 
 | Process | At start | Seen in use | Cap |
 |---|---|---|---|
-| gunicorn master | 29 MB | 29 MB | none, stays flat |
-| web worker | 101 to 116 MB | 155 MB, 231 MB after a full-site crawl | 200 MB |
+| gunicorn master (app preloaded) | 99 MB resident, 66 MB of it its own | flat | none |
+| web worker | 113 MB resident, 80 MB of it its own (the rest shared with the master) | 155 MB, 231 MB after a full-site crawl (before preloading) | 180 MB resident |
 | scheduler | 144 MB | 221 to 240 MB | 250 MB, only when idle |
 
-At the caps that is about 480 MB of the 512 MB instance, so the caps are a
+Counting the shared pages once, the caps add up to about 496 MiB (master 66 + web 180 + scheduler 250) of the 512 MiB instance, so the caps are a
 safety net, not a guarantee:
 
 - Each cap covers one process. Nothing bounds the container total.

@@ -3,13 +3,15 @@ of the web worker when it has grown past a cap.
 
 Under start.sh the web app runs as one worker under a gunicorn master. The
 master holds the listening socket, so when the worker exits it starts a fresh
-one (about 1.5 s) while new requests wait in the socket's queue instead of
-failing. The worker ends itself the way a deploy ends it (SIGTERM).
+one, forked from the preloaded master in well under a second
+(app/core/gunicorn_conf.py), while new requests wait in the socket's queue
+instead of failing. The worker ends itself the way a deploy ends it (SIGTERM).
 
 While the old worker drains, new requests wait, so the restart prefers a
 moment with no request in flight. If none comes within `IDLE_WAIT_SECONDS`
-it restarts anyway, and `DrainCappedWorker` cancels whatever is still running
-after `DRAIN_SECONDS`, so no request can hold the queue for longer than that.
+it restarts anyway and cancels whatever is still running after
+`RECYCLE_DRAIN_SECONDS`, so the whole pause stays under Render's 5-second
+health-check timeout. A deploy stop allows `DRAIN_SECONDS`.
 Run any other way (plain uvicorn in development) the cap is 0 and nothing is
 ever restarted.
 
@@ -35,7 +37,13 @@ logger = get_logger("web_memory")
 
 CHECK_INTERVAL_SECONDS = 15
 IDLE_WAIT_SECONDS = 120
+# How long a stopping worker lets running requests finish before cancelling
+# them: on a deploy, and on a memory restart (kept short, see above).
 DRAIN_SECONDS = 10
+RECYCLE_DRAIN_SECONDS = 3
+
+# The DrainCappedWorker running in this process, if any.
+_worker: DrainCappedWorker | None = None
 
 
 class DrainCappedWorker(UvicornWorker):
@@ -44,6 +52,11 @@ class DrainCappedWorker(UvicornWorker):
     for them however long they take."""
 
     CONFIG_KWARGS = {**UvicornWorker.CONFIG_KWARGS, "timeout_graceful_shutdown": DRAIN_SECONDS}
+
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        global _worker
+        _worker = self
 
 
 class InFlightRequests:
@@ -66,6 +79,9 @@ class InFlightRequests:
 
 
 def _end_this_worker() -> None:
+    if _worker is not None:
+        # uvicorn reads this when the shutdown starts.
+        _worker.config.timeout_graceful_shutdown = RECYCLE_DRAIN_SECONDS
     os.kill(os.getpid(), signal.SIGTERM)
 
 

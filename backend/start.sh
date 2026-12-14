@@ -23,12 +23,14 @@ alembic upgrade head
 #
 # gunicorn runs the app as one uvicorn worker. The master process holds the
 # listening socket, so when the worker restarts itself for memory (over
-# WEB_RECYCLE_RSS_MB, see app/core/web_memory.py) a new worker starts at once
-# and requests queue on the socket instead of failing. --timeout 0 keeps
-# uvicorn's behaviour of never killing a slow request while the worker runs;
-# a restart cancels any request still running after 10 s.
-export WEB_RECYCLE_RSS_MB="${WEB_RECYCLE_RSS_MB:-200}"
+# WEB_RECYCLE_RSS_MB, see app/core/web_memory.py) a new worker, forked from the
+# preloaded master (app/core/gunicorn_conf.py), serves within a second and
+# requests queue on the socket instead of failing. --timeout 0 keeps uvicorn's
+# behaviour of never killing a slow request while the worker runs; a memory
+# restart cancels any request still running after 3 s, a deploy after 10 s.
+export WEB_RECYCLE_RSS_MB="${WEB_RECYCLE_RSS_MB:-180}"
 exec gunicorn app.main:app \
+  --config python:app.core.gunicorn_conf \
   --worker-class app.core.web_memory.DrainCappedWorker \
   --workers 1 \
   --bind "0.0.0.0:${PORT:-8100}" \

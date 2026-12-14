@@ -110,7 +110,8 @@ def test_start_sh_runs_one_gunicorn_uvicorn_worker_with_the_cap_on():
     assert "app.core.web_memory.DrainCappedWorker" in start
     assert "--workers 1" in start
     assert "--timeout 0" in start
-    assert 'WEB_RECYCLE_RSS_MB="${WEB_RECYCLE_RSS_MB:-200}"' in start
+    assert "--config python:app.core.gunicorn_conf" in start
+    assert 'WEB_RECYCLE_RSS_MB="${WEB_RECYCLE_RSS_MB:-180}"' in start
 
 
 def test_restart_waits_for_requests_in_flight_to_finish():
@@ -156,6 +157,36 @@ def test_dropping_under_the_cap_resets_the_idle_wait():
 def test_drain_is_capped_so_one_slow_request_cannot_hold_the_queue():
     assert DrainCappedWorker.CONFIG_KWARGS["timeout_graceful_shutdown"] == web_memory.DRAIN_SECONDS
     assert web_memory.DRAIN_SECONDS <= 10
+
+
+def test_memory_restart_shortens_the_drain_to_stay_under_the_health_check(monkeypatch):
+    """Render fails a health check that takes over 5 s. A memory restart
+    drains for RECYCLE_DRAIN_SECONDS, plus a sub-second fork."""
+    assert web_memory.RECYCLE_DRAIN_SECONDS <= 3
+
+    class _Config:
+        timeout_graceful_shutdown = web_memory.DRAIN_SECONDS
+
+    class _Worker:
+        config = _Config()
+
+    signals = []
+    monkeypatch.setattr(web_memory, "_worker", _Worker())
+    monkeypatch.setattr(web_memory.os, "kill", lambda pid, sig: signals.append(sig))
+    web_memory._end_this_worker()
+    assert _Worker.config.timeout_graceful_shutdown == web_memory.RECYCLE_DRAIN_SECONDS
+    assert signals == [web_memory.signal.SIGTERM]
+
+
+def test_gunicorn_preloads_the_app_and_drops_the_db_pool_in_each_worker(monkeypatch):
+    from app import database
+    from app.core import gunicorn_conf
+
+    assert gunicorn_conf.preload_app is True
+    disposed = []
+    monkeypatch.setattr(database.engine, "dispose", lambda close=True: disposed.append(close))
+    gunicorn_conf.post_fork(None, None)
+    assert disposed == [False]
 
 
 def test_in_flight_counter_counts_http_requests_only():
