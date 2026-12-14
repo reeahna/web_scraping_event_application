@@ -206,3 +206,32 @@ def test_in_flight_counter_counts_http_requests_only():
         assert client.get("/x").status_code == 200
     assert seen == [1]
     assert InFlightRequests.count == 0
+
+
+def test_importing_the_app_opens_no_db_connection_thread_or_socket(tmp_path):
+    """gunicorn imports the app in the master and forks workers from it, so the
+    import must leave nothing a child could inherit and share by mistake."""
+    import os
+    import subprocess
+    import sys
+
+    code = (
+        "import gc, socket, sqlite3, threading\n"
+        "import app.main\n"
+        "from app.database import engine\n"
+        "assert engine.pool.checkedin() == 0 and engine.pool.checkedout() == 0\n"
+        "assert [t.name for t in threading.enumerate()] == ['MainThread']\n"
+        "objs = gc.get_objects()\n"
+        "assert not any(isinstance(o, sqlite3.Connection) for o in objs)\n"
+        "assert not any(isinstance(o, socket.socket) for o in objs)\n"
+    )
+    env = {**os.environ, "DATABASE_URL": f"sqlite:///{tmp_path / 'fork.db'}", "SENTRY_DSN": ""}
+    result = subprocess.run(
+        [sys.executable, "-c", code],
+        cwd=Path(__file__).resolve().parents[1],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert result.returncode == 0, result.stderr
