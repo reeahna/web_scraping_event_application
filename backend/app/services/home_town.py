@@ -168,8 +168,12 @@ def campus_named_elsewhere(
 # Town -> nearby towns a venue or a trailing title part can name without a state:
 # "Regal Greenwood & RPX", "Mini Professional Trip - Cedar Rapids".
 _NEARBY_TOWNS = {
-    "bloomington": re.compile(r"\b(Greenwood|Indianapolis|Martinsville|Bedford)\b"),
+    "bloomington": re.compile(
+        r"\b(Greenwood|Indianapolis|Martinsville|Bedford|Owen County)\b|"
+        r",\s*Spencer,\s*(IN|Indiana|United States)\b"
+    ),
     "iowa city": re.compile(r"\b(Cedar Rapids|Des Moines)\b"),
+    "evanston": re.compile(r"\b(Orland Park|Naperville|Schaumburg|Joliet)\b"),
 }
 
 
@@ -189,6 +193,7 @@ def names_nearby_town(title: str | None, venue: str | None, town: str | None) ->
 _HOME_COUNTIES = {
     "bloomington": {"monroe"},
     "iowa city": {"johnson"},
+    "coral gables": {"miami-dade", "dade"},
     "bethlehem": {"northampton", "lehigh"},
     "college park": {"prince george's", "prince george’s", "prince georges"},
     "champaign": {"champaign"},

@@ -137,6 +137,15 @@ _PROFESSIONAL_TITLE = _rx(
     r"business owners?|small business working session|money is expensive|"
     # "Holiday Connections: Building Business Relationships."
     r"building business relationships|"
+    # "AAUW Money Smart: Smart Future" (the AAUW's personal finance series for
+    # working women; a campus "Money Smart" budgeting talk for students stays).
+    r"aauw money smart|"
+    # A public library's "Job Seekers: Holiday Networking Social" series for adults
+    # out of work, unless the title names students, interns or graduates. And
+    # orthopedic residents' lectures ("Digit Amputations and Replantation",
+    # "Distal Humerus Fractures + Cases").
+    r"^\s*job seekers?(?=\s*:)(?!.*\b(students?|internships?|interns?|graduates?|grads?|campus|"
+    r"career fair)\b)|replantation|(distal|proximal) (humerus|radius|ulna|femur|tibia)|"
     r"for (executives|people leaders|managers|supervisors)|project management|buying event|"
     r"access mba)\b"
 )
@@ -207,6 +216,15 @@ _AUDIENCE_TITLE = _rx(
     r"\bcreative aging\b|\bkey club (of|meeting)\b|\bread to the (dogs|cats)\s*$|\bfor youth\s*$|"
     r"\bkindermusik\b|\bsensory[- ]friendly playtime\b|"
     r"\bsensation stations?\b|^\s*school['’]s off\b|"
+    # "Dance Party - Scarves and Shaker Eggs" (toddlers), "Senior Community Day".
+    r"\bshaker eggs?\b|^\s*senior community day\s*$|"
+    # "Girl Scouts of Central Indiana Meeting - New Members Welcome", "Book Chat:
+    # Youth Edition".
+    r"\b(girl|boy) scouts of [\w ]+ meeting\b|\byouth edition\s*$|"
+    # "Mini Class with the Little Gym" (a children's gym franchise).
+    r"\bthe little gym\b|"
+    # "NYC Parks Celebrates World Basketball Day - Youth Coed Clinic".
+    r"\byouth (coed )?clinic\s*$|"
     r"^\s*hora de cuentos\b|^\s*story starters\b|\bbrown club of (?!(rhode island|providence)\b)|"
     # "Time for A,B,C's & 1,2,3's", "Youth Drop-in Chess", "Memory Cafe".
     r"a, ?b, ?c['’]?s|^\s*youth drop[- ]in chess|^\s*memory caf[eé]|"
@@ -341,6 +359,8 @@ _SERVICE_TITLE = _rx(
     r"\b(learn )?how to apply\b|\binfo(rmation(al)?)? sessions?\b|"
     # "Discover the Oregon MBA", "Master of Science in Analytics On-Site Small Group Chat".
     r"^\s*discover the [\w ]+ mba\b|\bon-site small group chat\b|"
+    # "Tech + Communications: Exploring iSchool & Newhouse Dual Programs".
+    r"\bexploring [\w &]+ dual (degree )?programs?\b|"
     r"\b(volunteer|new member|mentor|tutor|employee) (orientation|training)\b|"
     r"\borientation session\b|"
     # Appointments with a clinic or service: "Corvalan Collab_Individual Clients".
@@ -426,7 +446,7 @@ _DEADLINE_TITLE = _rx(
     # "At-Home Wreathmaking Kit (pick-up)".
     r"\(pick-?up\)\s*$|"
     r"\bprogram full\s*$|\(rsvp full\)\s*$|"
-    r"\bcall for (proposals|artists|papers|submissions|entries)\b|^\s*register for\b|"
+    r"\bcall for (proposals|artists|papers|submissions|entries|vendors)\b|^\s*register for\b|"
     r"\[\w+ sign-?ups\]|^\s*apply (to|for)\b|\bmembership application\b|"
     r"\bapply\b.*\btoday!?\s*$|\border pick ?-?up\b|^\s*\[(class )?full\]|^\s*tour full\b"
 )
@@ -554,6 +574,12 @@ _INTERNAL_TITLE = _rx(
     # "WFHB Quarterly Meet-up for station volunteers and staff", "Bloomington Rotary Club".
     r"^\s*bb practice\b|^\s*senior study\b|\bfor (station )?volunteers and staff\b|"
     r"^\s*[\w ]+ rotary club\s*$|"
+    # "TWW Teaching Hunker (Session #4)" (writing sessions for instructors).
+    r"\bteaching hunker\b|"
+    # Employee and researcher programs: "Care Talk - Child care & parenting: ...",
+    # "LRDC Cross Talk Series: Internal Award Presentation", "Beyond Compliance:
+    # Practical Strategies for Creating Accessible Course Content".
+    r"^\s*care talk\s*-|\binternal award\b|\baccessible course content\b|"
     r"^\s*(communications|finance|steering|planning|membership|budget) committee\s*$|"
     # "Officer Check In - Indianapolis", "MCBGP first-year rotation reports", "Faculty
     # Entrepreneur Connect", "Your Teaching, Your Evidence, Your SoTL Story", "Teaching

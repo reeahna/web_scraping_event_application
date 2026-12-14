@@ -545,6 +545,8 @@ def test_away_regatta(title, away):
         ("Lehigh County Historical Society Talk", "Bethlehem", False),
         ("Prince George's County Job Fair", "College Park", False),
         ("Daviess County Together", "Springfield", False),  # no home county known
+        ("Palm Beach County Canes | College Football Playoff Game Watch", "Coral Gables", True),
+        ("Miami-Dade County Fair Night", "Coral Gables", False),
         ("A Talk on Daviess County History", "Bloomington", False),
         ("Hoosier Health Check- Scott County", "Bloomington", True),
         ("Free Flu Shots - Monroe County", "Bloomington", False),
@@ -563,6 +565,15 @@ def test_title_naming_another_county(title, town, other):
         ("Indianapolis Colts Watch Party", "IMU Georgian Room", "Bloomington", False),
         ("Trip Recap - Greenwood Edition", "IMU", "Bloomington", False),
         ("Movie Night", "Regal Greenwood & RPX", "Bethlehem", False),  # no list for town
+        ("Sports Cards and More Holiday Shopping Show",
+         "Orland Park Civic Center, 14750 S Ravinia Ave, Orland Park", "Evanston", True),
+        ("Naperville Trip Info Session", "Norris University Center", "Evanston", False),
+        ("Card Game Night for Adults (18+)",
+         "Community Room, Owen County Public Library, 10 S Montgomery St, Spencer, United States",
+         "Bloomington", True),
+        ("Paint Your Person (adults 18+)",
+         "Civilian Brewing Corps, 14 N Washington St, Spencer, United States", "Bloomington", True),
+        ("Spencer Lecture in Ethics", "Spencer Hall, IU Campus", "Bloomington", False),
     ],
 )
 def test_venue_or_title_naming_nearby_town(title, venue, town, nearby):

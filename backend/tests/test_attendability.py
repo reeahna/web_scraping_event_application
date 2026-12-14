@@ -80,6 +80,9 @@ from tests.extraction_helpers import html_handler, patched_http_fetch
         ("How to Start a Small Mobile Food Business", PROFESSIONAL),
         ("Grow Your Residual Income!", PROFESSIONAL),
         ("Holiday Connections: Building Business Relationships.", PROFESSIONAL),
+        ("Job Seekers: Holiday Networking Social", PROFESSIONAL),
+        ("Digit Amputations and Replantation", PROFESSIONAL),
+        ("Distal Humerus Fractures + Cases", PROFESSIONAL),
         ("Toddler Storytime", AUDIENCE),
         ("Smith 2 & Ed 3: Lucky Charms", AUDIENCE),
         ("Movie Night for Cravens Floor 1", AUDIENCE),
@@ -445,10 +448,24 @@ from tests.extraction_helpers import html_handler, patched_http_fetch
         ("Improving Consent Form Readability for Human Participants", INTERNAL),
         ("Campus Mail 101", INTERNAL),
         ("Sensation Stations", AUDIENCE),
+        ("Dance Party - Scarves and Shaker Eggs", AUDIENCE),
+        ("Girl Scouts of Central Indiana Meeting - New Members Welcome", AUDIENCE),
+        ("Book Chat: Youth Edition", AUDIENCE),
+        ("Mini Class with the Little Gym", AUDIENCE),
+        ("NYC Parks Celebrates World Basketball Day - Youth Coed Clinic", AUDIENCE),
+        ("AAUW Money Smart: Smart Future", PROFESSIONAL),
+        ("Call for Vendors: Spring Arts & Crafts Fair!", DEADLINE),
+        ("Care Talk - Child care & parenting: Navigating co-parenting", INTERNAL),
+        ("2026 LRDC Cross Talk Series: Internal Award Presentation", INTERNAL),
+        ("Beyond Compliance: Practical Strategies for Creating Accessible Course Content",
+         INTERNAL),
+        ("Senior Community Day", AUDIENCE),
+        ("TWW Teaching Hunker (Session #4)", INTERNAL),
         ("Kindermusik with Beyond Arts & Music", AUDIENCE),
         ("Central- Sensory Friendly Playtime", AUDIENCE),
         ("School's Off, Movie's On!", AUDIENCE),
         ("Discover the Oregon MBA", INTERNAL),
+        ("Tech + Communications: Exploring iSchool & Newhouse Dual Programs", INTERNAL),
         ("Master of Science in Analytics On-Site Small Group Chat", INTERNAL),
         ("God of Carnage Rehearsal (event ID# 472033)", INTERNAL),
         ("God of Carnage Designer Run (event ID# 472600)", INTERNAL),
@@ -671,6 +688,23 @@ def test_not_attendable_titles(title, reason):
         "Creative Writing Workshop: Aging Gracefully in Fiction",
         "Theater for Youth Empowerment: A Panel",
         "Legal Clinic Comedy Hour",
+        "Workshop for Job Seekers and Students",
+        "Senior Community Day of Service Kickoff",
+        "Former Girl Scouts Panel: Meeting the Moment",
+        "Youth Edition Hip Hop Showcase Afterparty",
+        "Self-Care Talk and Tea",
+        "RCR Robotics Club Showcase",
+        # Research training graduate students take, and student-facing career and
+        # money events (ChatGPT review of #175).
+        "RCR: The Publication Process: An Editor’s View",
+        "RCR: Evaluating Generative AI for your Research Workflow",
+        "Job Seekers: Internship Fair for Students",
+        "Job Seekers: Networking Night for Recent Graduates",
+        "Money Smart: Budgeting Basics for College Students",
+        "Money Smart Monday: Paying Off Student Loans",
+        "Little Gymnasium Open Skate",
+        "Youth Clinic Volunteers Holiday Party",
+        "Money Smart Week Trivia Night",
         "Rotary Club Pancake Breakfast Fundraiser",
         "Senior Studio Art Exhibition",
         "English Language Learners Club Potluck",
@@ -1040,6 +1074,21 @@ _COURSE_PREP = (
     "your own course. This session is your last opportunity to place an order before "
     "materials are delivered to Canvas and students are billed."
 )
+
+
+@pytest.mark.parametrize(
+    "venue",
+    ["Virtual/Online Events", "Virtual/Online Workshop", "Online / Virtual", "Virtual Event",
+     "(Online)"],
+)
+def test_online_only_venue_is_left_out(venue):
+    title = "Friends of Bronx River Forest Meeting"
+    assert not_attendable_reason(title=title, venue=venue) == VIRTUAL
+
+
+@pytest.mark.parametrize("venue", ["Virtual/Online Events Room 2", "Online Learning Center"])
+def test_rooms_named_for_online_things_are_kept(venue):
+    assert not_attendable_reason(title="Friends of Bronx River Forest Meeting", venue=venue) is None
 
 
 @pytest.mark.parametrize("venue", ["Online - Zoom", "Virtual - Teams", "Zoom - Online",
