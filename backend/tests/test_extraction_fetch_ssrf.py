@@ -444,3 +444,18 @@ def test_undo_extra_gzip_keeps_body_with_trailing_garbage_unchanged():
     # A complete first member followed by a broken second one.
     broken = gzip.compress(b'{"data": []}') + gzip.compress(b"more")[:12]
     assert _undo_extra_gzip(broken, "application/json", 1000) == (broken, False)
+
+
+def test_undo_extra_gzip_leaves_a_body_of_many_tiny_members_unchanged():
+    import gzip
+    import time as _time
+
+    from app.extraction.fetch import _MAX_GZIP_MEMBERS, _undo_extra_gzip
+
+    few = gzip.compress(b"") * (_MAX_GZIP_MEMBERS - 1) + gzip.compress(b"{}")
+    assert _undo_extra_gzip(few, "application/json", 1000) == (b"{}", False)
+    # About 5 MB of empty members: refused after the member limit, quickly.
+    many = gzip.compress(b"") * 250_000
+    started = _time.monotonic()
+    assert _undo_extra_gzip(many, "application/json", 5_000_000) == (many, False)
+    assert _time.monotonic() - started < 1.0

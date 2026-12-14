@@ -175,6 +175,11 @@ _GZIP_MAGIC = b"\x1f\x8b"
 # Content types that are text: a body of one of these that starts with the
 # gzip magic bytes was compressed once more than its headers say.
 _TEXT_TYPE_FRAGMENTS = ("json", "text", "xml", "calendar", "javascript", "html")
+# Real double-compressed bodies hold one member, occasionally a few. Each
+# member's remainder is a copy of the rest of the body, so many tiny members
+# would cost time quadratic in the body size: past this count the body is
+# left unchanged.
+_MAX_GZIP_MEMBERS = 16
 
 
 def _undo_extra_gzip(
@@ -191,10 +196,11 @@ def _undo_extra_gzip(
     expand without limit; past the cap the body is reported truncated.
 
     Every gzip member is read (a gzip file may be several members back to
-    back), all under the one `max_bytes` budget. A body that is not valid
-    gzip, ends mid-member, or has anything other than another gzip member
-    after a member is returned unchanged: reading only the first member would
-    silently drop the rest of the feed and call the result complete."""
+    back), all under the one `max_bytes` budget, up to _MAX_GZIP_MEMBERS. A
+    body that is not valid gzip, ends mid-member, has more members than that,
+    or has anything other than another gzip member after a member is returned
+    unchanged: reading only the first member would silently drop the rest of
+    the feed and call the result complete."""
     if not body.startswith(_GZIP_MAGIC):
         return body, False
     kind = (content_type or "").lower()
@@ -203,9 +209,11 @@ def _undo_extra_gzip(
     parts: list[bytes] = []
     total = 0
     remaining = body
+    members = 0
     while remaining:
-        if not remaining.startswith(_GZIP_MAGIC):
-            # Trailing data that is not another gzip member.
+        members += 1
+        if members > _MAX_GZIP_MEMBERS or not remaining.startswith(_GZIP_MAGIC):
+            # Too many members, or trailing data that is not another member.
             return body, False
         decompressor = zlib.decompressobj(wbits=31)
         try:
