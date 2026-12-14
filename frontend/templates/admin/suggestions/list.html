@@ -5,7 +5,7 @@
 
 {% block admin_content %}
 <h1>Suggestions</h1>
-<p>Towns, features and bug fixes that signed-in visitors have asked for.</p>
+<p>Towns, features and bug fixes that visitors have asked for. Open each one to add notes, see its history and check for duplicates.</p>
 
 <form method="get" action="/admin/suggestions" class="filter-bar">
   <select name="kind" aria-label="Type">
@@ -15,7 +15,8 @@
     <option value="bug" {% if kind == "bug" %}selected{% endif %}>Bug reports</option>
   </select>
   <select name="status" aria-label="Status">
-    <option value="">All statuses</option>
+    <option value="open" {% if status == "open" %}selected{% endif %}>Open (New, Needs more info, Planned)</option>
+    <option value="all" {% if status == "all" %}selected{% endif %}>All statuses</option>
     {% for value, label in statuses.items() %}
     <option value="{{ value }}" {% if status == value %}selected{% endif %}>{{ label }}</option>
     {% endfor %}
@@ -30,7 +31,7 @@
 {{ pagination(page, per_page, total, base_url) }}
 
 {% if not suggestions %}
-<p class="empty-state">No suggestions{% if kind or status %} match these filters{% else %} yet{% endif %}.</p>
+<p class="empty-state">{% if kind or status != "all" %}No suggestions match these filters. <a href="/admin/suggestions?status=all">Show every suggestion</a>{% else %}No suggestions yet.{% endif %}</p>
 {% else %}
 <table>
   <thead>
@@ -42,7 +43,8 @@
       <td>{{ s.created_at | admin_datetime }}</td>
       <td>{{ kind_labels.get(s.kind, s.kind) }}{% if s.is_test %} <span class="badge badge-muted" title="Sent from the test account">Test</span>{% endif %}</td>
       <td>
-        <strong>{{ s.title }}{% if s.region %}, {{ s.region }}{% endif %}</strong>
+        <strong><a href="/admin/suggestions/{{ s.id }}">{{ s.title }}{% if s.region %}, {{ s.region }}{% endif %}</a></strong>
+        {% if s.duplicate_of_id %}<br /><span class="audit-meta">Duplicate of <a href="/admin/suggestions/{{ s.duplicate_of_id }}">#{{ s.duplicate_of_id }}</a></span>{% endif %}
         {% if s.university %}<br />{{ s.university }}{% endif %}
         {% if s.details %}<p class="suggestion-details">{{ s.details }}</p>{% endif %}
       </td>
@@ -58,13 +60,12 @@
             <option value="{{ value }}" {% if s.status == value %}selected{% endif %}>{{ status_label(s.kind, value) }}</option>
             {% endfor %}
           </select>
-          <label for="notes-{{ s.id }}" class="sr-only">Notes</label>
-          <textarea id="notes-{{ s.id }}" name="admin_notes" rows="2" placeholder="Notes (only admins see these)">{{ s.admin_notes or "" }}</textarea>
           <button type="submit">Save</button>
+          <a href="/admin/suggestions/{{ s.id }}">Notes and history</a>
         </form>
         {% else %}
         {{ status_label(s.kind, s.status) }}
-        {% if s.admin_notes %}<p class="suggestion-details">{{ s.admin_notes }}</p>{% endif %}
+        <br /><a href="/admin/suggestions/{{ s.id }}">Notes and history</a>
         {% endif %}
       </td>
     </tr>

@@ -1,0 +1,173 @@
+{% extends "admin_base.html" %}
+
+{% block title %}{{ kind_labels.get(s.kind, s.kind) }} #{{ s.id }}{% endblock %}
+
+{% block admin_content %}
+<p class="audit-meta"><a href="/admin/suggestions">&laquo; All suggestions</a></p>
+<h1>{{ kind_labels.get(s.kind, s.kind) }} #{{ s.id }}: {{ s.title }}{% if s.region %}, {{ s.region }}{% endif %}</h1>
+{% if s.is_test %}<p><span class="badge badge-muted">Test</span> Sent from the test account. It is hidden from the normal list and sent no notification.</p>{% endif %}
+
+<div class="suggestion-review">
+<section class="suggestion-review-main" aria-labelledby="sent-heading">
+  <h2 id="sent-heading">What was sent</h2>
+  <table class="suggestion-facts">
+    <tbody>
+      <tr><th scope="row">Sent</th><td>{{ s.created_at | admin_datetime }}</td></tr>
+      <tr><th scope="row">From</th>
+        <td>{% if s.user %}{{ s.user.full_name or s.user.email }}{% if s.user.full_name %} <span class="audit-meta">({{ s.user.email }})</span>{% endif %}
+          {% elif s.contact_email %}<a href="mailto:{{ s.contact_email }}">{{ s.contact_email }}</a> <span class="audit-meta">(not signed in)</span>
+          {% else %}<em>No account, no email</em>{% endif %}</td></tr>
+      {% if is_town %}
+      <tr><th scope="row">Town</th><td>{{ s.title }}</td></tr>
+      <tr><th scope="row">State or region</th><td>{{ s.region or "Not given" }}</td></tr>
+      <tr><th scope="row">College or university</th><td>{{ s.university or "Not given" }}</td></tr>
+      {% else %}
+      <tr><th scope="row">Summary</th><td>{{ s.title }}</td></tr>
+      {% endif %}
+      <tr><th scope="row">Details</th><td>{% if s.details %}<p class="suggestion-details suggestion-details-full">{{ s.details }}</p>{% else %}<em>None</em>{% endif %}</td></tr>
+    </tbody>
+  </table>
+
+  <h2 id="notes-heading">Internal notes</h2>
+  <p class="audit-meta">Only admins see these. They are never shown to the person who sent it.</p>
+  {% if can_manage %}
+  <form method="post" action="/admin/suggestions/{{ s.id }}/notes" class="suggestion-note-form">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
+    <label for="note-body">Add a note</label>
+    <textarea id="note-body" name="body" rows="3" maxlength="{{ notes_max }}" required></textarea>
+    <button type="submit">Add note</button>
+  </form>
+  {% endif %}
+  {% if notes %}
+  <ol class="suggestion-notes">
+    {% for note in notes %}
+    <li>
+      <p class="suggestion-note-meta">{{ note.created_at | admin_datetime }} · {% if note.author %}{{ note.author.full_name or note.author.email }}{% else %}Earlier notes box{% endif %}</p>
+      <p class="suggestion-note-body">{{ note.body }}</p>
+    </li>
+    {% endfor %}
+  </ol>
+  {% else %}
+  <p class="empty-state">No notes yet.</p>
+  {% endif %}
+</section>
+
+<aside class="suggestion-review-side" aria-label="Review">
+  <h2>Status</h2>
+  {% if can_manage %}
+  <form method="post" action="/admin/suggestions/{{ s.id }}" class="suggestion-status-form">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
+    <input type="hidden" name="back" value="/admin/suggestions/{{ s.id }}" />
+    <label for="status" class="sr-only">Status</label>
+    <select id="status" name="status">
+      {% for value in statuses %}
+      <option value="{{ value }}" {% if s.status == value %}selected{% endif %}>{{ status_label(s.kind, value) }}</option>
+      {% endfor %}
+    </select>
+    <button type="submit">Save status</button>
+  </form>
+  {% else %}
+  <p>{{ status_label(s.kind, s.status) }}</p>
+  {% endif %}
+  {% if s.user %}<p class="audit-meta">The sender sees this status on their own list.</p>{% endif %}
+
+  <h2>Duplicates</h2>
+  {% if s.duplicate_of %}
+  <p>Marked as a duplicate of <a href="/admin/suggestions/{{ s.duplicate_of.id }}">#{{ s.duplicate_of.id }} {{ s.duplicate_of.title }}</a> ({{ status_label(s.duplicate_of.kind, s.duplicate_of.status) }}).</p>
+  {% if can_manage %}
+  <form method="post" action="/admin/suggestions/{{ s.id }}/duplicate">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
+    <input type="hidden" name="duplicate_of" value="" />
+    <button type="submit" class="btn-secondary">Clear duplicate mark</button>
+  </form>
+  {% endif %}
+  {% endif %}
+
+  {% if repeated_by %}
+  <p>Also asked by {{ repeated_by | length }} other{{ "s" if repeated_by | length != 1 }}:
+    {% for other in repeated_by %}<a href="/admin/suggestions/{{ other.id }}">#{{ other.id }}</a>{% if not loop.last %}, {% endif %}{% endfor %}</p>
+  {% endif %}
+
+  {% if possible_duplicates %}
+  <p class="audit-meta">Possible matches (same {{ "town and state" if is_town else "title" }}). Nothing is linked until you choose.</p>
+  <ul class="suggestion-matches">
+    {% for other in possible_duplicates %}
+    <li>
+      <a href="/admin/suggestions/{{ other.id }}">#{{ other.id }} {{ other.title }}{% if other.region %}, {{ other.region }}{% endif %}</a>
+      <span class="audit-meta">{{ other.created_at | admin_datetime }}, {{ status_label(other.kind, other.status) }}</span>
+      {% if can_manage and not s.duplicate_of %}
+      <form method="post" action="/admin/suggestions/{{ s.id }}/duplicate" class="inline-form">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
+        <input type="hidden" name="duplicate_of" value="{{ other.id }}" />
+        <button type="submit" class="btn-secondary">Mark as a duplicate of #{{ other.id }}</button>
+      </form>
+      {% endif %}
+    </li>
+    {% endfor %}
+  </ul>
+  {% elif not s.duplicate_of and not repeated_by %}
+  <p class="audit-meta">No likely duplicates found.</p>
+  {% endif %}
+
+  {% if can_manage and not s.duplicate_of %}
+  <form method="post" action="/admin/suggestions/{{ s.id }}/duplicate" class="suggestion-id-form">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
+    <label for="duplicate-of">Duplicate of suggestion #</label>
+    <input type="text" id="duplicate-of" name="duplicate_of" inputmode="numeric" pattern="#?[0-9]+" size="6" required />
+    <button type="submit" class="btn-secondary">Mark</button>
+  </form>
+  {% endif %}
+
+  {% if is_town %}
+  <h2>Bulletin town</h2>
+  {% if s.city %}
+  <p>Added as <a href="/admin/cities/{{ s.city.id }}">{{ s.city.name }}{% if s.city.state_or_region %}, {{ s.city.state_or_region }}{% endif %}</a>.</p>
+  {% if can_manage %}
+  <form method="post" action="/admin/suggestions/{{ s.id }}/town">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
+    <input type="hidden" name="city_id" value="" />
+    <button type="submit" class="btn-secondary">Clear town link</button>
+  </form>
+  {% endif %}
+  {% else %}
+  <p class="audit-meta">Not linked to a town. Towns are added through onboarding; link it here once it exists.</p>
+  {% endif %}
+  {% if matching_towns %}
+  <ul class="suggestion-matches">
+    {% for town in matching_towns %}
+    <li>
+      Already on Bulletin: <a href="/admin/cities/{{ town.id }}">{{ town.name }}{% if town.state_or_region %}, {{ town.state_or_region }}{% endif %}</a>
+      {% if can_manage %}
+      <form method="post" action="/admin/suggestions/{{ s.id }}/town" class="inline-form">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
+        <input type="hidden" name="city_id" value="{{ town.id }}" />
+        <button type="submit" class="btn-secondary">Link to this town</button>
+      </form>
+      {% endif %}
+    </li>
+    {% endfor %}
+  </ul>
+  {% endif %}
+  {% if can_manage and not s.city %}
+  <form method="post" action="/admin/suggestions/{{ s.id }}/town" class="suggestion-id-form">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
+    <label for="city-id">Town #</label>
+    <input type="text" id="city-id" name="city_id" inputmode="numeric" pattern="[0-9]+" size="6" required />
+    <button type="submit" class="btn-secondary">Link</button>
+  </form>
+  {% endif %}
+  {% endif %}
+
+  <h2>History</h2>
+  {% if history %}
+  <ol class="suggestion-history">
+    {% for entry in history %}
+    <li><span class="audit-meta">{{ entry.at | admin_datetime }} · {{ entry.who }}</span><br />{{ entry.what }}</li>
+    {% endfor %}
+  </ol>
+  {% else %}
+  <p class="audit-meta">No changes yet.</p>
+  {% endif %}
+</aside>
+</div>
+{% endblock %}
