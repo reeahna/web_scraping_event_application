@@ -25,10 +25,11 @@ alembic upgrade head
 # listening socket, so when the worker restarts itself for memory (over
 # WEB_RECYCLE_RSS_MB, see app/core/web_memory.py) a new worker starts at once
 # and requests queue on the socket instead of failing. --timeout 0 keeps
-# uvicorn's behaviour of never killing a slow request.
+# uvicorn's behaviour of never killing a slow request while the worker runs;
+# a restart cancels any request still running after 10 s.
 export WEB_RECYCLE_RSS_MB="${WEB_RECYCLE_RSS_MB:-200}"
 exec gunicorn app.main:app \
-  --worker-class uvicorn_worker.UvicornWorker \
+  --worker-class app.core.web_memory.DrainCappedWorker \
   --workers 1 \
   --bind "0.0.0.0:${PORT:-8100}" \
   --timeout 0 \

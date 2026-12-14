@@ -47,12 +47,41 @@ at +2 and +7 minutes), as after a deploy.
 
 The web process grows too, mostly when a crawler pages through every town at
 once. In production `start.sh` runs it as one uvicorn worker under a gunicorn
-master. Every minute the worker checks its resident memory; once it is over
-`WEB_RECYCLE_RSS_MB` (200 in `start.sh`; the app default 0 = off, as under
-plain `uvicorn`) and has been up at least `WEB_RECYCLE_MIN_UPTIME_SECONDS`
-(default 600), it ends itself the way SIGTERM does: requests in flight finish,
-and the master, which keeps the listening socket, starts a new worker right
-away while new requests wait on the socket. The scheduler is not touched.
+master. Every 15 seconds the worker checks its resident memory. Once it is
+over `WEB_RECYCLE_RSS_MB` (200 in `start.sh`; the app default 0 = off, as
+under plain `uvicorn`) and has been up at least
+`WEB_RECYCLE_MIN_UPTIME_SECONDS` (default 120), it waits for a moment with no
+request in flight (up to 2 minutes) and then ends itself the way SIGTERM does.
+The master, which keeps the listening socket, starts a new worker about
+1.5 seconds later; new requests wait on the socket meanwhile instead of
+failing. A request still running 10 seconds into the shutdown is cancelled,
+so no slow request can hold everyone else for longer than that. The same
+10-second limit applies when a deploy stops the worker. The scheduler is not
+touched.
+
+#### Memory budget and limits
+
+Measured resident memory (prod hourly lines Dec 9 to 10, gunicorn locally):
+
+| Process | At start | Seen in use | Cap |
+|---|---|---|---|
+| gunicorn master | 29 MB | 29 MB | none, stays flat |
+| web worker | 101 to 116 MB | 155 MB, 231 MB after a full-site crawl | 200 MB |
+| scheduler | 144 MB | 221 to 240 MB | 250 MB, only when idle |
+
+At the caps that is about 480 MB of the 512 MB instance, so the caps are a
+safety net, not a guarantee:
+
+- Each cap covers one process. Nothing bounds the container total.
+- The web worker can pass its cap by however much it grows in the 15 seconds
+  between checks, and for up to 2 more minutes while requests keep it busy.
+  A worker less than 2 minutes old is never restarted.
+- The scheduler restarts only when idle, so it can stay over 250 MB for a
+  whole import.
+
+A crawl and a big import at the same moment can still run the instance out of
+memory. If that happens, the fix is the `standard` plan (2 GB) or a separate
+worker service for the scheduler, not smaller caps.
 
 Both processes log `memory web: rss=...MB` / `memory scheduler: rss=...MB`
 every `MEMORY_LOG_SECONDS` (default 3600, 0 = off), and a line ending in

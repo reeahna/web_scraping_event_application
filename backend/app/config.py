@@ -113,7 +113,7 @@ class Settings(BaseSettings):
     # that off; start.sh turns it on, because only there does a gunicorn
     # master hold the socket and start a new worker at once.
     web_recycle_rss_mb: int = 0
-    web_recycle_min_uptime_seconds: int = 600
+    web_recycle_min_uptime_seconds: int = 120
 
     # Restricted browser-assisted recovery (app.services.browser_recovery).
     # Off by default: the restricted Playwright fetch strategy exists but is

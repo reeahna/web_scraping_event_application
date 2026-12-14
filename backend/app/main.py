@@ -28,7 +28,7 @@ from app.core.middleware import (
     SecurityHeadersMiddleware,
 )
 from app.core.monitoring import init_monitoring
-from app.core.web_memory import WebMemoryWatch
+from app.core.web_memory import InFlightRequests, WebMemoryWatch
 from app.paths import STATIC_DIR
 from app.routers import (
     account,
@@ -130,6 +130,8 @@ if settings.behind_https:
 app.add_middleware(HeadAsGetMiddleware)
 # Outside the HEAD handling so uptime checks (HEAD) are never counted as visits.
 app.add_middleware(site_visits.VisitTrackingMiddleware)
+# Outermost, so the memory watch sees every request still being handled.
+app.add_middleware(InFlightRequests)
 
 app.add_exception_handler(AppError, app_error_handler)
 app.add_exception_handler(NotAuthenticatedError, not_authenticated_handler)

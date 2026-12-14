@@ -7,7 +7,8 @@ import logging
 from pathlib import Path
 
 from app.config import Settings
-from app.core.web_memory import WebMemoryWatch
+from app.core import web_memory
+from app.core.web_memory import DrainCappedWorker, InFlightRequests, WebMemoryWatch
 
 
 class _Clock:
@@ -18,14 +19,16 @@ class _Clock:
         return self.now
 
 
-def _watch(rss, *, cap=200, min_uptime=600, log_seconds=3600):
+def _watch(rss, *, cap=200, min_uptime=120, log_seconds=3600, busy=None):
     clock = _Clock()
+    busy = busy if busy is not None else [0]
     ended: list[bool] = []
     watch = WebMemoryWatch(
         log_seconds=log_seconds,
         recycle_rss_mb=cap,
         min_uptime_seconds=min_uptime,
         rss_reader=lambda: rss[0],
+        in_flight=lambda: busy[0],
         clock=clock,
         end_worker=lambda: ended.append(True),
     )
@@ -33,7 +36,9 @@ def _watch(rss, *, cap=200, min_uptime=600, log_seconds=3600):
 
 
 def test_recycling_is_off_by_default_so_plain_uvicorn_never_ends_itself():
-    assert Settings(_env_file=None).web_recycle_rss_mb == 0
+    settings = Settings(_env_file=None)
+    assert settings.web_recycle_rss_mb == 0
+    assert settings.web_recycle_min_uptime_seconds == 120
     watch, clock, ended = _watch([900.0], cap=0)
     clock.now += 10_000
     watch.check()
@@ -43,7 +48,7 @@ def test_recycling_is_off_by_default_so_plain_uvicorn_never_ends_itself():
 def test_worker_over_the_cap_ends_itself_once():
     rss = [250.0]
     watch, clock, ended = _watch(rss)
-    clock.now += 600
+    clock.now += 120
     watch.check()
     watch.check()
     assert ended == [True]
@@ -59,7 +64,7 @@ def test_worker_under_the_cap_keeps_running():
 
 def test_a_new_worker_is_not_ended_before_its_minimum_uptime():
     watch, clock, ended = _watch([250.0])
-    clock.now += 599
+    clock.now += 119
     watch.check()
     assert ended == []
     clock.now += 1
@@ -88,7 +93,7 @@ def test_memory_line_is_logged_at_start_and_then_hourly(caplog):
 
 def test_recycle_is_logged(caplog):
     watch, clock, _ = _watch([260.0])
-    clock.now += 600
+    clock.now += 120
     with caplog.at_level(logging.INFO):
         watch.check()
     assert any("recycling the web worker" in r.getMessage() for r in caplog.records)
@@ -102,7 +107,71 @@ def test_watch_is_off_when_both_settings_are_zero():
 def test_start_sh_runs_one_gunicorn_uvicorn_worker_with_the_cap_on():
     start = (Path(__file__).resolve().parents[1] / "start.sh").read_text()
     assert "exec gunicorn app.main:app" in start
-    assert "uvicorn_worker.UvicornWorker" in start
+    assert "app.core.web_memory.DrainCappedWorker" in start
     assert "--workers 1" in start
     assert "--timeout 0" in start
     assert 'WEB_RECYCLE_RSS_MB="${WEB_RECYCLE_RSS_MB:-200}"' in start
+
+
+def test_restart_waits_for_requests_in_flight_to_finish():
+    busy = [2]
+    watch, clock, ended = _watch([250.0], busy=busy)
+    clock.now += 120
+    watch.check()
+    clock.now += 15
+    watch.check()
+    assert ended == []
+    busy[0] = 0
+    clock.now += 15
+    watch.check()
+    assert ended == [True]
+
+
+def test_restart_goes_ahead_when_never_idle_for_the_idle_wait():
+    watch, clock, ended = _watch([250.0], busy=[1])
+    clock.now += 120
+    watch.check()
+    clock.now += web_memory.IDLE_WAIT_SECONDS - 1
+    watch.check()
+    assert ended == []
+    clock.now += 1
+    watch.check()
+    assert ended == [True]
+
+
+def test_dropping_under_the_cap_resets_the_idle_wait():
+    rss, busy = [250.0], [1]
+    watch, clock, ended = _watch(rss, busy=busy)
+    clock.now += 120
+    watch.check()
+    rss[0] = 150.0
+    clock.now += 100
+    watch.check()
+    rss[0] = 250.0
+    clock.now += 100
+    watch.check()
+    assert ended == []
+
+
+def test_drain_is_capped_so_one_slow_request_cannot_hold_the_queue():
+    assert DrainCappedWorker.CONFIG_KWARGS["timeout_graceful_shutdown"] == web_memory.DRAIN_SECONDS
+    assert web_memory.DRAIN_SECONDS <= 10
+
+
+def test_in_flight_counter_counts_http_requests_only():
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    seen = []
+    app = FastAPI()
+
+    @app.get("/x")
+    def x():
+        seen.append(InFlightRequests.count)
+        return {}
+
+    app.add_middleware(InFlightRequests)
+    with TestClient(app) as client:
+        assert client.get("/x").status_code == 200
+    assert seen == [1]
+    assert InFlightRequests.count == 0
