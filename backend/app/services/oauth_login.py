@@ -195,7 +195,10 @@ def _grant_superadmin_if_named(
 
 def grant_superadmin(db: Session, user: User, *, detail: str) -> None:
     """Give `user` the Super Administrator role (once), audited. Callers decide
-    that the person has proved they own SUPERADMIN_EMAIL."""
+    that the person has proved they own SUPERADMIN_EMAIL. Never the test
+    account, which must stay an ordinary Registered User."""
+    if user.is_test_account:
+        return
     role = db.scalar(select(Role).where(Role.name == SUPER_ADMINISTRATOR))
     if role is None:
         return

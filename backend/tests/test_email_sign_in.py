@@ -1116,7 +1116,7 @@ def test_the_retention_job_is_scheduled_hourly():
 
     source = inspect.getsource(SchedulerRuntime)
     assert 'id="sign_in_retention"' in source
-    assert "self._sign_in_retention_tick, \"interval\", hours=1" in source
+    assert "self._tracked(self._sign_in_retention_tick), \"interval\", hours=1" in source
 
 
 def test_account_deletion_still_removes_codes_and_history_after_cleanup_changes(

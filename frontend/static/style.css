@@ -3380,6 +3380,28 @@ a.wf-danger, button.wf-danger {
   margin-top: var(--space-3);
 }
 
+/* "Test account" on My Account (only the test account sees it) */
+.test-account-zone {
+  margin-top: var(--space-7);
+  padding-top: var(--space-5);
+  border-top: 1px solid var(--border);
+}
+.reset-list {
+  margin: 0 0 var(--space-3);
+  padding-left: var(--space-5);
+}
+
+/* "Show test submissions" on the admin Suggestions filter bar */
+.filter-bar .filter-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 0.88rem;
+}
+.filter-bar .filter-check input {
+  padding: 0;
+}
+
 /* "Delete account" on My Account */
 .danger-zone {
   margin-top: var(--space-7);

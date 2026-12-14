@@ -78,6 +78,48 @@
   </table>
 </section>
 
+{% set reuse = status.reuse or {"mode": "off"} %}
+<section class="wf-card">
+  <h2>Category reuse</h2>
+  <p class="audit-meta">When at least three of the main model's own labels for the very same words, in the same
+    town and from the same source, all agree, a waiting event can take that category without asking the model
+    again. Only the category is reused: it never hides or shows an event. Mode: <strong>{{ reuse.mode }}</strong>
+    (AI_LABEL_REUSE_MODE; "off" does nothing, "shadow" only records what it would do).</p>
+  {% if reuse.last_24h %}
+  {% set r = reuse.last_24h %}
+  <table>
+    <tbody>
+      <tr><th>Reused from existing labels</th><td>{{ num(r.reused_history) }}</td></tr>
+      <tr><th>Reused from a fresh answer for a copy</th><td>{{ num(r.reused_queue) }}</td></tr>
+      <tr><th>Shadow decisions</th><td>{{ num(r.shadow_decisions) }} ({{ num(r.shadow_agreed) }} of {{ num(r.shadow_compared) }} compared so far matched the model)</td></tr>
+      <tr><th>Sent back to the model after a re-check</th><td>{{ num(r.staled) }}</td></tr>
+      <tr><th>Reverted</th><td>{{ num(r.reverted) }}</td></tr>
+    </tbody>
+  </table>
+  {% endif %}
+  {% if reused %}
+  <table>
+    <thead><tr><th>Event</th><th>How</th><th>Supporting labels</th><th>When</th><th><span class="visually-hidden">Action</span></th></tr></thead>
+    <tbody>
+      {% for row in reused %}
+      <tr>
+        <td><a href="/admin/events/{{ row.event_id }}">Event {{ row.event_id }}</a></td>
+        <td>{{ "existing labels" if row.kind == "history" else "fresh answer for a copy" }}</td>
+        <td>{{ row.support_count }}</td>
+        <td>{{ row.created_at | admin_datetime }}</td>
+        <td>
+          <form method="post" action="/admin/ai-labeling/events/{{ row.event_id }}/revert-reuse" class="inline-form">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
+            <button type="submit">Revert</button>
+          </form>
+        </td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% endif %}
+</section>
+
 <section class="wf-card">
   <h2>Needs review</h2>
   <p class="audit-meta">The AI gave no usable answer for these after two tries, so they are no longer

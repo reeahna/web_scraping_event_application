@@ -11,7 +11,7 @@
   <tbody>
   {% for user in users %}
     <tr>
-      <td><a href="/admin/users/{{ user.id }}/effective-permissions">{{ user.email }}</a></td>
+      <td><a href="/admin/users/{{ user.id }}/effective-permissions">{{ user.email }}</a>{% if user.is_test_account %} <span class="badge badge-muted" title="The live-site test account">Test</span>{% endif %}</td>
       <td>{{ "Yes" if user.is_active else "No" }}</td>
       <td>{% if user.last_login_at %}{{ user.last_login_at | admin_datetime }}{% else %}Never{% endif %}</td>
       <td>

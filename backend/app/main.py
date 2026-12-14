@@ -1,3 +1,4 @@
+import asyncio
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
@@ -27,6 +28,7 @@ from app.core.middleware import (
     SecurityHeadersMiddleware,
 )
 from app.core.monitoring import init_monitoring
+from app.core.process_memory import current_rss_mb, memory_log_line
 from app.paths import STATIC_DIR
 from app.routers import (
     account,
@@ -66,6 +68,15 @@ init_monitoring(settings, component="web")
 logger = get_logger("main")
 
 
+async def _log_memory_forever(interval_seconds: int) -> None:
+    """Log this web process's resident memory every interval (the scheduler
+    logs its own), so a climb in Render's container total can be pinned on
+    one process."""
+    while True:
+        logger.info(memory_log_line("web", current_rss_mb()))
+        await asyncio.sleep(interval_seconds)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     # The web process deliberately starts NO scheduler and makes no external
@@ -73,7 +84,14 @@ async def lifespan(app: FastAPI):
     # scheduler process (`python -m app.scheduler`), never per web worker — see
     # app.scheduler and docs/scheduler.md.
     logger.info("New app starting up (env=%s, port=%s)", settings.app_env, settings.app_port)
+    memory_task = (
+        asyncio.create_task(_log_memory_forever(settings.memory_log_seconds))
+        if settings.memory_log_seconds > 0
+        else None
+    )
     yield
+    if memory_task is not None:
+        memory_task.cancel()
     # Save the last minute of visitor counts rather than losing them.
     site_visits.flush()
     logger.info("New app shutting down")

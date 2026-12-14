@@ -26,7 +26,7 @@ from urllib.parse import urlsplit
 
 from sqlalchemy.orm import Session
 
-from app.extraction.locations import is_online_only_location
+from app.extraction.locations import is_online_only_location, without_meeting_details
 from app.extraction.normalize import ONLINE_LOCATION_MARKER
 
 VIRTUAL = "virtual"
@@ -58,7 +58,7 @@ _CANCELLED_TITLE = _rx(
 # "Virtual reality" and "virtual tour of an exhibit you are standing in" are the
 # classic false positives, so "virtual reality/VR" is carved out.
 _VIRTUAL_TITLE = _rx(
-    r"\b(virtual(?!\s+reality)|online|webinar|web\s*cast|livestream(ed)?|live[- ]stream(ed)?|"
+    r"\b(virtual(?!\s+reality)|online|webinars?|web\s*cast|livestream(ed)?|live[- ]stream(ed)?|"
     r"zoom|teleconference)\b"
 )
 # A venue that names only platforms, in two or more parts: "Online - Zoom",
@@ -91,7 +91,7 @@ _VIRTUAL_DESCRIPTION = _rx(
 # "Summit" is also a place name ("Sunset at the Summit"), hence the lookbehinds.
 _CONFERENCE_TITLE = _rx(
     r"\b(conferences?|conferencia|symposium|colloquium|convention|(?<!the )(?<!at )summit|"
-    r"trade show|seminar series|grand rounds|journal club|"
+    r"trade show|seminar series|grand rounds|journal club|international workshop on|"
     r"(attendee|exhibitor|vendor|sponsor) registration)\b|"
     # A research talk: "Materials Seminar", "CCBB Seminar Speaker", "Seminar: ..."
     r"\bseminar\b(\s+speaker|\s*[:\-–|])|\w\s+seminar\s*$|^\s*seminar\b"
@@ -101,7 +101,9 @@ _CONFERENCE_TITLE = _rx(
 _CERTIFICATION_TITLE = _rx(
     r"\b(certification|certificate (program|course|training)|accreditation|"
     r"credential(ing)?|exam prep|test prep|ceus?|continuing education|cpe credits?|licensure|"
-    r"pmp|capm|itil|six sigma|scrum master|safe agilist|prince2|cissp|comptia|cert prep)\b"
+    r"pmp|capm|itil|six sigma|scrum master|safe agilist|prince2|cissp|comptia|cert prep|"
+    # Architects' continuing-education units: "SB 2030 ... (4 AIA LU/HSW)".
+    r"aia lu)\b"
 )
 
 # --- aimed at working professionals, or at money rather than fun --------------
@@ -196,6 +198,13 @@ _AUDIENCE_TITLE = _rx(
     # "Bilingual Sensation Station", "School's Off, Movie's On!" (a library school-break
     # movie for kids).
     # "Kindermusik with Beyond Arts & Music", "Central- Sensory Friendly Playtime".
+    # "Spirituality and Religion as We Age", "Postpartum Support Group, December 15".
+    r"\bas we age\s*$|\bpostpartum support\b|"
+    # "Fine Motor Fridays", "Sensory Crawl, December 16", "Movers & Shakers: BABY RAVE".
+    r"^\s*fine motor\b|^\s*sensory crawl\b|\bbaby rave\b|"
+    # "Creative Aging Seated Yoga", "Kiwanis Key Club of Bloomington Meeting" (a high
+    # school club), "Family Fun Night | Read to the Dogs", "... Workshop for Youth".
+    r"\bcreative aging\b|\bkey club (of|meeting)\b|\bread to the (dogs|cats)\s*$|\bfor youth\s*$|"
     r"\bkindermusik\b|\bsensory[- ]friendly playtime\b|"
     r"\bsensation stations?\b|^\s*school['’]s off\b|"
     r"^\s*hora de cuentos\b|^\s*story starters\b|\bbrown club of (?!(rhode island|providence)\b)|"
@@ -301,6 +310,14 @@ _SERVICE_TITLE = _rx(
     # "Memory Screening with ADRC (15-minute appointments)", "College Application
     # Workshop" (a high school program at a library teen center).
     r"\bmemory screening\b|^\s*college application workshop\b|"
+    # "Cook County Clerk - Information Table".
+    r"\bclerk\b.*\binformation table\s*$|"
+    # "Need Medical Care @Central", "Veteran Support Services @Central", "American
+    # Job Center tabling @ Ives" (help tables at a library branch).
+    # "VITAL English Language Group - Conversation with Tom B.", "Community Health
+    # Access Program Drop-in", "Eviction & Housing Legal Clinic".
+    r"\benglish language group\b|\bhealth access program\b|\blegal clinic\s*$|"
+    r"^\s*need medical care\b|^\s*veteran support services\b|\bamerican job center\b|"
     r"\bwriting assistance at\b|\beviction defense center\b|^\s*esl conversation\b|"
     # "Nutritious U Food Pantry (West Bank Skyway)", "West Bank Skyway December 8
     # Clothing Closet", "Pop-up Counselor: Dr. Dylan Harrell".
@@ -526,6 +543,18 @@ _INTERNAL_TITLE = _rx(
     r"\bwhat faculty need to know\b|\bfaculty (bagel )?(brunch|breakfast)\b|"
     # "God of Carnage Rehearsal (event ID# 472033)", "God of Carnage Designer Run".
     r"\brehearsal \(event id#|\bdesigner run\b|"
+    # "Simon Music Building elevators out of service: December 7 - January 15",
+    # "Career Mentoring Residency Prep Series: Away Rotations", "Communications Committee".
+    r"\belevators? out of service\b|\bresidency prep\b|"
+    # "IDP Luncheon Workshop Series for Postdocs",
+    # "Improving Consent Form Readability for Human Participants", "Campus Mail 101".
+    r"\bfor postdocs\s*$|\bconsent form readability\b|"
+    r"^\s*campus mail\b|"
+    # "BB Practice (Finals)" (a team's practice booking), "Senior Study @ Maddock",
+    # "WFHB Quarterly Meet-up for station volunteers and staff", "Bloomington Rotary Club".
+    r"^\s*bb practice\b|^\s*senior study\b|\bfor (station )?volunteers and staff\b|"
+    r"^\s*[\w ]+ rotary club\s*$|"
+    r"^\s*(communications|finance|steering|planning|membership|budget) committee\s*$|"
     # "Officer Check In - Indianapolis", "MCBGP first-year rotation reports", "Faculty
     # Entrepreneur Connect", "Your Teaching, Your Evidence, Your SoTL Story", "Teaching
     # Book Club Fall 2026".
@@ -748,22 +777,69 @@ def event_not_attendable_reason(event) -> str | None:
     )
 
 
-def hide_unattendable_events(db: Session, *, apply: bool) -> list[tuple[Any, str]]:
+_LOCATION_FIELDS = ("venue", "address", "corrected_venue", "corrected_address")
+
+
+def stored_meeting_details_cleanup(event) -> dict[str, str | None]:
+    """What taking meeting links, meeting IDs and passcodes out of a stored
+    event's venue and address (and their admin corrections) would leave, as
+    {field: new value}, keeping any physical place written with them. Empty
+    when there is nothing to take out. Changes nothing."""
+    changes: dict[str, str | None] = {}
+    for field in _LOCATION_FIELDS:
+        cleaned, found = without_meeting_details(getattr(event, field))
+        if found:
+            changes[field] = cleaned
+    return changes
+
+
+def remove_stored_meeting_details(event) -> dict[str, str | None]:
+    """Apply stored_meeting_details_cleanup to the event. A change to what a
+    visitor sees (the public venue or address) marks the event's content as
+    updated, like any other change to its details."""
+    from app.services.event_freshness import mark_if_changed, visitor_snapshot
+
+    changes = stored_meeting_details_cleanup(event)
+    if changes:
+        before = visitor_snapshot(event)
+        for field, value in changes.items():
+            setattr(event, field, value)
+        mark_if_changed(event, before)
+    return changes
+
+
+def hide_unattendable_events(
+    db: Session, *, apply: bool, cleaned: list[tuple[Any, dict]] | None = None
+) -> list[tuple[Any, str]]:
     """Find active, unarchived events that are not attendable; deactivate them
     when `apply` is set. Returns (event, reason) for each one found, so a dry
     run can be reviewed first. Used to clean up events imported before the
     import-time filter existed. Reads the events in batches
-    (app.services.event_sweeps), so memory stays flat as the table grows."""
+    (app.services.event_sweeps), so memory stays flat as the table grows.
+
+    It also takes meeting links and passcodes out of every active event's
+    venue and address (with `apply`; a dry run only reports it), so details
+    stored before the import rule existed stop showing without waiting for the
+    source to be imported again. Each such event is appended to `cleaned`, when
+    given, as (event, {field: value it is or would be set to})."""
     from app.services.event_sweeps import active_event_batches
 
     found: list[tuple[Any, str]] = []
     for batch in active_event_batches(db):
         for event in batch:
+            # Decided on the stored values: a venue that is only a meeting
+            # link marks the event as online.
             reason = event_not_attendable_reason(event)
             if reason:
                 found.append((event, reason))
                 if apply:
                     event.is_active = False
+            if apply:
+                changes = remove_stored_meeting_details(event)
+            else:
+                changes = stored_meeting_details_cleanup(event)
+            if changes and cleaned is not None:
+                cleaned.append((event, changes))
         # Committing each batch keeps its work if the process is stopped part
         # way, and lets the unchanged events of the batch be freed.
         if apply:

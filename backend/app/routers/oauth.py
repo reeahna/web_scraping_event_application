@@ -24,6 +24,7 @@ from app.services.auth import create_session
 from app.services.email_sign_in import record_history
 from app.services.rate_limit import sign_in_start_allowed
 from app.services.rbac import can_access_admin
+from app.services.test_user import admit_test_account
 
 router = APIRouter(prefix="/auth/oauth", tags=["oauth"])
 
@@ -81,10 +82,16 @@ def finish_sign_in(
     audit the login, add it to the sign-in history, and send them on to
     `next_url`. `method` is "email_code", the provider name, or "test"."""
     settings = get_settings()
+    # The test account: email code (or the development button) only, never
+    # any role beyond Registered User. Raises AppError(403) otherwise.
+    admit_test_account(db, settings, user, method)
     raw_token = create_session(db, user, request)
     user.last_login_at = datetime.now(UTC)
+    if user.is_test_account:
+        detail = f"{detail} (test account)"
     record_history(
         db, method=method, outcome="signed_in", email=user.email, user_id=user.id,
+        detail="test account" if user.is_test_account else None,
         ip_address=ip_address, user_agent=request.headers.get("user-agent"),
     )
     db.commit()
