@@ -137,6 +137,8 @@ _PROFESSIONAL_TITLE = _rx(
     r"business owners?|small business working session|money is expensive|"
     # "Holiday Connections: Building Business Relationships."
     r"building business relationships|"
+    # "AAUW Money Smart: Smart Future" (a personal finance series).
+    r"money smart|"
     # "Job Seekers: Holiday Networking Social", and orthopedic residents' lectures
     # ("Digit Amputations and Replantation", "Distal Humerus Fractures + Cases").
     r"^\s*job seekers?(?=\s*:)|replantation|(distal|proximal) (humerus|radius|ulna|femur|tibia)|"
@@ -217,6 +219,8 @@ _AUDIENCE_TITLE = _rx(
     r"\b(girl|boy) scouts of [\w ]+ meeting\b|\byouth edition\s*$|"
     # "Mini Class with the Little Gym" (a children's gym franchise).
     r"\bthe little gym\b|"
+    # "NYC Parks Celebrates World Basketball Day - Youth Coed Clinic".
+    r"\byouth (coed )?clinic\s*$|"
     r"^\s*hora de cuentos\b|^\s*story starters\b|\bbrown club of (?!(rhode island|providence)\b)|"
     # "Time for A,B,C's & 1,2,3's", "Youth Drop-in Chess", "Memory Cafe".
     r"a, ?b, ?c['’]?s|^\s*youth drop[- ]in chess|^\s*memory caf[eé]|"
@@ -438,7 +442,7 @@ _DEADLINE_TITLE = _rx(
     # "At-Home Wreathmaking Kit (pick-up)".
     r"\(pick-?up\)\s*$|"
     r"\bprogram full\s*$|\(rsvp full\)\s*$|"
-    r"\bcall for (proposals|artists|papers|submissions|entries)\b|^\s*register for\b|"
+    r"\bcall for (proposals|artists|papers|submissions|entries|vendors)\b|^\s*register for\b|"
     r"\[\w+ sign-?ups\]|^\s*apply (to|for)\b|\bmembership application\b|"
     r"\bapply\b.*\btoday!?\s*$|\border pick ?-?up\b|^\s*\[(class )?full\]|^\s*tour full\b"
 )

@@ -452,6 +452,9 @@ from tests.extraction_helpers import html_handler, patched_http_fetch
         ("Girl Scouts of Central Indiana Meeting - New Members Welcome", AUDIENCE),
         ("Book Chat: Youth Edition", AUDIENCE),
         ("Mini Class with the Little Gym", AUDIENCE),
+        ("NYC Parks Celebrates World Basketball Day - Youth Coed Clinic", AUDIENCE),
+        ("AAUW Money Smart: Smart Future", PROFESSIONAL),
+        ("Call for Vendors: Spring Arts & Crafts Fair!", DEADLINE),
         ("Care Talk - Child care & parenting: Navigating co-parenting", INTERNAL),
         ("RCR: The Publication Process: An Editor’s View", INTERNAL),
         ("2026 LRDC Cross Talk Series: Internal Award Presentation", INTERNAL),
@@ -693,6 +696,8 @@ def test_not_attendable_titles(title, reason):
         "Self-Care Talk and Tea",
         "RCR Robotics Club Showcase",
         "Little Gymnasium Open Skate",
+        "Youth Clinic Volunteers Holiday Party",
+        "Money Smart Week Trivia Night",
         "Rotary Club Pancake Breakfast Fundraiser",
         "Senior Studio Art Exhibition",
         "English Language Learners Club Potluck",
@@ -1066,7 +1071,8 @@ _COURSE_PREP = (
 
 @pytest.mark.parametrize(
     "venue",
-    ["Virtual/Online Events", "Virtual/Online Workshop", "Online / Virtual", "Virtual Event"],
+    ["Virtual/Online Events", "Virtual/Online Workshop", "Online / Virtual", "Virtual Event",
+     "(Online)"],
 )
 def test_online_only_venue_is_left_out(venue):
     title = "Friends of Bronx River Forest Meeting"
