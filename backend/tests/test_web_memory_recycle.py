@@ -208,30 +208,88 @@ def test_in_flight_counter_counts_http_requests_only():
     assert InFlightRequests.count == 0
 
 
-def test_importing_the_app_opens_no_db_connection_thread_or_socket(tmp_path):
-    """gunicorn imports the app in the master and forks workers from it, so the
-    import must leave nothing a child could inherit and share by mistake."""
+# Run in a fresh interpreter: import the app the way the gunicorn master does,
+# with Sentry switched on, then fork a worker the way gunicorn does and check
+# what the child inherits. The DSN points at a closed local port and the
+# PostgreSQL URL at nothing, so no real credentials or network are involved.
+_FORK_CHECK = """
+import gc, os, socket, sqlite3, sys, threading, traceback
+
+import app.main  # noqa: F401
+import sentry_sdk
+from app.database import engine
+
+check_queries = sys.argv[1] == "query"
+assert sentry_sdk.get_client().is_active(), "Sentry should be on"
+assert [t.name for t in threading.enumerate()] == ["MainThread"], threading.enumerate()
+objs = gc.get_objects()
+assert not any(isinstance(o, sqlite3.Connection) for o in objs)
+assert not any(isinstance(o, socket.socket) for o in objs)
+assert engine.pool.checkedin() == 0 and engine.pool.checkedout() == 0
+parent_pool = engine.pool
+
+pid = os.fork()
+if pid == 0:
+    try:
+        from app.core import gunicorn_conf
+
+        gunicorn_conf.pre_fork(None, None)
+        gunicorn_conf.post_fork(None, None)
+        assert engine.pool is not parent_pool, "child must get its own pool"
+        assert engine.pool.checkedin() == 0 and engine.pool.checkedout() == 0
+        if check_queries:
+            with engine.connect() as conn:
+                assert conn.exec_driver_sql("select 1").scalar() == 1
+        sentry_sdk.capture_message("fork check")
+        names = [t.name for t in threading.enumerate()]
+        assert "sentry-sdk.BackgroundWorker" in names, names
+        os._exit(0)
+    except BaseException:
+        traceback.print_exc()
+        os._exit(1)
+
+_, status = os.waitpid(pid, 0)
+assert os.waitstatus_to_exitcode(status) == 0, "child checks failed"
+assert engine.pool is parent_pool, "the child must not change the parent's pool"
+assert engine.pool.checkedin() == 0 and engine.pool.checkedout() == 0
+if check_queries:
+    with engine.connect() as conn:
+        assert conn.exec_driver_sql("select 1").scalar() == 1
+print("ok")
+"""
+
+
+def _run_fork_check(database_url: str, mode: str) -> None:
     import os
     import subprocess
     import sys
 
-    code = (
-        "import gc, socket, sqlite3, threading\n"
-        "import app.main\n"
-        "from app.database import engine\n"
-        "assert engine.pool.checkedin() == 0 and engine.pool.checkedout() == 0\n"
-        "assert [t.name for t in threading.enumerate()] == ['MainThread']\n"
-        "objs = gc.get_objects()\n"
-        "assert not any(isinstance(o, sqlite3.Connection) for o in objs)\n"
-        "assert not any(isinstance(o, socket.socket) for o in objs)\n"
-    )
-    env = {**os.environ, "DATABASE_URL": f"sqlite:///{tmp_path / 'fork.db'}", "SENTRY_DSN": ""}
+    env = {
+        **os.environ,
+        "DATABASE_URL": database_url,
+        "SENTRY_DSN": "https://public@127.0.0.1:9/1",
+    }
     result = subprocess.run(
-        [sys.executable, "-c", code],
+        [sys.executable, "-c", _FORK_CHECK, mode],
         cwd=Path(__file__).resolve().parents[1],
         env=env,
         capture_output=True,
         text=True,
         timeout=120,
     )
-    assert result.returncode == 0, result.stderr
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert result.stdout.strip().endswith("ok")
+
+
+def test_forked_worker_inherits_no_connection_thread_or_socket_on_sqlite(tmp_path):
+    """Production's database (SQLite on the disk), with Sentry on."""
+    _run_fork_check(f"sqlite:///{tmp_path / 'fork.db'}", "query")
+
+
+def test_forked_worker_inherits_no_connection_on_a_postgresql_config():
+    """A PostgreSQL URL with Sentry on: the import and the fork must not
+    connect. Nothing listens at the address, so no query is made."""
+    import pytest
+
+    pytest.importorskip("psycopg")
+    _run_fork_check("postgresql+psycopg://bulletin:unused@127.0.0.1:9/bulletin", "no-query")
