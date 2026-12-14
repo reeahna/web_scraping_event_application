@@ -137,11 +137,15 @@ _PROFESSIONAL_TITLE = _rx(
     r"business owners?|small business working session|money is expensive|"
     # "Holiday Connections: Building Business Relationships."
     r"building business relationships|"
-    # "AAUW Money Smart: Smart Future" (a personal finance series).
-    r"money smart|"
-    # "Job Seekers: Holiday Networking Social", and orthopedic residents' lectures
-    # ("Digit Amputations and Replantation", "Distal Humerus Fractures + Cases").
-    r"^\s*job seekers?(?=\s*:)|replantation|(distal|proximal) (humerus|radius|ulna|femur|tibia)|"
+    # "AAUW Money Smart: Smart Future" (the AAUW's personal finance series for
+    # working women; a campus "Money Smart" budgeting talk for students stays).
+    r"aauw money smart|"
+    # A public library's "Job Seekers: Holiday Networking Social" series for adults
+    # out of work, unless the title names students, interns or graduates. And
+    # orthopedic residents' lectures ("Digit Amputations and Replantation",
+    # "Distal Humerus Fractures + Cases").
+    r"^\s*job seekers?(?=\s*:)(?!.*\b(students?|internships?|interns?|graduates?|grads?|campus|"
+    r"career fair)\b)|replantation|(distal|proximal) (humerus|radius|ulna|femur|tibia)|"
     r"for (executives|people leaders|managers|supervisors)|project management|buying event|"
     r"access mba)\b"
 )
@@ -573,10 +577,9 @@ _INTERNAL_TITLE = _rx(
     # "TWW Teaching Hunker (Session #4)" (writing sessions for instructors).
     r"\bteaching hunker\b|"
     # Employee and researcher programs: "Care Talk - Child care & parenting: ...",
-    # "RCR: The Publication Process" (responsible conduct of research training),
     # "LRDC Cross Talk Series: Internal Award Presentation", "Beyond Compliance:
     # Practical Strategies for Creating Accessible Course Content".
-    r"^\s*care talk\s*-|^\s*rcr\s*:|\binternal award\b|\baccessible course content\b|"
+    r"^\s*care talk\s*-|\binternal award\b|\baccessible course content\b|"
     r"^\s*(communications|finance|steering|planning|membership|budget) committee\s*$|"
     # "Officer Check In - Indianapolis", "MCBGP first-year rotation reports", "Faculty
     # Entrepreneur Connect", "Your Teaching, Your Evidence, Your SoTL Story", "Teaching

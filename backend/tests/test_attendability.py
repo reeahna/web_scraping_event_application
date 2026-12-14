@@ -456,7 +456,6 @@ from tests.extraction_helpers import html_handler, patched_http_fetch
         ("AAUW Money Smart: Smart Future", PROFESSIONAL),
         ("Call for Vendors: Spring Arts & Crafts Fair!", DEADLINE),
         ("Care Talk - Child care & parenting: Navigating co-parenting", INTERNAL),
-        ("RCR: The Publication Process: An Editor’s View", INTERNAL),
         ("2026 LRDC Cross Talk Series: Internal Award Presentation", INTERNAL),
         ("Beyond Compliance: Practical Strategies for Creating Accessible Course Content",
          INTERNAL),
@@ -695,6 +694,14 @@ def test_not_attendable_titles(title, reason):
         "Youth Edition Hip Hop Showcase Afterparty",
         "Self-Care Talk and Tea",
         "RCR Robotics Club Showcase",
+        # Research training graduate students take, and student-facing career and
+        # money events (ChatGPT review of #175).
+        "RCR: The Publication Process: An Editor’s View",
+        "RCR: Evaluating Generative AI for your Research Workflow",
+        "Job Seekers: Internship Fair for Students",
+        "Job Seekers: Networking Night for Recent Graduates",
+        "Money Smart: Budgeting Basics for College Students",
+        "Money Smart Monday: Paying Off Student Loans",
         "Little Gymnasium Open Skate",
         "Youth Clinic Volunteers Holiday Party",
         "Money Smart Week Trivia Night",
