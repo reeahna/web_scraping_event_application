@@ -1,7 +1,7 @@
 """suggestion review: notes, duplicates and the town a suggestion became
 
 Revision ID: 628a79c07ccd
-Revises: d4b8e2f6a1c3
+Revises: d8e2b4f6a1c3
 
 Gives admins a proper review screen for suggestions and bug reports:
 
@@ -15,7 +15,10 @@ Gives admins a proper review screen for suggestions and bug reports:
   every existing row.
 
 Downgrade keeps notes written after the upgrade: before the table is dropped,
-each suggestion's notes (newest first) are written back into admin_notes.
+each suggestion's notes (newest first, separated by blank lines) are written
+back into admin_notes in full. admin_notes is a TEXT column, so nothing is
+shortened however many notes a suggestion has; a downgrade loses only each
+note's author and timestamp.
 """
 
 from collections.abc import Sequence
@@ -24,13 +27,9 @@ import sqlalchemy as sa
 from alembic import op
 
 revision: str = "628a79c07ccd"
-down_revision: str | None = "d4b8e2f6a1c3"
+down_revision: str | None = "d8e2b4f6a1c3"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
-
-# Same limit the app used for the old notes box.
-_NOTES_MAX = 2000
-
 
 def upgrade() -> None:
     with op.batch_alter_table("suggestions") as batch:
@@ -88,7 +87,7 @@ def downgrade() -> None:
     for suggestion_id, bodies in merged.items():
         conn.execute(
             sa.text("UPDATE suggestions SET admin_notes = :notes WHERE id = :id"),
-            {"notes": "\n\n".join(bodies)[:_NOTES_MAX], "id": suggestion_id},
+            {"notes": "\n\n".join(bodies), "id": suggestion_id},
         )
 
     op.drop_index("ix_suggestion_notes_suggestion_id", table_name="suggestion_notes")
