@@ -100,6 +100,15 @@ class Settings(BaseSettings):
     visit_flush_seconds: int = 60
     visit_retention_days: int = 180
 
+    # Process memory. Each process (web, scheduler) logs its resident memory
+    # every `memory_log_seconds` (0 turns the line off). The scheduler restarts
+    # itself when it is idle and over `scheduler_recycle_rss_mb` (0 turns that
+    # off) after at least `scheduler_recycle_min_uptime_seconds`; start.sh
+    # starts it again within seconds and the web server is not touched.
+    memory_log_seconds: int = 3600
+    scheduler_recycle_rss_mb: int = 250
+    scheduler_recycle_min_uptime_seconds: int = 3600
+
     # Restricted browser-assisted recovery (app.services.browser_recovery).
     # Off by default: the restricted Playwright fetch strategy exists but is
     # never invoked unless an administrator turns this on for the deployment.
@@ -214,6 +223,14 @@ class Settings(BaseSettings):
     # override, and every event it labels stays queued for groq_model to
     # verify. Not enabled until the evaluation results are reviewed.
     groq_fallback_model: str | None = None
+    # Category reuse (app.services.ai_label_reuse): give a waiting event the
+    # category that genuine main-model labels already agree on for the very
+    # same words in the same town and source, instead of asking the model
+    # again. "off" (default) runs none of it; "shadow" only records what it
+    # would have done (every event is still sent to the model and no event is
+    # changed), so its agreement with the model can be measured; "on" applies
+    # it. Category only: a reused label never hides or shows an event.
+    ai_label_reuse_mode: str = "off"
 
     # Asynchronous geocoding (app.services.geocoding). Disabled by default: the
     # application is fully functional without it and no live third-party

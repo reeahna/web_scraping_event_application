@@ -27,6 +27,7 @@ automated code path reaches the network.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import time
@@ -208,6 +209,45 @@ def _event_payload(
             entry["description"] = description
         payload.append(entry)
     return payload
+
+
+# Bumped if the content digest's format changes, so old digests stop matching.
+CONTENT_DIGEST_VERSION = 1
+
+
+def content_digest(
+    *,
+    title: str | None,
+    description: str | None,
+    source_category: str | None,
+    venue: str | None,
+    description_chars: int = _MAX_DESCRIPTION_CHARS,
+) -> str:
+    """Digest of exactly what the model reads about one event: its entry in
+    _event_payload (same whitespace collapsing, truncation and ellipsis) with
+    the event id left out, so identical events give the same digest. The
+    description limit and the format version are part of the digest, so a
+    different AI_DESCRIPTION_CHARS can never make two digests match by
+    mistake. Used by category reuse (app.services.ai_label_reuse)."""
+    entry = _event_payload(
+        [
+            EventToClassify(
+                id=0,
+                title=title or "",
+                description=description,
+                source_category=source_category,
+                venue=venue,
+            )
+        ],
+        description_chars=description_chars,
+    )[0]
+    entry.pop("id")
+    raw = json.dumps(
+        {"v": CONTENT_DIGEST_VERSION, "chars": description_chars, "p": entry},
+        ensure_ascii=False,
+        sort_keys=True,
+    )
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
 def build_instructions(categories: list[CategoryOption]) -> str:
