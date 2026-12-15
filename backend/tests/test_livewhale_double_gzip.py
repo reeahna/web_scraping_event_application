@@ -223,3 +223,45 @@ async def test_complete_walk_counts_an_unlisted_upcoming_event_as_missing(
     run = db_session.get(ExtractionRun, result.run_id)
     assert not any("unread_page" in w for w in _warnings(result))
     assert run.events_missing == 1
+
+
+def _page_three_handler(page_three):
+    def handler(request: httpx.Request) -> httpx.Response:
+        if "/live/json/events" not in str(request.url):
+            return httpx.Response(404)
+        number = int(request.url.params.get("page", "1"))
+        return page_three() if number == 3 else _json(_page(number))
+
+    return handler
+
+
+@pytest.mark.asyncio
+async def test_empty_last_advertised_page_without_meta_keeps_its_events(
+    db_session, clemson_source, make_event
+):
+    from datetime import date, time
+
+    from app.models.extraction_run import ExtractionRun
+
+    later = make_event(
+        clemson_source.city, website=clemson_source, title="Clemson talk 3-1",
+        external_source_id="30031", start_date=date(2027, 1, 13), start_time=time(11),
+        canonical_url="https://events.clemson.edu/event/30031-talk",
+    )
+    db_session.commit()
+    with patched_http_fetch(_page_three_handler(lambda: _json({"data": []}))):
+        result = await run_extraction(db_session, clemson_source, triggered_by_user_id=None)
+
+    assert "pagination_stopped_at_unread_page:3:no_records_of_3_pages" in _warnings(result)
+    run = db_session.get(ExtractionRun, result.run_id)
+    assert not run.events_missing
+    db_session.refresh(later)
+    assert not later.is_cancelled and later.start_date == date(2027, 1, 13)
+
+
+@pytest.mark.asyncio
+async def test_page_that_says_the_listing_shrank_is_the_end(db_session, clemson_source):
+    shrunk = {**_page(3), "data": [], "meta": {**_page(3)["meta"], "total_pages": 2}}
+    with patched_http_fetch(_page_three_handler(lambda: _json(shrunk))):
+        result = await run_extraction(db_session, clemson_source, triggered_by_user_id=None)
+    assert not any("unread_page" in w for w in _warnings(result))

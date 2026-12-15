@@ -663,13 +663,20 @@ def _unread_page_reason(
     response: FetchResponse,
     page_number: int,
     *,
-    expected_pages: int | None,
+    stated_here: int | None,
+    stated_before: int | None,
     json_feed: bool,
 ) -> str | None:
     """Why a later page of a JSON feed that gave no records was not the
-    listing's end, or None when it was. `expected_pages` is the largest page
-    count the walk's pages have stated so far; `json_feed` says the first page
-    was JSON. Names only the kind of problem, never page content."""
+    listing's end, or None when it was. `stated_here` is the page count this
+    page states; `stated_before` the largest count earlier pages stated;
+    `json_feed` says the first page was JSON. Names only the kind of problem,
+    never page content.
+
+    A page within the stated count should have records, so an empty one is
+    not the end. The page's own count is the newest word on the listing's
+    length: when it says the listing now ends before this page, the empty page
+    is the end. Without any stated count, an empty page is the end."""
     if not (json_feed or _is_json(response)):
         return None
     body = response.body or b""
@@ -681,8 +688,9 @@ def _unread_page_reason(
         if body.startswith(b"\x1f\x8b"):
             return "still_gzip"
         return "invalid_json"
-    if expected_pages is not None and expected_pages > page_number:
-        return f"no_records_of_{expected_pages}_pages"
+    expected = stated_here if stated_here is not None else stated_before
+    if expected is not None and expected >= page_number:
+        return f"no_records_of_{expected}_pages"
     return None
 
 
@@ -751,12 +759,14 @@ async def _fetch_legacy_pages(
             break
         response_hash_by_page[response.final_url] = response.body_hash
         last_ok_response = response
+        # The largest page count earlier pages stated: a later page that
+        # drops its own page count is still held to it.
+        pages_stated_before = expected_pages
+        stated_here: int | None = None
         if config.pagination.strategy == "query_param":
-            # The largest page count any page so far has stated: a later
-            # page that drops its own page count is still held to it.
-            stated = stated_total_pages(response)
-            if stated is not None:
-                expected_pages = max(expected_pages or 0, stated)
+            stated_here = stated_total_pages(response)
+            if stated_here is not None:
+                expected_pages = max(expected_pages or 0, stated_here)
         page_candidates = pattern.extract(response, config)
         page_records = {c.raw_record_hash for c in page_candidates if c.raw_record_hash}
         repeated_records += len(page_records & records_on_earlier_pages)
@@ -778,7 +788,8 @@ async def _fetch_legacy_pages(
             if page_index > 0:
                 reason = _unread_page_reason(
                     response, page_index + 1,
-                    expected_pages=expected_pages,
+                    stated_here=stated_here,
+                    stated_before=pages_stated_before,
                     json_feed=_is_json(first_response),
                 )
                 if reason is not None:
