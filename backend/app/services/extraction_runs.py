@@ -655,23 +655,34 @@ def listing_incomplete(warnings) -> bool:
     )
 
 
-def _unread_page_reason(response: FetchResponse, page_number: int) -> str | None:
-    """Why a later JSON page that gave no records was not the listing's end,
-    or None when it was. Names only the kind of problem, never page content."""
-    if "json" not in (response.content_type or "").lower():
+def _is_json(response: FetchResponse | None) -> bool:
+    return response is not None and "json" in (response.content_type or "").lower()
+
+
+def _unread_page_reason(
+    response: FetchResponse,
+    page_number: int,
+    *,
+    expected_pages: int | None,
+    json_feed: bool,
+) -> str | None:
+    """Why a later page of a JSON feed that gave no records was not the
+    listing's end, or None when it was. `expected_pages` is the largest page
+    count the walk's pages have stated so far; `json_feed` says the first page
+    was JSON. Names only the kind of problem, never page content."""
+    if not (json_feed or _is_json(response)):
         return None
     body = response.body or b""
+    if not body.strip():
+        return "empty_body"
     try:
         json.loads(response.text)
     except ValueError:
         if body.startswith(b"\x1f\x8b"):
             return "still_gzip"
-        if not body:
-            return "empty_body"
         return "invalid_json"
-    total = stated_total_pages(response)
-    if total is not None and total > page_number:
-        return f"no_records_of_{total}_pages"
+    if expected_pages is not None and expected_pages > page_number:
+        return f"no_records_of_{expected_pages}_pages"
     return None
 
 
@@ -716,6 +727,7 @@ async def _fetch_legacy_pages(
     max_events_reached = False
     records_on_earlier_pages: set[str] = set()
     repeated_records = 0
+    expected_pages: int | None = None
     while current_request is not None:
         response = await fetch.fetch(current_request, config.fetch)
         if first_response is None:
@@ -732,9 +744,19 @@ async def _fetch_legacy_pages(
             break
         if not content_type_allowed(response.content_type, config.fetch):
             warnings.append(f"unexpected_content_type:{response.content_type}")
+            if page_index > 0 and config.pagination.strategy == "query_param":
+                # A later page that is an error or HTML page is not the end
+                # of the listing.
+                warnings.append(f"{UNREAD_PAGE_WARNING}:{page_index + 1}:unexpected_content_type")
             break
         response_hash_by_page[response.final_url] = response.body_hash
         last_ok_response = response
+        if config.pagination.strategy == "query_param":
+            # The largest page count any page so far has stated: a later
+            # page that drops its own page count is still held to it.
+            stated = stated_total_pages(response)
+            if stated is not None:
+                expected_pages = max(expected_pages or 0, stated)
         page_candidates = pattern.extract(response, config)
         page_records = {c.raw_record_hash for c in page_candidates if c.raw_record_hash}
         repeated_records += len(page_records & records_on_earlier_pages)
@@ -754,7 +776,11 @@ async def _fetch_legacy_pages(
         # only spends requests (IU's feed answered pages 16 to 25 empty).
         if config.pagination.strategy == "query_param" and not page_candidates:
             if page_index > 0:
-                reason = _unread_page_reason(response, page_index + 1)
+                reason = _unread_page_reason(
+                    response, page_index + 1,
+                    expected_pages=expected_pages,
+                    json_feed=_is_json(first_response),
+                )
                 if reason is not None:
                     warnings.append(f"{UNREAD_PAGE_WARNING}:{page_index + 1}:{reason}")
             break

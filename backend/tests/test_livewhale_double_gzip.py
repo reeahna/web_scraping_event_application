@@ -111,15 +111,20 @@ def test_zero_event_record_says_where_json_stopped_parsing():
 # --- A later page that gives no records (Clemson, Dec 15) ---
 
 
-async def _run_with_page_two(db_session, website, page_two):
+def _json(body, **kwargs):
+    return httpx.Response(200, json=body, headers={"content-type": "application/json"}, **kwargs)
+
+
+async def _run_with_page_two(db_session, website, page_two, *, pages=None):
+    pages = pages or _page
+
     def handler(request: httpx.Request) -> httpx.Response:
         if "/live/json/events" not in str(request.url):
             return httpx.Response(404)
         number = int(request.url.params.get("page", "1"))
         if number == 2:
             return page_two()
-        return httpx.Response(200, json=_page(number),
-                              headers={"content-type": "application/json"})
+        return _json(pages(number))
 
     with patched_http_fetch(handler):
         return await run_extraction(db_session, website, triggered_by_user_id=None)
@@ -129,35 +134,92 @@ def _warnings(result):
     return [str(w) for w in (result.warnings or [])]
 
 
+UNREADABLE_PAGE_TWO = {
+    "invalid_json": lambda: httpx.Response(
+        200, content=b"\x00\x01 not json", headers={"content-type": "application/json"}
+    ),
+    "still_gzip": lambda: httpx.Response(
+        # Compressed twice with no Content-Encoding: the fetch removes one
+        # extra layer, so one is still left.
+        200, content=gzip.compress(gzip.compress(b'{"data": []}')),
+        headers={"content-type": "application/json"},
+    ),
+    "empty_body": lambda: httpx.Response(
+        200, content=b"", headers={"content-type": "application/json"}
+    ),
+    # An HTML error page: whether or not the configured types allow HTML, the
+    # walk must not end as if the listing were complete.
+    "html": lambda: httpx.Response(
+        200, text="<html><body>Service unavailable</body></html>",
+        headers={"content-type": "text/html"},
+    ),
+    # Valid JSON without records or a page count, after page 1 said 3 pages.
+    "no_records_of_3_pages": lambda: _json({"data": []}),
+}
+
+
 @pytest.mark.asyncio
-async def test_unreadable_later_page_marks_the_listing_incomplete(db_session, clemson_source):
+@pytest.mark.parametrize("kind", sorted(UNREADABLE_PAGE_TWO))
+async def test_unreadable_later_page_keeps_unseen_events(
+    db_session, clemson_source, make_event, kind
+):
+    from datetime import date, time
+
+    from app.models.extraction_run import ExtractionRun
     from app.services.extraction_runs import listing_incomplete
 
-    result = await _run_with_page_two(
-        db_session, clemson_source,
-        lambda: httpx.Response(200, content=b"\x00\x01 not json",
-                               headers={"content-type": "application/json"}),
+    # An upcoming event listed on page 3, stored by an earlier import.
+    later = make_event(
+        clemson_source.city, website=clemson_source, title="Clemson talk 3-0",
+        external_source_id="30030", start_date=date(2027, 1, 13), start_time=time(10),
+        canonical_url="https://events.clemson.edu/event/30030-talk",
     )
+    db_session.commit()
+
+    result = await _run_with_page_two(db_session, clemson_source, UNREADABLE_PAGE_TWO[kind])
+
+    warnings = _warnings(result)
     assert result.status == "success"
-    assert "pagination_stopped_at_unread_page:2:invalid_json" in _warnings(result)
+    assert any(w.startswith("pagination_stopped_at_unread_page:2:") for w in warnings)
+    if kind != "html":
+        assert f"pagination_stopped_at_unread_page:2:{kind}" in warnings
     assert listing_incomplete(result.warnings)
+    run = db_session.get(ExtractionRun, result.run_id)
+    assert not run.events_missing
+    db_session.refresh(later)
+    assert later.title == "Clemson talk 3-0"
+    assert not later.is_cancelled
+    assert (later.start_date, later.start_time) == (date(2027, 1, 13), time(10))
 
 
 @pytest.mark.asyncio
-async def test_empty_page_before_the_stated_last_page_is_reported(db_session, clemson_source):
-    empty = {**_page(2), "data": []}
-    result = await _run_with_page_two(
-        db_session, clemson_source,
-        lambda: httpx.Response(200, json=empty, headers={"content-type": "application/json"}),
-    )
-    assert "pagination_stopped_at_unread_page:2:no_records_of_3_pages" in _warnings(result)
+async def test_empty_page_without_any_stated_page_count_is_the_end(db_session, clemson_source):
+    def no_meta(number):
+        return {"data": _page(number)["data"]}
 
-
-@pytest.mark.asyncio
-async def test_empty_last_page_without_a_page_count_is_the_end(db_session, clemson_source):
     result = await _run_with_page_two(
-        db_session, clemson_source,
-        lambda: httpx.Response(200, json={"data": []},
-                               headers={"content-type": "application/json"}),
+        db_session, clemson_source, lambda: _json({"data": []}), pages=no_meta
     )
     assert not any("unread_page" in w for w in _warnings(result))
+
+
+@pytest.mark.asyncio
+async def test_complete_walk_counts_an_unlisted_upcoming_event_as_missing(
+    db_session, clemson_source, make_event
+):
+    """Control for the test above: a walk that reaches the end does count an
+    upcoming event the feed no longer lists."""
+    from datetime import date, time
+
+    from app.models.extraction_run import ExtractionRun
+
+    make_event(
+        clemson_source.city, website=clemson_source, title="Clemson talk 9-0",
+        external_source_id="30090", start_date=date(2027, 1, 19), start_time=time(10),
+        canonical_url="https://events.clemson.edu/event/30090-talk",
+    )
+    db_session.commit()
+    result = await _run_with_page_two(db_session, clemson_source, lambda: _json(_page(2)))
+    run = db_session.get(ExtractionRun, result.run_id)
+    assert not any("unread_page" in w for w in _warnings(result))
+    assert run.events_missing == 1
