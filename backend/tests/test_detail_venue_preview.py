@@ -18,6 +18,7 @@ from app.extraction.locations import is_online_only_location
 from app.models.event import Event
 from app.models.extraction_run import ExtractionRun
 from app.schemas.extraction import SiteConfiguration
+from app.services.attendability import VIRTUAL, hide_unattendable_events
 from tests.extraction_helpers import patched_http_fetch
 from tests.test_meeting_link_locations import SECRETS, ZOOM_WITH_PASSCODE, _normalized
 
@@ -54,6 +55,11 @@ def test_an_online_venue_with_a_joining_note_is_online_only(value):
         "Online Learning Center",
         "Nesbitt Hall rm 340 and online via Zoom",
         "Online: Zoom In-Person: Geary Auditorium A New College Building",
+        # A place in the note makes it a hybrid venue, even with joining words.
+        "Online - Kirk Hall, registration required",
+        "Online - Main Library, email for link",
+        "Virtual: Room 12, link emailed to registrants",
+        "Zoom (link by email) or Ballantine Hall 013",
     ],
 )
 def test_a_venue_that_names_a_place_is_kept(value):
@@ -209,7 +215,85 @@ async def test_the_run_page_shows_the_venue_table(
     text = page.text
     assert "Venues from event pages" in text
     assert "Health Science Building HSB 3W02" in text
-    assert "hidden (virtual)" in text
+    assert "left out (virtual)" in text
+    assert "Import filters" in text
     assert "meeting link or passcode removed" in text
     for secret in SECRETS:
         assert secret not in text
+
+
+HYBRID_WITH_JOIN_WORDS = "Online - Kirk Hall, registration required"
+
+
+def test_the_sweep_keeps_hybrid_venues_with_joining_words_and_hides_online_notes(
+    db_session, make_city, make_event
+):
+    city = make_city()
+    hybrid = make_event(city, title="Forum", venue=HYBRID_WITH_JOIN_WORDS)
+    library = make_event(
+        city,
+        title="Book Talk",
+        canonical_url="https://x/2",
+        venue="Online - Main Library, email for link",
+    )
+    online = make_event(
+        city,
+        title="Leading Across Differences",
+        canonical_url="https://x/3",
+        venue="Virtual workshop - see reminder email for link",
+    )
+    found = {
+        event.title: reason for event, reason in hide_unattendable_events(db_session, apply=True)
+    }
+    assert found == {"Leading Across Differences": VIRTUAL}
+    for event in (hybrid, library, online):
+        db_session.refresh(event)
+    assert (hybrid.is_active, library.is_active, online.is_active) == (True, True, False)
+    assert hybrid.venue == HYBRID_WITH_JOIN_WORDS
+
+
+@pytest.mark.asyncio
+async def test_an_import_keeps_a_hybrid_venue_with_joining_words(
+    db_session, make_city, make_website, monkeypatch
+):
+    from app.services.extraction_runs import run_extraction
+
+    monkeypatch.setitem(LOCATIONS, "1", HYBRID_WITH_JOIN_WORDS)
+    city = make_city(name="Philadelphia", slug="philadelphia", timezone="America/New_York")
+    website = make_website(
+        city,
+        name="Campus Calendar",
+        base_url="https://calendar.example.edu",
+        is_active=True,
+        approved_pattern=_config(25).model_dump(mode="json"),
+    )
+    website.onboarding_status = "active"
+    db_session.commit()
+    with patched_http_fetch(_handler):
+        await run_extraction(db_session, website, triggered_by_user_id=None)
+
+    stored = {e.title: e for e in db_session.query(Event).all()}
+    assert stored["Heart Saver Class"].venue == HYBRID_WITH_JOIN_WORDS
+    assert stored["Heart Saver Class"].is_active
+    # The online workshop with a joining note is left out of the site.
+    assert "Leading Across Differences" not in stored
+
+
+def test_preview_rows_name_the_import_filter_that_leaves_an_event_out(
+    db_session, make_city, make_website
+):
+    from dataclasses import replace
+
+    from app.services.extraction_runs import _import_filter_reason
+
+    city = make_city(name="Philadelphia", slug="philadelphia", timezone="America/New_York")
+    website = make_website(city, name="Campus Calendar", base_url="https://calendar.example.edu")
+    reason = _import_filter_reason(_config(25), website)
+
+    kept = _normalized("Health Science Building HSB 3W02")
+    assert reason(kept) is None
+    excluded = replace(
+        kept, transformation_history=(*kept.transformation_history, "geographic:excluded")
+    )
+    assert reason(excluded) == "geographic filter"
+    assert reason(_normalized("Virtual workshop - see reminder email for link")) == VIRTUAL

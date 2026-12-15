@@ -121,16 +121,18 @@ Every stored event date and time is the event's **local wall clock**, and
   that event, and records `venue:online_location` in the history, which the
   attendability filter reads as an online-only event (excluded like one whose
   venue says "Online"). This includes a kind of session ("Virtual workshop",
-  "Online class") and an online venue followed by a note on how to join that
-  names a link, email or registration and holds no digits ("Virtual workshop -
-  see reminder email for link", "Online (link sent after you register)"). A
-  value that also names a place ("Kirk Hall and Online", "Online - Room 220") is
+  "Online class") and an online venue followed by a note on how to join, when
+  every word of the note is joining wording and it names a link, email or
+  registration ("Virtual workshop - see reminder email for link", "Online (link
+  sent after you register)"). A value that also names a place ("Kirk Hall and
+  Online", "Online - Room 220", "Online - Kirk Hall, registration required") is
   kept.
 - **Venues from event pages on a preview**: a preview stores, in its run's
   `quality["detail_venues"]`, one row per event whose detail page it opened (at
   most 50): the venue and address after normalization, whether a venue was saved, it was
-  online or nothing was found, whether meeting details were removed, and whether the
-  import would hide the event. The run page shows them as "Venues from event
+  online or nothing was found, whether meeting details were removed, and which
+  import filter (geographic, home town or attendability) would leave the event
+  out. Duplicates and updates to stored events are decided only by an import. The run page shows them as "Venues from event
   pages". The page's raw location text is never stored.
 - **Meeting links and passcodes** (`without_meeting_details` in
   `app/extraction/locations.py`): a Zoom, Teams, Google Meet or Webex link, a

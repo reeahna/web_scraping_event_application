@@ -52,13 +52,29 @@ _ONLINE_ONLY_RE = re.compile(
 
 # An online venue followed by a note on how to join, and no place: "Virtual
 # workshop - see reminder email for link", "Online (link sent after you
-# register)". The note must name a link, email or registration and hold no
-# digits, so "Online - Room 220" or "Zoom and Kirk Hall" stay as they are.
+# register)". Every word of the note must be joining-instruction wording, and
+# it must name a link, email or registration, so any place in the note keeps
+# the location as it is: "Online - Kirk Hall, registration required" and
+# "Online - Main Library, email for link" are hybrid venues, not online ones.
 _JOIN_NOTE_SPLIT_RE = re.compile(r"\s+[-\u2013\u2014]\s+|\s*[:;,(]\s*")
-_JOIN_NOTE_RE = re.compile(
+_JOIN_NOTE_KEY_RE = re.compile(
     r"\b(links?|e-?mails?|emailed|register(ed|ing)?|registration|rsvp|invite|invitation|"
-    r"instructions|details|login|log-in|sign[- ]?up)\b",
+    r"instructions|details|login|sign[- ]?up)\b",
     re.IGNORECASE,
+)
+_JOIN_NOTE_WORDS = frozenset(
+    {
+        "link", "links", "email", "emails", "e-mail", "e-mails", "emailed", "register",
+        "registered", "registering", "registration", "registrants", "rsvp", "invite",
+        "invitation", "instructions", "details", "login", "log-in", "sign-up", "signup",
+        "sign", "up", "see", "check", "your", "you", "the", "a", "an", "for", "to", "in",
+        "on", "of", "upon", "after", "before", "once", "with", "by", "will", "be", "is",
+        "are", "sent", "provided", "shared", "given", "available", "required", "needed",
+        "please", "reminder", "confirmation", "calendar", "event", "meeting", "session",
+        "workshop", "zoom", "teams", "webex", "google", "meet", "access", "join", "joining",
+        "info", "information", "more", "and", "or", "who", "those", "attendees",
+        "participants", "receive", "get", "request", "requested",
+    }
 )
 
 
@@ -67,12 +83,10 @@ def _online_with_join_note(text: str) -> bool:
     if len(parts) != 2:
         return False
     head, note = parts[0].strip(), parts[1].strip(" )")
-    return (
-        bool(head)
-        and bool(_ONLINE_ONLY_RE.match(head))
-        and bool(_JOIN_NOTE_RE.search(note))
-        and not re.search(r"\d", note)
-    )
+    if not head or not _ONLINE_ONLY_RE.match(head) or not _JOIN_NOTE_KEY_RE.search(note):
+        return False
+    words = re.findall(r"[^\s.,;:!()\[\]/&+]+", note.casefold())
+    return bool(words) and all(word in _JOIN_NOTE_WORDS for word in words)
 
 
 def is_placeholder_venue(value: Any) -> bool:

@@ -155,8 +155,9 @@ def detail_page_venue_rows(
     hidden_reason: Callable[[EventCandidate], str | None] | None = None,
 ) -> list[dict[str, Any]]:
     """One row per event whose detail page this run opened (or tried to): the
-    venue and address it ended with, what kind of location that is, and
-    whether the import would hide the event and why."""
+    venue and address it ended with, what kind of location that is, and which
+    import filter, if any, would leave the event out (`hidden_reason`, the
+    caller's decision)."""
     from app.extraction.normalize import MEETING_DETAILS_MARKER, ONLINE_LOCATION_MARKER
 
     if config.max_detail_fetches <= 0 or not has_detail_field_selectors(config):
