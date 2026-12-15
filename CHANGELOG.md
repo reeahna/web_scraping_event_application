@@ -72,6 +72,8 @@ lines. Lines may use `**bold**`, `` `code` `` and `[links](https://...)`.
 
 ## [Unreleased]
 
+## [1.15.0] - 2026-12-15
+
 ### For everyone
 - You can suggest a new town without signing in, and add a link to where its events are listed. Bug reports can now include the page or event where it happened and what you expected instead. If you're signed in, you'll see the team's response next to the status of anything you've sent. (#178)
 
