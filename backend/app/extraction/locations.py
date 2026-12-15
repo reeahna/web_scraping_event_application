@@ -29,18 +29,64 @@ _PLACEHOLDER_RE = re.compile(
 
 _MAX_VENUE_LENGTH = 200
 
+# The kind of session an online venue may name: "Virtual workshop",
+# "Online class".
+_SESSION_KIND = (
+    r" (workshops?|sessions?|meetings?|class(es)?|programs?|seminars?|lectures?|"
+    r"presentations?|trainings?|webinars?|events?|gatherings?|talks?|tours?)"
+)
+
 # A venue or address that names an online platform or stream and no place:
-# "Online", "Zoom", "Livestream", "Via Live Webcast". It is not a physical
+# "Online", "Zoom", "Livestream", "Via Live Webcast", "Virtual workshop". It is not a physical
 # venue. A value that also names a place ("Kirk Hall and Online") is a hybrid
 # event's and does not match.
 _ONLINE_ONLY_RE = re.compile(
-    r"^\s*\(?\s*(via\s+)?(online( event| only)?|virtual( event| only)?|zoom( meeting)?|"
+    r"^\s*\(?\s*(via\s+)?((online|virtual)( event| only|" + _SESSION_KIND + r")?|zoom( meeting)?|"
     r"microsoft teams|teams|webex|google meet|livestream|web(inar)?|internet|tbd online|"
     r"to be announced online|(live\s+)?web\s*cast|live[- ]?stream(ed)?|"
     # NYC Parks lists its online meetings at "Virtual/Online Events".
     r"(virtual\s*/\s*online|online\s*/\s*virtual)( events?| workshops?)?)\s*\)?\s*\.?\s*$",
     re.IGNORECASE,
 )
+
+
+# An online venue followed by a note on how to join, and no place: "Virtual
+# workshop - see reminder email for link", "Online (link sent after you
+# register)". Every word of the note must be joining-instruction wording, and
+# it must name a link, email or registration, so any place in the note keeps
+# the location as it is: "Online - Kirk Hall, registration required" and
+# "Online - Main Library, email for link" are hybrid venues, not online ones.
+_JOIN_NOTE_SPLIT_RE = re.compile(r"\s+[-\u2013\u2014]\s+|\s*[:;,(]\s*")
+_JOIN_NOTE_KEY_RE = re.compile(
+    r"\b(links?|e-?mails?|emailed|register(ed|ing)?|registration|rsvp|invite|invitation|"
+    r"instructions|details|login|sign[- ]?up)\b",
+    re.IGNORECASE,
+)
+_JOIN_NOTE_WORDS = frozenset(
+    {
+        "link", "links", "email", "emails", "e-mail", "e-mails", "emailed", "register",
+        "registered", "registering", "registration", "registrants", "rsvp", "invite",
+        "invitation", "instructions", "details", "login", "log-in", "sign-up", "signup",
+        "sign", "up", "see", "check", "your", "you", "the", "a", "an", "for", "to", "in",
+        "on", "of", "upon", "after", "before", "once", "with", "by", "will", "be", "is",
+        "are", "sent", "provided", "shared", "given", "available", "required", "needed",
+        "please", "reminder", "confirmation", "calendar", "event", "meeting", "session",
+        "workshop", "zoom", "teams", "webex", "google", "meet", "access", "join", "joining",
+        "info", "information", "more", "and", "or", "who", "those", "attendees",
+        "participants", "receive", "get", "request", "requested",
+    }
+)
+
+
+def _online_with_join_note(text: str) -> bool:
+    parts = _JOIN_NOTE_SPLIT_RE.split(text, maxsplit=1)
+    if len(parts) != 2:
+        return False
+    head, note = parts[0].strip(), parts[1].strip(" )")
+    if not head or not _ONLINE_ONLY_RE.match(head) or not _JOIN_NOTE_KEY_RE.search(note):
+        return False
+    words = re.findall(r"[^\s.,;:!()\[\]/&+]+", note.casefold())
+    return bool(words) and all(word in _JOIN_NOTE_WORDS for word in words)
 
 
 def is_placeholder_venue(value: Any) -> bool:
@@ -119,7 +165,7 @@ def without_meeting_details(value: Any) -> tuple[Any, bool]:
     text = re.sub(r"\(\s*\)|\[\s*\]", " ", text)
     text = re.sub(r"\s+", " ", text).strip()
     text = _trim_online_words(text)
-    if not text or _ONLINE_ONLY_RE.match(text):
+    if not text or _ONLINE_ONLY_RE.match(text) or _online_with_join_note(text):
         return None, True
     return text, True
 
@@ -132,7 +178,7 @@ def is_online_only_location(value: Any) -> bool:
     text = strip_to_text(value)
     if not text:
         return False
-    if _ONLINE_ONLY_RE.match(text):
+    if _ONLINE_ONLY_RE.match(text) or _online_with_join_note(text):
         return True
     if has_meeting_details(value):
         cleaned, _ = without_meeting_details(value)

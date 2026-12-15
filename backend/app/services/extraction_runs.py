@@ -50,6 +50,7 @@ from app.extraction.browser import (
 from app.extraction.dedup import dedupe_within_run
 from app.extraction.detail_pages import (
     DETAIL_SELECTORS_DISABLED_WARNING,
+    detail_page_venue_rows,
     enrich_with_detail_pages,
     has_detail_field_selectors,
 )
@@ -299,6 +300,28 @@ def _left_out_of_town(
         return home_town and candidate_outside_home_town(candidate, website.city)
 
     return excluded
+
+
+def _import_filter_reason(
+    config: SiteConfiguration, website: Website
+) -> Callable[[EventCandidate], str | None]:
+    """Which of the import's filters would leave a valid event out, in the
+    order run_extraction applies them: the geographic filter, the home-town
+    check, then attendability. None when all three keep it. Duplicates and
+    updates to stored events are decided only by an import."""
+    home_town = _home_town_filter_applies(config)
+    attendability = get_settings().attendability_filter_enabled
+
+    def reason(candidate: EventCandidate) -> str | None:
+        if geo_should_drop(candidate):
+            return "geographic filter"
+        if home_town and candidate_outside_home_town(candidate, website.city):
+            return "outside home town"
+        if attendability:
+            return candidate_not_attendable_reason(candidate)
+        return None
+
+    return reason
 
 
 def _fallback_timezone(website: Website) -> str | None:
@@ -1344,7 +1367,12 @@ async def preview_extraction_detailed(
         pattern_name=config.pattern_name,
         run_type="preview",
         status=status,
-        quality=quality.as_dict(),
+        quality={
+            **quality.as_dict(),
+            "detail_venues": detail_page_venue_rows(
+                outcome.outcomes, config, hidden_reason=_import_filter_reason(config, website)
+            ),
+        },
         source_url=config.api_endpoint or config.listing_url or "",
         final_url=outcome.last_response.final_url if outcome.last_response else None,
         events_found=len(outcome.outcomes),
