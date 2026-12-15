@@ -9,6 +9,10 @@ dependencies = [
     # advisories (pip-audit); FastAPI alone would allow older ones.
     "starlette>=1.3.1",
     "uvicorn[standard]>=0.32.0",
+    # Production runs the app as one uvicorn worker under a gunicorn master
+    # (start.sh), so the worker can restart for memory without dropping requests.
+    "gunicorn>=23.0",
+    "uvicorn-worker>=0.3",
     "sqlalchemy>=2.0.36",
     "alembic>=1.14.0",
     "pydantic>=2.9.0",
