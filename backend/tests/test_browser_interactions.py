@@ -575,6 +575,45 @@ def test_admin_reviews_a_suggestion(open_page, site, db_session):
     expect(page.locator("body")).to_contain_text("Also asked by 1 other")
 
 
+def test_visitor_suggests_a_town_and_reads_the_reply(open_page, site, db_session):
+    from app.models.suggestion import Suggestion
+
+    # Signed out: the footer leads to both forms, and a town can be suggested.
+    page = open_page()
+    page.goto("/")
+    expect(page.locator(".site-footer").get_by_role("link", name="Report a bug")).to_have_attribute(
+        "href", "/feedback?kind=bug"
+    )
+    page.locator(".site-footer").get_by_role("link", name="Suggest a town").click()
+    page.locator("#title").fill("Ames")
+    page.locator("#university").fill("Iowa State University")
+    page.locator("#source_url").fill("https://example.com/events")
+    page.get_by_role("button", name="Suggest this town").click()
+    expect(page.locator(".flash")).to_contain_text("adding Ames")
+    row = db_session.query(Suggestion).filter_by(title="Ames").one()
+    assert row.user_id is None and row.source_url == "https://example.com/events"
+
+    # A signed-in member's bug report gets a public response they can read.
+    member = open_page("member")
+    member.goto("/feedback?kind=bug")
+    member.locator("#title").fill("Map stays grey")
+    member.locator("#page_url").fill("/city/ann-arbor")
+    member.locator("#details").fill("The map never loads.")
+    member.locator("#expected").fill("Event pins.")
+    member.get_by_role("button", name="Send bug report").click()
+    expect(member.locator(".flash")).to_contain_text("Thanks for letting us know")
+    bug = db_session.query(Suggestion).filter_by(title="Map stays grey").one()
+
+    admin = open_page("admin")
+    admin.goto(f"/admin/suggestions/{bug.id}")
+    admin.locator("#public-reply").fill("Fixed today. Thank you!")
+    admin.get_by_role("button", name="Save response").click()
+    expect(admin.locator(".flash")).to_contain_text("No email was sent")
+
+    member.goto("/feedback")
+    expect(member.locator(".suggest-reply")).to_contain_text("Fixed today. Thank you!")
+
+
 def test_admin_confirmation_can_be_declined(open_page, site, db_session):
     town = site["town"]
     page = open_page("admin")

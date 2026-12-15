@@ -44,15 +44,26 @@
       {{ field_error("title") }}
     </div>
     <div class="suggest-field">
+      <label for="page_url">Page or event <span class="suggest-optional">(optional)</span></label>
+      <p class="suggest-hint" id="page_url-hint">Paste the link to the page or event where it happened.</p>
+      <input type="text" id="page_url" name="page_url" value="{{ form.page_url }}" maxlength="{{ limits.url }}" inputmode="url"{{ described("page_url", "page_url-hint") }} />
+      {{ field_error("page_url") }}
+    </div>
+    <div class="suggest-field">
       <label for="details">What happened? <span class="suggest-required">(required)</span></label>
-      <p class="suggest-hint" id="details-hint">Tell us what you expected instead. A link to the page and the device or browser you were using help us find it faster.</p>
-      <textarea id="details" name="details" rows="6" maxlength="{{ limits.details }}" required{{ described("details", "details-hint") }}>{{ form.details }}</textarea>
+      <p class="suggest-hint" id="details-hint">The device or browser you were using helps us find it faster.</p>
+      <textarea id="details" name="details" rows="5" maxlength="{{ limits.details }}" required{{ described("details", "details-hint") }}>{{ form.details }}</textarea>
       {{ field_error("details") }}
+    </div>
+    <div class="suggest-field">
+      <label for="expected">What did you expect to happen? <span class="suggest-optional">(optional)</span></label>
+      <textarea id="expected" name="expected" rows="3" maxlength="{{ limits.expected }}"{{ described("expected") }}>{{ form.expected }}</textarea>
+      {{ field_error("expected") }}
     </div>
     {% if not current_user %}
     <div class="suggest-field">
       <label for="contact_email">Your email <span class="suggest-optional">(optional)</span></label>
-      <p class="suggest-hint" id="contact_email-hint">Only if you'd like a reply. We won't add you to any list.</p>
+      <p class="suggest-hint" id="contact_email-hint">Only if you'd like a reply. Without an email we can't follow up with you individually. We won't add you to any list.</p>
       <input type="email" id="contact_email" name="contact_email" value="{{ form.contact_email }}" maxlength="{{ limits.email }}" autocomplete="email"{{ described("contact_email", "contact_email-hint") }} />
       {{ field_error("contact_email") }}
     </div>
@@ -72,7 +83,7 @@
     {% if not current_user %}
     <div class="suggest-field">
       <label for="contact_email">Your email <span class="suggest-optional">(optional)</span></label>
-      <p class="suggest-hint" id="contact_email-hint">Only if you'd like a reply. We won't add you to any list.</p>
+      <p class="suggest-hint" id="contact_email-hint">Only if you'd like a reply. Without an email we can't follow up with you individually. We won't add you to any list.</p>
       <input type="email" id="contact_email" name="contact_email" value="{{ form.contact_email }}" maxlength="{{ limits.email }}" autocomplete="email"{{ described("contact_email", "contact_email-hint") }} />
       {{ field_error("contact_email") }}
     </div>
@@ -92,6 +103,9 @@
         <div class="suggest-item-main">
           <span class="suggest-item-kind">{{ kind_labels.get(s.kind, s.kind) }}</span>
           <span class="suggest-item-title">{{ s.title }}</span>
+          {% if s.public_reply %}
+          <p class="suggest-reply"><span class="suggest-reply-label">Response from the {{ site_name }} team</span>{{ s.public_reply }}</p>
+          {% endif %}
         </div>
         <span class="suggest-status suggest-status-{{ s.status }}">{{ status_label(s.kind, s.status) }}</span>
       </li>

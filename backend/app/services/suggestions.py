@@ -1,10 +1,15 @@
 """Visitor suggestions: new towns (with their university), new features and
 bug reports.
 
-Signed-in visitors suggest towns from /suggest. Anyone, signed in or not, can
-send feature ideas and bug reports from /feedback ("New features / bug fixes");
-admins holding reports.view see
-them in /admin/suggestions and those holding reports.manage change their status.
+Anyone, signed in or not, can suggest a town from /suggest and send feature
+ideas and bug reports from /feedback ("New features / bug fixes"). Messages
+from visitors who are not signed in pass one shared spam guard (a hidden
+honeypot field, a site-wide daily ceiling and, when the visitor's address can
+be trusted, a per-address daily limit). Admins holding reports.view see them in
+/admin/suggestions and those holding reports.manage change their status and
+can write a public reply that a signed-in sender sees beside the status. No
+email is sent for anything here, and nothing creates a town, university or
+source on its own.
 
 Each suggestion has its own admin page (/admin/suggestions/{id}) with
 timestamped internal notes, its status history (read from the audit log),
@@ -13,20 +18,28 @@ duplicates are only ever suggested: nothing here merges, deletes or rejects a
 suggestion on its own.
 """
 
+import hashlib
 import json
 import re
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
+from urllib.parse import urlsplit
 
-from sqlalchemy import func, update
+from sqlalchemy import delete, func, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Session
 
+from app.core.url_safety import UnsafeURLError, validate_public_url
 from app.models.audit_log import AuditLog
 from app.models.base import utcnow
 from app.models.city import City
-from app.models.suggestion import AnonymousFeedbackDay, Suggestion, SuggestionNote
+from app.models.suggestion import (
+    AnonymousAddressDay,
+    AnonymousFeedbackDay,
+    Suggestion,
+    SuggestionNote,
+)
 from app.models.user import User
 from app.services.home_town import state_abbreviation
 from app.services.notifications import build_dedup_fingerprint, notify
@@ -75,16 +88,22 @@ UNIVERSITY_MAX = 200
 DETAILS_MAX = 2000
 NOTES_MAX = 2000
 EMAIL_MAX = 320
+URL_MAX = 500
+EXPECTED_MAX = 2000
+PUBLIC_REPLY_MAX = 2000
 
 # Per person, per rolling day. Counted in the database so it holds across
 # every web worker, unlike the in-process rate limiter.
 DAILY_LIMIT = 10
 # Every message from visitors who are not signed in, together, per UTC day.
 # Claimed atomically in the database (claim_anonymous_slot), so it holds across
-# every worker and concurrent request. There is no per-address limit yet: in
-# production the app sees Render's proxy address rather than the visitor's, so
-# such a limit would be shared by unrelated visitors.
+# every worker and concurrent request.
 ANONYMOUS_DAILY_LIMIT = 50
+# And from any one visitor address, per UTC day. Only applied when the address
+# can be trusted (app.services.client_ip, TRUSTED_PROXY_HOPS); until then the
+# app would see one proxy address for everyone, so the limit is skipped rather
+# than shared by unrelated visitors.
+ANONYMOUS_PER_ADDRESS_DAILY_LIMIT = 5
 
 # Deliberately loose: something@something.something with no spaces. The
 # address is only shown to admins so they can reply; it is never mailed to
@@ -104,6 +123,9 @@ class SuggestionInput:
     university: str = ""
     details: str = ""
     contact_email: str = ""
+    page_url: str = ""
+    expected: str = ""
+    source_url: str = ""
     errors: dict[str, str] = field(default_factory=dict)
 
     @property
@@ -115,6 +137,49 @@ def _clean(value: str | None) -> str:
     return " ".join((value or "").split())
 
 
+def _site_path(value: str, site_url: str | None) -> str | None:
+    """A link to a page on this site, as its path (with any query), or None
+    when it points anywhere else or can't be read. Accepts a bare path
+    ("/city/ames") or a full address on the site's own host. Whichever way it
+    came in, what is returned always starts with exactly one "/" and has no
+    backslash, whitespace or control character, so it can never be read as an
+    address on another host."""
+    value = value.strip()
+    try:
+        if value.startswith("/"):
+            parsed = urlsplit(value)
+            if parsed.scheme or parsed.netloc:
+                return None
+        else:
+            if "://" not in value:
+                value = "https://" + value
+            parsed = urlsplit(value)
+            own = urlsplit(site_url or "")
+            host = (parsed.hostname or "").lower().removeprefix("www.")
+            own_host = (own.hostname or "").lower().removeprefix("www.")
+            if (
+                parsed.scheme.lower() not in ("http", "https")
+                or not own_host
+                or host != own_host
+                or parsed.username
+                or parsed.password
+            ):
+                return None
+            _ = parsed.port  # an invalid port raises ValueError
+    except ValueError:
+        return None
+    path = parsed.path or "/"
+    result = path + (f"?{parsed.query}" if parsed.query else "")
+    if (
+        not result.startswith("/")
+        or result.startswith("//")
+        or "\\" in result
+        or any(ch.isspace() or not ch.isprintable() for ch in result)
+    ):
+        return None
+    return result
+
+
 def parse_suggestion(
     *,
     kind: str,
@@ -123,6 +188,10 @@ def parse_suggestion(
     university: str,
     details: str,
     contact_email: str = "",
+    page_url: str = "",
+    expected: str = "",
+    source_url: str = "",
+    site_url: str | None = None,
 ) -> SuggestionInput:
     kind = kind if kind in SUGGESTION_KINDS else KIND_TOWN
     data = SuggestionInput(
@@ -133,6 +202,9 @@ def parse_suggestion(
         # Keep the person's line breaks in free text; only trim the ends.
         details=(details or "").strip(),
         contact_email=(contact_email or "").strip().lower(),
+        page_url=(page_url or "").strip(),
+        expected=(expected or "").strip(),
+        source_url=(source_url or "").strip(),
     )
     errors = data.errors
     if data.contact_email and (
@@ -144,16 +216,43 @@ def parse_suggestion(
             errors["title"] = "Enter the town or city."
         if not data.university:
             errors["university"] = "Enter the college or university there."
+        data.page_url = data.expected = ""
+        if data.source_url:
+            # Checked like a source address, but never fetched here or later.
+            if "://" not in data.source_url:
+                data.source_url = "https://" + data.source_url
+            try:
+                validate_public_url(data.source_url)
+            except UnsafeURLError:
+                errors["source_url"] = (
+                    "Enter the website's address, like https://example.com/events, "
+                    "or leave it blank."
+                )
+            else:
+                if len(data.source_url) > URL_MAX:
+                    errors["source_url"] = f"Keep this under {URL_MAX} characters."
     elif kind == KIND_BUG:
         data.region = ""
         data.university = ""
+        data.source_url = ""
         if not data.title:
             errors["title"] = "Say in a few words what went wrong."
         if not data.details:
-            errors["details"] = "Tell us what happened and what you expected instead."
+            errors["details"] = "Tell us what happened."
+        if data.page_url:
+            path = _site_path(data.page_url, site_url)
+            if path is None:
+                errors["page_url"] = (
+                    "Paste the address of the page on this site, or leave it blank."
+                )
+            elif len(path) > URL_MAX:
+                errors["page_url"] = f"Keep this under {URL_MAX} characters."
+            else:
+                data.page_url = path
     else:
         data.region = ""
         data.university = ""
+        data.page_url = data.expected = data.source_url = ""
         if not data.title:
             errors["title"] = "Give your idea a short title."
         if not data.details:
@@ -163,6 +262,7 @@ def parse_suggestion(
         ("region", REGION_MAX),
         ("university", UNIVERSITY_MAX),
         ("details", DETAILS_MAX),
+        ("expected", EXPECTED_MAX),
     ):
         if len(getattr(data, name)) > limit and name not in errors:
             errors[name] = f"Keep this under {limit} characters."
@@ -217,20 +317,88 @@ def claim_anonymous_slot(db: Session, *, limit: int | None = None) -> bool:
     return claimed.rowcount == 1
 
 
+def address_key(address: str, day) -> str:
+    """The stored form of a visitor address: a hash with that day's random
+    salt, which is deleted when the day ends."""
+    from app.services.site_visits import daily_salt
+
+    return hashlib.sha256(f"{daily_salt(day)}|anon|{address}".encode()).hexdigest()
+
+
+def claim_address_slot(
+    db: Session, key: str, day, *, limit: int | None = None
+) -> bool:
+    """Take one of the day's slots for one visitor address (`key`, from
+    address_key), or say there are none left. Like claim_anonymous_slot:
+    atomic, inside the caller's transaction, kept only if the caller commits."""
+    limit = ANONYMOUS_PER_ADDRESS_DAILY_LIMIT if limit is None else limit
+    if limit <= 0:
+        return False
+    dialect = db.get_bind().dialect.name
+    if dialect not in ("postgresql", "sqlite"):
+        raise RuntimeError(f"claim_address_slot does not support {dialect}")
+    insert = pg_insert if dialect == "postgresql" else sqlite_insert
+    db.execute(
+        insert(AnonymousAddressDay)
+        .values(day=day, address_hash=key, count=0)
+        .on_conflict_do_nothing(index_elements=["day", "address_hash"])
+    )
+    claimed = db.execute(
+        update(AnonymousAddressDay)
+        .where(
+            AnonymousAddressDay.day == day,
+            AnonymousAddressDay.address_hash == key,
+            AnonymousAddressDay.count < limit,
+        )
+        .values(count=AnonymousAddressDay.count + 1)
+        .execution_options(synchronize_session=False)
+    )
+    return claimed.rowcount == 1
+
+
+def claim_anonymous_submission(db: Session, address: str | None) -> bool:
+    """The shared spam guard for /feedback and /suggest, after the honeypot:
+    one slot under the site-wide daily ceiling and, when the visitor's address
+    is known, one under its own daily limit. Nothing is committed here; if
+    either is refused the caller rolls back, giving back any slot taken."""
+    day = utcnow().date()
+    # Hashed before any write: the salt may be read (or made) in a session of
+    # its own, which must not wait behind this transaction's locks.
+    key = address_key(address, day) if address else None
+    prune_address_days(db, day)
+    if not claim_anonymous_slot(db):
+        return False
+    return key is None or claim_address_slot(db, key, day)
+
+
+def prune_address_days(db: Session, today) -> int:
+    """Retention for the per-address counters: only today's rows are kept.
+    Earlier days' hashes can no longer be recomputed (their salt is gone) and
+    are no use to any limit, so they are deleted on the next anonymous
+    message. Runs in the caller's transaction."""
+    result = db.execute(
+        delete(AnonymousAddressDay)
+        .where(AnonymousAddressDay.day < today)
+        .execution_options(synchronize_session=False)
+    )
+    return result.rowcount or 0
+
+
 def create_suggestion(
     db: Session,
     user: User | None,
     data: SuggestionInput,
     *,
     correlation_id: str | None = None,
+    address: str | None = None,
 ) -> Suggestion:
-    """Save a suggestion. `user` is None only for a feature idea or bug report
-    from someone who is not signed in; town suggestions need an account."""
-    if user is None and data.kind == KIND_TOWN:
-        raise ValueError("town suggestions need a signed-in user")
+    """Save a suggestion. `user` is None for someone who is not signed in;
+    their message passes the shared anonymous guard, using `address` (the
+    visitor's trusted IP, or None when it can't be known) for the
+    per-address limit."""
     if user is None:
-        # The slot and the message commit together below.
-        if not claim_anonymous_slot(db):
+        # The slots and the message commit together below.
+        if not claim_anonymous_submission(db, address):
             db.rollback()
             raise SuggestionLimitError
     elif submitted_today(db, user.id) >= DAILY_LIMIT:
@@ -242,6 +410,9 @@ def create_suggestion(
         region=data.region or None,
         university=data.university or None,
         details=data.details or None,
+        page_url=data.page_url or None,
+        expected=data.expected or None,
+        source_url=data.source_url or None,
         # Only kept for visitors without an account; an account has its own.
         contact_email=(data.contact_email or None) if user is None else None,
         # Same checks and storage as anyone's; only how it is classified,
@@ -340,6 +511,18 @@ def set_status(db: Session, suggestion: Suggestion, status: str) -> None:
 
 class ReviewError(ValueError):
     """A review action that can't be done, with a message for the admin."""
+
+
+def set_public_reply(db: Session, suggestion: Suggestion, text: str) -> None:
+    """Set or clear (empty text) the reply the sender sees. Sends nothing."""
+    text = (text or "").strip()
+    if len(text) > PUBLIC_REPLY_MAX:
+        raise ReviewError(f"Keep the public response under {PUBLIC_REPLY_MAX} characters.")
+    now = utcnow()
+    suggestion.public_reply = text or None
+    suggestion.public_reply_at = now if text else None
+    suggestion.updated_at = now
+    db.commit()
 
 
 def add_note(db: Session, suggestion: Suggestion, author: User, body: str) -> SuggestionNote:
@@ -470,6 +653,7 @@ AUDIT_STATUS = "suggestion_updated"
 AUDIT_NOTE = "suggestion_note_added"
 AUDIT_DUPLICATE = "suggestion_duplicate_set"
 AUDIT_TOWN = "suggestion_town_linked"
+AUDIT_PUBLIC_REPLY = "suggestion_public_reply_set"
 
 
 def _loads(value: str | None) -> dict:
@@ -517,6 +701,12 @@ def history(db: Session, suggestion: Suggestion) -> list[HistoryEntry]:
                 what = f"Linked to the town {town.name}"
             else:
                 what = f"Linked to town #{new}" if new else "Cleared the town link"
+        elif row.action == AUDIT_PUBLIC_REPLY:
+            what = (
+                "Wrote the public response"
+                if after.get("public_reply")
+                else "Removed the public response"
+            )
         else:
             what = row.action.replace("_", " ")
         entries.append(HistoryEntry(at=row.created_at, who=who, what=what))

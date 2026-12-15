@@ -61,6 +61,23 @@ class Suggestion(Base):
     is_test: Mapped[bool] = mapped_column(
         Boolean, default=False, server_default=false(), index=True
     )
+    # Bug reports: the Bulletin page or event it happened on, kept as a path
+    # on this site (never another site's address), and what the person
+    # expected to happen instead.
+    page_url: Mapped[str | None] = mapped_column(String(500), default=None)
+    expected: Mapped[str | None] = mapped_column(Text, default=None)
+    # Town suggestions: the town's events website, if the person knows it.
+    # Checked against the same URL-safety rules as a source, and only ever
+    # shown to admins as a link: it is never fetched or turned into a source
+    # automatically.
+    source_url: Mapped[str | None] = mapped_column(String(500), default=None)
+    # An optional answer from the team that the person sees beside the status
+    # of their suggestion when signed in. Unlike the internal notes it is
+    # public to them. No email is sent when it is written.
+    public_reply: Mapped[str | None] = mapped_column(Text, default=None)
+    public_reply_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), default=None
+    )
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
@@ -113,4 +130,23 @@ class AnonymousFeedbackDay(Base):
     __tablename__ = "anonymous_feedback_days"
 
     day: Mapped[date] = mapped_column(Date, primary_key=True)
+    count: Mapped[int] = mapped_column(Integer, default=0, server_default="0", nullable=False)
+
+
+class AnonymousAddressDay(Base):
+    """How many messages one visitor address sent without signing in on one
+    UTC day: the per-address limit beside the site-wide anonymous ceiling.
+
+    The address is never stored: `address_hash` is a hash of it with that
+    day's random salt (the visitor log's, deleted when the day ends), so it
+    can't be turned back into an address afterwards. Claimed the same way as
+    AnonymousFeedbackDay, with one conditional UPDATE in the message's own
+    transaction. Only used when the visitor's address can be trusted
+    (TRUSTED_PROXY_HOPS, app.services.client_ip).
+    """
+
+    __tablename__ = "anonymous_address_days"
+
+    day: Mapped[date] = mapped_column(Date, primary_key=True)
+    address_hash: Mapped[str] = mapped_column(String(64), primary_key=True)
     count: Mapped[int] = mapped_column(Integer, default=0, server_default="0", nullable=False)

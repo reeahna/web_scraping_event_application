@@ -4092,6 +4092,26 @@ a.wf-danger, button.wf-danger {
   font-size: var(--font-sm);
 }
 
+/* The team's public response to one of your suggestions. */
+.suggest-reply {
+  margin: var(--space-2) 0 0;
+  padding-left: var(--space-3);
+  border-left: 3px solid var(--accent-soft);
+  font-size: var(--font-sm);
+  white-space: pre-line;
+  overflow-wrap: anywhere;
+}
+
+.suggest-reply-label {
+  display: block;
+  font-weight: 600;
+  white-space: normal;
+}
+
+.suggestion-link {
+  overflow-wrap: anywhere;
+}
+
 .suggest-status {
   flex: 0 0 auto;
   padding: 2px var(--space-3);
