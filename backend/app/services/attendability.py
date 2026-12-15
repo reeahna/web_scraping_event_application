@@ -94,7 +94,10 @@ _CONFERENCE_TITLE = _rx(
     r"trade show|seminar series|grand rounds|journal club|international workshop on|"
     r"(attendee|exhibitor|vendor|sponsor) registration)\b|"
     # A research talk: "Materials Seminar", "CCBB Seminar Speaker", "Seminar: ..."
-    r"\bseminar\b(\s+speaker|\s*[:\-–|])|\w\s+seminar\s*$|^\s*seminar\b"
+    r"\bseminar\b(\s+speaker|\s*[:\-–|])|\w\s+seminar\s*$|^\s*seminar\b|"
+    # "Brown Center for Theoretical Physics & Innovation Seminar featuring Daine Danielson".
+    r"\b(physics|chemistry|mathematics|biology|engineering|computer science)\b[\w &]{0,30}"
+    r"\bseminar featuring\b"
 )
 
 # --- certifications and professional courses ---------------------------------
@@ -223,6 +226,8 @@ _AUDIENCE_TITLE = _rx(
     r"\b(girl|boy) scouts of [\w ]+ meeting\b|\byouth edition\s*$|"
     # "Mini Class with the Little Gym" (a children's gym franchise).
     r"\bthe little gym\b|"
+    # "Baby Builders, December 22" (a library's block play for babies).
+    r"^\s*baby builders\b|"
     # "NYC Parks Celebrates World Basketball Day - Youth Coed Clinic".
     r"\byouth (coed )?clinic\s*$|"
     r"^\s*hora de cuentos\b|^\s*story starters\b|\bbrown club of (?!(rhode island|providence)\b)|"
@@ -262,6 +267,13 @@ _AUDIENCE_TITLE = _rx(
 # "All-Ages Day at the Southwest Teen Space", "Board Games for All Ages": the
 # title itself says everyone is welcome, so a word like "teen" (here the room's
 # name) doesn't make it a program for one age group. Only the title counts.
+# A library's room for children's programs: "Children's Program Room", "Children’s
+# Activity Room", "Owen County Public Library · Youth Services Area".
+_CHILDREN_ROOM_VENUE = _rx(
+    r"\b(children['’]?s|kids['’]?|youth) (activity|program|programming|story) room\b|"
+    r"\byouth services area\b"
+)
+
 _ALL_AGES_TITLE = _rx(r"\ball[- ]ages\b")
 
 # A title that says "all ages" but still states an age limit ("All Ages Teen
@@ -404,6 +416,8 @@ _STUDENT_DRAW = _rx(
 
 # --- deadlines, academic-calendar dates and reminders --------------------------
 _DEADLINE_TITLE = _rx(
+    # "Design in 7 Student Illustrator Submission".
+    r"\b(student|artist|illustrator|poster|abstract) submissions?\s*$|"
     r"\b(deadline|reminder|"
     r"(registration|enrollment|enrolment|applications?|submissions?|nominations?|"
     r"sign[- ]?ups?|proposals?|abstracts?|rsvps?)\s+(is\s+|are\s+)?(now\s+)?"
@@ -579,6 +593,9 @@ _INTERNAL_TITLE = _rx(
     # Employee and researcher programs: "Care Talk - Child care & parenting: ...",
     # "LRDC Cross Talk Series: Internal Award Presentation", "Beyond Compliance:
     # Practical Strategies for Creating Accessible Course Content".
+    # "Crafting Hour: Office of Student Life Staff Engagement Committee", "Canvas New
+    # Quizzes" (an instructor training).
+    r"\bstaff engagement committee\b|^\s*canvas new quizzes\b|"
     r"^\s*care talk\s*-|\binternal award\b|\baccessible course content\b|"
     r"^\s*(communications|finance|steering|planning|membership|budget) committee\s*$|"
     # "Officer Check In - Indianapolis", "MCBGP first-year rotation reports", "Faculty
@@ -754,8 +771,10 @@ def not_attendable_reason(
     if _THEME_PERIOD_TITLE.search(title):
         return DEADLINE
     if (
-        _AUDIENCE_TITLE.search(title) and not _open_to_all_ages(title)
-    ) or _FLOOR_PAIR_TITLE.search(title):
+        (_AUDIENCE_TITLE.search(title) and not _open_to_all_ages(title))
+        or _FLOOR_PAIR_TITLE.search(title)
+        or (venue and _CHILDREN_ROOM_VENUE.search(venue))
+    ):
         return AUDIENCE
     if _ACADEMIC_TALK_TITLE.search(title) and not _PERFORMANCE_OR_HANDS_ON.search(title):
         return CONFERENCE
