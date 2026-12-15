@@ -25,7 +25,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from urllib.parse import urlsplit
 
-from sqlalchemy import func, update
+from sqlalchemy import delete, func, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Session
@@ -139,24 +139,45 @@ def _clean(value: str | None) -> str:
 
 def _site_path(value: str, site_url: str | None) -> str | None:
     """A link to a page on this site, as its path (with any query), or None
-    when it points anywhere else. Accepts a bare path ("/city/ames") or a full
-    address on the site's own host."""
+    when it points anywhere else or can't be read. Accepts a bare path
+    ("/city/ames") or a full address on the site's own host. Whichever way it
+    came in, what is returned always starts with exactly one "/" and has no
+    backslash, whitespace or control character, so it can never be read as an
+    address on another host."""
     value = value.strip()
-    if value.startswith("/") and not value.startswith("//") and "\\" not in value:
-        parsed = urlsplit(value)
-    else:
-        if "://" not in value:
-            value = "https://" + value
-        parsed = urlsplit(value)
-        own = urlsplit(site_url or "")
-        host = (parsed.hostname or "").lower().removeprefix("www.")
-        own_host = (own.hostname or "").lower().removeprefix("www.")
-        if parsed.scheme.lower() not in ("http", "https") or not own_host or host != own_host:
-            return None
-    if any(ch.isspace() for ch in parsed.path) or "\\" in parsed.path:
+    try:
+        if value.startswith("/"):
+            parsed = urlsplit(value)
+            if parsed.scheme or parsed.netloc:
+                return None
+        else:
+            if "://" not in value:
+                value = "https://" + value
+            parsed = urlsplit(value)
+            own = urlsplit(site_url or "")
+            host = (parsed.hostname or "").lower().removeprefix("www.")
+            own_host = (own.hostname or "").lower().removeprefix("www.")
+            if (
+                parsed.scheme.lower() not in ("http", "https")
+                or not own_host
+                or host != own_host
+                or parsed.username
+                or parsed.password
+            ):
+                return None
+            _ = parsed.port  # an invalid port raises ValueError
+    except ValueError:
         return None
     path = parsed.path or "/"
-    return path + (f"?{parsed.query}" if parsed.query else "")
+    result = path + (f"?{parsed.query}" if parsed.query else "")
+    if (
+        not result.startswith("/")
+        or result.startswith("//")
+        or "\\" in result
+        or any(ch.isspace() or not ch.isprintable() for ch in result)
+    ):
+        return None
+    return result
 
 
 def parse_suggestion(
@@ -344,9 +365,23 @@ def claim_anonymous_submission(db: Session, address: str | None) -> bool:
     # Hashed before any write: the salt may be read (or made) in a session of
     # its own, which must not wait behind this transaction's locks.
     key = address_key(address, day) if address else None
+    prune_address_days(db, day)
     if not claim_anonymous_slot(db):
         return False
     return key is None or claim_address_slot(db, key, day)
+
+
+def prune_address_days(db: Session, today) -> int:
+    """Retention for the per-address counters: only today's rows are kept.
+    Earlier days' hashes can no longer be recomputed (their salt is gone) and
+    are no use to any limit, so they are deleted on the next anonymous
+    message. Runs in the caller's transaction."""
+    result = db.execute(
+        delete(AnonymousAddressDay)
+        .where(AnonymousAddressDay.day < today)
+        .execution_options(synchronize_session=False)
+    )
+    return result.rowcount or 0
 
 
 def create_suggestion(

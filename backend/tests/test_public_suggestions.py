@@ -232,6 +232,62 @@ def test_bug_page_must_be_on_this_site(client, db_session, bad):
     assert db_session.query(Suggestion).count() == 0
 
 
+def _own_host():
+    from urllib.parse import urlsplit
+
+    return urlsplit(get_settings().public_base_url).netloc
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        "https://{host}//evil.example/x",
+        "https://{host}///evil.example/x",
+        "https://{host}/\\evil.example",
+        "/\\evil.example/x",
+        "https://[::1",
+        "https://{host}:99999/x",
+        "https://user@{host}/x",
+        "/city/ames\x00",
+        "/city/a b",
+    ],
+)
+def test_malformed_or_network_path_links_are_refused(client, db_session, bad):
+    response = _bug(client, page_url=bad.format(host=_own_host()))
+    assert response.status_code == 422, bad
+    assert "page on this site" in response.text
+    assert db_session.query(Suggestion).count() == 0
+
+
+def test_stored_page_link_is_only_linked_when_it_is_a_local_path(
+    client, make_user, login, db_session
+):
+    # A row from before validation tightened, or written some other way,
+    # is shown as text, never as a link that could leave the site.
+    row = Suggestion(kind="bug", title="Old", details="d", page_url="//evil.example/x")
+    db_session.add(row)
+    db_session.commit()
+    make_user(email="boss-link@example.com", role_name=ADMINISTRATOR)
+    login("boss-link@example.com")
+    html = client.get(f"/admin/suggestions/{row.id}").text
+    assert 'href="//evil.example/x"' not in html
+    assert "//evil.example/x" in html
+
+
+def test_old_address_counters_are_pruned(client, db_session, trusted_hops):
+    from datetime import date, timedelta
+
+    trusted_hops(1)
+    db_session.add(
+        AnonymousAddressDay(day=date.today() - timedelta(days=3), address_hash="x" * 64, count=4)
+    )
+    db_session.commit()
+    assert _town(client, headers={"x-forwarded-for": "203.0.113.20"}).status_code == 303
+    db_session.expire_all()
+    days = [row.day for row in db_session.query(AnonymousAddressDay).all()]
+    assert days and all(day >= date.today() - timedelta(days=1) for day in days)
+
+
 def test_feedback_form_has_the_new_bug_fields(client):
     html = client.get("/feedback?kind=bug").text
     assert 'name="page_url"' in html

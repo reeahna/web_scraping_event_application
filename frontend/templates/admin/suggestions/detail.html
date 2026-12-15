@@ -26,7 +26,7 @@
       <tr><th scope="row">Summary</th><td>{{ s.title }}</td></tr>
       {% endif %}
       {% if s.kind == "bug" %}
-      <tr><th scope="row">Page</th><td>{% if s.page_url %}<a href="{{ s.page_url }}" class="suggestion-link">{{ s.page_url }}</a>{% else %}Not given{% endif %}</td></tr>
+      <tr><th scope="row">Page</th><td>{% if s.page_url and s.page_url.startswith("/") and not s.page_url.startswith("//") and "\\" not in s.page_url %}<a href="{{ s.page_url }}" class="suggestion-link">{{ s.page_url }}</a>{% elif s.page_url %}{{ s.page_url }}{% else %}Not given{% endif %}</td></tr>
       {% endif %}
       <tr><th scope="row">{{ "What happened" if s.kind == "bug" else "Details" }}</th><td>{% if s.details %}<p class="suggestion-details suggestion-details-full">{{ s.details }}</p>{% else %}<em>None</em>{% endif %}</td></tr>
       {% if s.kind == "bug" %}
