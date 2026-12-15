@@ -378,6 +378,11 @@ def _stated_total_pages(response: FetchResponse) -> int | None:
     return _metadata_int(page_metadata(payload), _TOTAL_PAGES_KEYS)
 
 
+def stated_total_pages(response: FetchResponse) -> int | None:
+    """Public name for the page count a JSON response states about itself."""
+    return _stated_total_pages(response)
+
+
 def _next_url_with_param(url: str, param: str, value: str) -> str:
     pattern = re.compile(_QUERY_PARAM_RE_TEMPLATE.format(param=re.escape(param)))
     if pattern.search(url):

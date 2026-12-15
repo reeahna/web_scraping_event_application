@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
@@ -68,7 +69,7 @@ from app.extraction.fetch import (
 from app.extraction.inference.quality import evaluate_preview_quality
 from app.extraction.inference.types import PreviewQualityResult
 from app.extraction.normalize import normalize_candidate
-from app.extraction.pagination import build_pagination_strategy
+from app.extraction.pagination import build_pagination_strategy, stated_total_pages
 from app.extraction.recurrence import expand_candidates
 from app.extraction.registry import REGISTRY
 from app.extraction.request_recipe import (
@@ -633,12 +634,17 @@ PAGE_CAP_WARNING = "pagination_max_pages_reached"
 # boundaries moved while it was being read, so as many other records were
 # probably never served at all.
 PAGE_OVERLAP_WARNING = "pagination_overlap"
+# A later page of a numbered feed gave no records although it was not the
+# listing's end: it could not be read, or the feed states more pages. The walk
+# stops there, but the run says so instead of passing as complete.
+UNREAD_PAGE_WARNING = "pagination_stopped_at_unread_page"
 INCOMPLETE_LISTING_WARNINGS = (
     PAGE_CAP_WARNING,
     PAGE_OVERLAP_WARNING,
     "recipe_max_pages_reached",
     "max_events_reached",
     "pagination_stopped_at_block",
+    UNREAD_PAGE_WARNING,
 )
 
 
@@ -647,6 +653,45 @@ def listing_incomplete(warnings) -> bool:
     return any(
         str(w).split(":", 1)[0] in INCOMPLETE_LISTING_WARNINGS for w in (warnings or ())
     )
+
+
+def _is_json(response: FetchResponse | None) -> bool:
+    return response is not None and "json" in (response.content_type or "").lower()
+
+
+def _unread_page_reason(
+    response: FetchResponse,
+    page_number: int,
+    *,
+    stated_here: int | None,
+    stated_before: int | None,
+    json_feed: bool,
+) -> str | None:
+    """Why a later page of a JSON feed that gave no records was not the
+    listing's end, or None when it was. `stated_here` is the page count this
+    page states; `stated_before` the largest count earlier pages stated;
+    `json_feed` says the first page was JSON. Names only the kind of problem,
+    never page content.
+
+    A page within the stated count should have records, so an empty one is
+    not the end. The page's own count is the newest word on the listing's
+    length: when it says the listing now ends before this page, the empty page
+    is the end. Without any stated count, an empty page is the end."""
+    if not (json_feed or _is_json(response)):
+        return None
+    body = response.body or b""
+    if not body.strip():
+        return "empty_body"
+    try:
+        json.loads(response.text)
+    except ValueError:
+        if body.startswith(b"\x1f\x8b"):
+            return "still_gzip"
+        return "invalid_json"
+    expected = stated_here if stated_here is not None else stated_before
+    if expected is not None and expected >= page_number:
+        return f"no_records_of_{expected}_pages"
+    return None
 
 
 def _one_more_page(config: SiteConfiguration) -> SiteConfiguration:
@@ -690,6 +735,7 @@ async def _fetch_legacy_pages(
     max_events_reached = False
     records_on_earlier_pages: set[str] = set()
     repeated_records = 0
+    expected_pages: int | None = None
     while current_request is not None:
         response = await fetch.fetch(current_request, config.fetch)
         if first_response is None:
@@ -706,9 +752,21 @@ async def _fetch_legacy_pages(
             break
         if not content_type_allowed(response.content_type, config.fetch):
             warnings.append(f"unexpected_content_type:{response.content_type}")
+            if page_index > 0 and config.pagination.strategy == "query_param":
+                # A later page that is an error or HTML page is not the end
+                # of the listing.
+                warnings.append(f"{UNREAD_PAGE_WARNING}:{page_index + 1}:unexpected_content_type")
             break
         response_hash_by_page[response.final_url] = response.body_hash
         last_ok_response = response
+        # The largest page count earlier pages stated: a later page that
+        # drops its own page count is still held to it.
+        pages_stated_before = expected_pages
+        stated_here: int | None = None
+        if config.pagination.strategy == "query_param":
+            stated_here = stated_total_pages(response)
+            if stated_here is not None:
+                expected_pages = max(expected_pages or 0, stated_here)
         page_candidates = pattern.extract(response, config)
         page_records = {c.raw_record_hash for c in page_candidates if c.raw_record_hash}
         repeated_records += len(page_records & records_on_earlier_pages)
@@ -727,6 +785,15 @@ async def _fetch_legacy_pages(
         # with no records; asking for page after empty page up to the cap
         # only spends requests (IU's feed answered pages 16 to 25 empty).
         if config.pagination.strategy == "query_param" and not page_candidates:
+            if page_index > 0:
+                reason = _unread_page_reason(
+                    response, page_index + 1,
+                    stated_here=stated_here,
+                    stated_before=pages_stated_before,
+                    json_feed=_is_json(first_response),
+                )
+                if reason is not None:
+                    warnings.append(f"{UNREAD_PAGE_WARNING}:{page_index + 1}:{reason}")
             break
         # Ask the strategy for the next page as if the cap allowed one more,
         # so the walk can tell "the listing ended" apart from "we stopped at
