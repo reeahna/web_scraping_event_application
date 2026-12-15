@@ -33,6 +33,7 @@ from tests.test_meeting_link_locations import SECRETS, ZOOM_WITH_PASSCODE, _norm
         "Virtual: registration required",
         "Webinar - link in confirmation email",
         "Virtual tour - register for the link",
+        "Online: Please register for Zoom link",
     ],
 )
 def test_an_online_venue_with_a_joining_note_is_online_only(value):
@@ -167,7 +168,7 @@ async def test_a_preview_records_the_venue_each_opened_event_page_gives(
     assert set(rows) == {TITLES[n] for n in "12345"}
 
     assert rows["Heart Saver Class"]["venue"] == "Health Science Building HSB 3W02"
-    assert rows["Heart Saver Class"]["location"] == "place"
+    assert rows["Heart Saver Class"]["location"] == "venue saved"
     assert rows["Heart Saver Class"]["hidden_reason"] is None
 
     for title in ("Leading Across Differences", "Information Session", "Writing Group"):

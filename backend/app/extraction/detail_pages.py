@@ -173,7 +173,7 @@ def detail_page_venue_rows(
         if any(w.startswith(_FAILED_WARNING) for w in candidate.warnings):
             location = "page not fetched"
         elif candidate.venue or candidate.address:
-            location = "place"
+            location = "venue saved"
         elif ONLINE_LOCATION_MARKER in history:
             location = "online"
         else:

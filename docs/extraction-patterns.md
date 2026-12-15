@@ -128,8 +128,8 @@ Every stored event date and time is the event's **local wall clock**, and
   kept.
 - **Venues from event pages on a preview**: a preview stores, in its run's
   `quality["detail_venues"]`, one row per event whose detail page it opened (at
-  most 50): the venue and address after normalization, whether that is a place,
-  online or nothing found, whether meeting details were removed, and whether the
+  most 50): the venue and address after normalization, whether a venue was saved, it was
+  online or nothing was found, whether meeting details were removed, and whether the
   import would hide the event. The run page shows them as "Venues from event
   pages". The page's raw location text is never stored.
 - **Meeting links and passcodes** (`without_meeting_details` in
