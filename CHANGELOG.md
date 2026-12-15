@@ -72,6 +72,9 @@ lines. Lines may use `**bold**`, `` `code` `` and `[links](https://...)`.
 
 ## [Unreleased]
 
+### Admin and behind the scenes
+- A source preview that reads event pages now lists, on its run page, the venue each page would give the event, whether it is a place or online, whether a meeting link was removed, and whether the event would be shown. You can check venues before approving a configuration. (#179)
+
 ## [1.14.1] - 2026-12-09
 
 ### Admin and behind the scenes
