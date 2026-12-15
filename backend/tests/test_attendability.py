@@ -1117,6 +1117,26 @@ def test_other_rooms_are_kept(venue):
     assert not_attendable_reason(title="Train Tuesday", venue=venue) is None
 
 
+@pytest.mark.parametrize(
+    ("title", "venue"),
+    [
+        ("Board Games for All Ages", "Youth Program Room"),
+        ("All-Ages Holiday Sing-Along", "Children's Program Room"),
+        ("Adult Coloring Night", "Children’s Activity Room"),
+        ("Craft Night for Grown-Ups", "Ives Children's Program Room, Ives Main Library"),
+        ("Trivia Night (18+)", "Owen County Public Library · Youth Services Area"),
+    ],
+)
+def test_childrens_room_with_all_ages_or_adult_title_is_kept(title, venue):
+    # An explicit all-ages or adult title outranks the room name (ChatGPT review of #176).
+    assert not_attendable_reason(title=title, venue=venue) is None
+
+
+def test_childrens_room_with_age_limited_all_ages_title_is_still_for_kids():
+    title = "All Ages Storytime (ages 2-5)"
+    assert not_attendable_reason(title=title, venue="Youth Program Room") == AUDIENCE
+
+
 @pytest.mark.parametrize("venue", ["Online - Zoom", "Virtual - Teams", "Zoom - Online",
                                    "Online via Zoom", "Virtual (Zoom)", "Online / Webex"])
 def test_platform_only_venue_for_instructors_is_left_out(venue):

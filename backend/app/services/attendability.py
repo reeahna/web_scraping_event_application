@@ -274,6 +274,10 @@ _CHILDREN_ROOM_VENUE = _rx(
     r"\byouth services area\b"
 )
 
+# A title that invites grown-ups keeps an event in a children's room listed:
+# "Adult Coloring Night", "Board Games for All Ages" (see _open_to_all_ages).
+_ADULT_TITLE = _rx(r"\b(adults?|grown[- ]?ups?|18\s*\+|21\s*\+)")
+
 _ALL_AGES_TITLE = _rx(r"\ball[- ]ages\b")
 
 # A title that says "all ages" but still states an age limit ("All Ages Teen
@@ -773,7 +777,12 @@ def not_attendable_reason(
     if (
         (_AUDIENCE_TITLE.search(title) and not _open_to_all_ages(title))
         or _FLOOR_PAIR_TITLE.search(title)
-        or (venue and _CHILDREN_ROOM_VENUE.search(venue))
+        or (
+            venue
+            and _CHILDREN_ROOM_VENUE.search(venue)
+            and not _open_to_all_ages(title)
+            and not _ADULT_TITLE.search(title)
+        )
     ):
         return AUDIENCE
     if _ACADEMIC_TALK_TITLE.search(title) and not _PERFORMANCE_OR_HANDS_ON.search(title):
