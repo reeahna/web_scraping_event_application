@@ -14,12 +14,13 @@ def _post(client, **fields):
     return client.post("/suggest", data=data, follow_redirects=False)
 
 
-def test_suggest_requires_sign_in(client):
+def test_suggest_is_open_without_sign_in(client):
     response = client.get(
         "/suggest", headers={"accept": "text/html"}, follow_redirects=False
     )
-    assert response.status_code == 303
-    assert response.headers["location"].startswith("/auth/login?next=%2Fsuggest")
+    assert response.status_code == 200
+    assert 'name="contact_email"' in response.text
+    assert 'name="website"' in response.text  # the honeypot
 
 
 def test_nav_link_sits_just_left_of_my_account(client, make_user, login):
