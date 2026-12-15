@@ -141,6 +141,12 @@ def _salt_for(day: date) -> str:
         return salt
 
 
+def daily_salt(day: date) -> str:
+    """That day's random salt, shared with other features that need to hash
+    an address for one day only. Deleted when the day ends."""
+    return _salt_for(day)
+
+
 def visitor_hash(
     day: date,
     ip: str,

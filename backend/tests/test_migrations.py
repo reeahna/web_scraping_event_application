@@ -458,3 +458,48 @@ def test_suggestion_review_downgrade_keeps_every_note_in_full():
     assert reupgrade.returncode == 0, reupgrade.stderr
     engine.dispose()
     db_file.unlink(missing_ok=True)
+
+
+def test_public_suggestion_fields_survive_a_downgrade():
+    """e5c1a7b3d9f2: on downgrade, a bug's page and expectation and a town's
+    events website move into the details, and a public reply becomes a note."""
+    db_file, database_url = _database_url("public_suggestion_round_trip.db")
+    upgrade = _run_alembic(database_url, "upgrade", "e5c1a7b3d9f2")
+    assert upgrade.returncode == 0, upgrade.stderr
+
+    engine = create_engine(database_url)
+    now = datetime.now(UTC)
+    with engine.begin() as connection:
+        connection.execute(
+            text(
+                "INSERT INTO suggestions (kind, title, status, details, page_url, expected, "
+                "public_reply, public_reply_at, is_test, created_at, updated_at) VALUES "
+                "('bug', 'Map blank', 'done', 'No pins.', '/city/ames', 'Pins.', "
+                "'Fixed, thanks!', :now, 0, :now, :now)"
+            ),
+            {"now": now},
+        )
+        connection.execute(
+            text(
+                "INSERT INTO suggestions (kind, title, status, university, source_url, "
+                "is_test, created_at, updated_at) VALUES ('town', 'Ames', 'new', 'ISU', "
+                "'https://example.com/events', 0, :now, :now)"
+            ),
+            {"now": now},
+        )
+
+    downgrade = _run_alembic(database_url, "downgrade", "-1")
+    assert downgrade.returncode == 0, downgrade.stderr
+    with engine.connect() as connection:
+        details = dict(
+            connection.execute(text("SELECT title, details FROM suggestions")).all()
+        )
+        assert details["Map blank"] == "No pins.\n\nPage: /city/ames\n\nExpected: Pins."
+        assert details["Ames"] == "Events website: https://example.com/events"
+        notes = connection.execute(text("SELECT body FROM suggestion_notes")).scalars().all()
+        assert notes == ["Public response shown to the sender: Fixed, thanks!"]
+
+    reupgrade = _run_alembic(database_url, "upgrade", "head")
+    assert reupgrade.returncode == 0, reupgrade.stderr
+    engine.dispose()
+    db_file.unlink(missing_ok=True)

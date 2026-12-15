@@ -21,12 +21,39 @@
       <tr><th scope="row">Town</th><td>{{ s.title }}</td></tr>
       <tr><th scope="row">State or region</th><td>{{ s.region or "Not given" }}</td></tr>
       <tr><th scope="row">College or university</th><td>{{ s.university or "Not given" }}</td></tr>
+      <tr><th scope="row">Events website</th><td>{% if s.source_url %}<a href="{{ s.source_url }}" rel="noopener noreferrer nofollow" class="suggestion-link">{{ s.source_url }}</a> <span class="audit-meta">(not checked or fetched)</span>{% else %}Not given{% endif %}</td></tr>
       {% else %}
       <tr><th scope="row">Summary</th><td>{{ s.title }}</td></tr>
       {% endif %}
-      <tr><th scope="row">Details</th><td>{% if s.details %}<p class="suggestion-details suggestion-details-full">{{ s.details }}</p>{% else %}<em>None</em>{% endif %}</td></tr>
+      {% if s.kind == "bug" %}
+      <tr><th scope="row">Page</th><td>{% if s.page_url %}<a href="{{ s.page_url }}" class="suggestion-link">{{ s.page_url }}</a>{% else %}Not given{% endif %}</td></tr>
+      {% endif %}
+      <tr><th scope="row">{{ "What happened" if s.kind == "bug" else "Details" }}</th><td>{% if s.details %}<p class="suggestion-details suggestion-details-full">{{ s.details }}</p>{% else %}<em>None</em>{% endif %}</td></tr>
+      {% if s.kind == "bug" %}
+      <tr><th scope="row">Expected</th><td>{% if s.expected %}<p class="suggestion-details suggestion-details-full">{{ s.expected }}</p>{% else %}<em>Not given</em>{% endif %}</td></tr>
+      {% endif %}
     </tbody>
   </table>
+
+  <h2 id="reply-heading">Public response</h2>
+  {% if s.user %}
+  <p class="audit-meta">The sender sees this beside the status on their own list when signed in. No email is sent.</p>
+  {% else %}
+  <p class="audit-meta">This was sent without an account, so the sender has no list to see a response on. No email is sent.</p>
+  {% endif %}
+  {% if can_manage %}
+  <form method="post" action="/admin/suggestions/{{ s.id }}/reply" class="suggestion-note-form">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
+    <label for="public-reply">Response the sender can see</label>
+    <textarea id="public-reply" name="public_reply" rows="3" maxlength="{{ public_reply_max }}">{{ s.public_reply or "" }}</textarea>
+    <button type="submit">Save response</button>
+  </form>
+  {% if s.public_reply_at %}<p class="audit-meta">Last saved {{ s.public_reply_at | admin_datetime }}. Empty the box and save to remove it.</p>{% endif %}
+  {% elif s.public_reply %}
+  <p class="suggestion-note-body">{{ s.public_reply }}</p>
+  {% else %}
+  <p class="empty-state">No public response.</p>
+  {% endif %}
 
   <h2 id="notes-heading">Internal notes</h2>
   <p class="audit-meta">Only admins see these. They are never shown to the person who sent it.</p>

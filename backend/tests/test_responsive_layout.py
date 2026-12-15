@@ -137,6 +137,8 @@ def layout_data(make_city, make_website, make_event, make_user, db_session):
     suggestion = Suggestion(
         user_id=member.id, kind="town", title="Ann Arbor", region="Michigan",
         university="University of Michigan", details=("Calendars: " + LONG_WORD + "\n") * 3,
+        source_url="https://example.com/" + LONG_WORD,
+        public_reply="We're adding it this month. " + LONG_WORD,
     )
     db_session.add_all([
         suggestion,

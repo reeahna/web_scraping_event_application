@@ -3,6 +3,7 @@ from typing import Annotated
 from fastapi import APIRouter, Depends, Form, Request
 from fastapi.responses import HTMLResponse, RedirectResponse
 
+from app.config import get_settings
 from app.core.csrf import verify_csrf
 from app.core.exceptions import AppError, NotFoundError
 from app.core.flash import set_flash
@@ -11,7 +12,6 @@ from app.core.templating import render
 from app.dependencies import (
     ClientIp,
     CorrelationId,
-    CurrentUser,
     DbSession,
     OptionalCurrentUser,
 )
@@ -20,6 +20,7 @@ from app.models.suggestion import Suggestion
 from app.models.user import User
 from app.services import suggestions as svc
 from app.services.audit import record_audit
+from app.services.client_ip import trusted_client_ip
 from app.services.rbac import require_permission, user_has_permission
 
 router = APIRouter(tags=["suggestions"])
@@ -37,7 +38,7 @@ _FEEDBACK_THANKS = {
 
 def _render_suggest(
     request: Request,
-    current_user: User,
+    current_user: User | None,
     db: DbSession,
     *,
     form: svc.SuggestionInput,
@@ -50,22 +51,26 @@ def _render_suggest(
             "current_user": current_user,
             "form": form,
             "errors": form.errors,
-            "mine": svc.list_for_user(db, current_user.id),
+            "mine": svc.list_for_user(db, current_user.id) if current_user else [],
             "statuses": svc.SUGGESTION_STATUSES,
             "status_label": svc.status_label,
+            "honeypot_field": HONEYPOT_FIELD,
             "limits": {
                 "title": svc.TITLE_MAX,
                 "region": svc.REGION_MAX,
                 "university": svc.UNIVERSITY_MAX,
                 "details": svc.DETAILS_MAX,
+                "email": svc.EMAIL_MAX,
+                "url": svc.URL_MAX,
             },
         },
         status_code=status_code,
     )
 
 
-# The hidden "website" field on /feedback. People never see or fill it; form
-# bots that fill every field do, and their message is dropped.
+# The hidden "website" field on /feedback and /suggest. People never see or
+# fill it; form bots that fill every field do, and their message is dropped.
+# (A town's real events website is sent as "source_url".)
 HONEYPOT_FIELD = "website"
 
 _LIMIT_MESSAGE = "You've sent a lot of suggestions today. Thank you! Please try again tomorrow."
@@ -97,7 +102,9 @@ def _render_feedback(
             "limits": {
                 "title": svc.TITLE_MAX,
                 "details": svc.DETAILS_MAX,
+                "expected": svc.EXPECTED_MAX,
                 "email": svc.EMAIL_MAX,
+                "url": svc.URL_MAX,
             },
         },
         status_code=status_code,
@@ -106,7 +113,10 @@ def _render_feedback(
 
 @router.get("/suggest", response_class=HTMLResponse)
 def suggest_page(
-    request: Request, current_user: CurrentUser, db: DbSession, kind: OptionalText = None
+    request: Request,
+    current_user: OptionalCurrentUser,
+    db: DbSession,
+    kind: OptionalText = None,
 ):
     # Feature ideas now live on the "New features / bug fixes" page.
     if kind == svc.KIND_FEATURE:
@@ -118,7 +128,7 @@ def suggest_page(
 @router.post("/suggest", response_class=HTMLResponse)
 def submit_suggestion(
     request: Request,
-    current_user: CurrentUser,
+    current_user: OptionalCurrentUser,
     db: DbSession,
     correlation_id: CorrelationId,
     kind: str = Form(svc.KIND_TOWN),
@@ -126,16 +136,41 @@ def submit_suggestion(
     region: str = Form(""),
     university: str = Form(""),
     details: str = Form(""),
+    source_url: str = Form(""),
+    contact_email: str = Form(""),
+    website: str = Form(""),  # the honeypot, see HONEYPOT_FIELD
     csrf_token: str = Form(...),
 ):
     verify_csrf(request, csrf_token)
+    # Feature ideas and bug reports are sent from /feedback; anything that
+    # still arrives here without an account is treated as a town.
+    if current_user is None:
+        kind = svc.KIND_TOWN
+    if website:
+        # Same answer a person gets; nothing is saved or sent to the team.
+        thanks = RedirectResponse(url="/suggest?kind=town", status_code=303)
+        town = " ".join(title.split())[: svc.TITLE_MAX] or "that town"
+        set_flash(thanks, f"Thanks! We'll look into adding {town}.")
+        return thanks
     form = svc.parse_suggestion(
-        kind=kind, title=title, region=region, university=university, details=details
+        kind=kind,
+        title=title,
+        region=region,
+        university=university,
+        details=details,
+        source_url=source_url,
+        contact_email="" if current_user else contact_email,
     )
     if not form.is_valid:
         return _render_suggest(request, current_user, db, form=form, status_code=422)
     try:
-        svc.create_suggestion(db, current_user, form, correlation_id=correlation_id)
+        svc.create_suggestion(
+            db,
+            current_user,
+            form,
+            correlation_id=correlation_id,
+            address=None if current_user else trusted_client_ip(request),
+        )
     except svc.SuggestionLimitError:
         form.errors["form"] = _LIMIT_MESSAGE
         return _render_suggest(request, current_user, db, form=form, status_code=429)
@@ -167,6 +202,8 @@ def submit_feedback(
     kind: str = Form(svc.KIND_FEATURE),
     title: str = Form(""),
     details: str = Form(""),
+    page_url: str = Form(""),
+    expected: str = Form(""),
     contact_email: str = Form(""),
     website: str = Form(""),  # the honeypot, see HONEYPOT_FIELD
     csrf_token: str = Form(...),
@@ -188,6 +225,9 @@ def submit_feedback(
         region="",
         university="",
         details=details,
+        page_url=page_url,
+        expected=expected,
+        site_url=get_settings().public_base_url,
         # A signed-in visitor already has an address on their account.
         contact_email="" if current_user else contact_email,
     )
@@ -195,7 +235,13 @@ def submit_feedback(
         return _render_feedback(request, current_user, db, form=form, status_code=422)
 
     try:
-        svc.create_suggestion(db, current_user, form, correlation_id=correlation_id)
+        svc.create_suggestion(
+            db,
+            current_user,
+            form,
+            correlation_id=correlation_id,
+            address=None if current_user else trusted_client_ip(request),
+        )
     except svc.SuggestionLimitError:
         form.errors["form"] = _LIMIT_MESSAGE
         return _render_feedback(request, current_user, db, form=form, status_code=429)
@@ -295,6 +341,7 @@ def admin_suggestion_detail(
             "kind_labels": svc.KIND_LABELS,
             "status_label": svc.status_label,
             "notes_max": svc.NOTES_MAX,
+            "public_reply_max": svc.PUBLIC_REPLY_MAX,
             "is_town": suggestion.kind == svc.KIND_TOWN,
             "can_manage": user_has_permission(db, current_user, "reports.manage"),
         },
@@ -461,4 +508,48 @@ def admin_link_suggestion_town(
     )
     response = RedirectResponse(url=page, status_code=303)
     set_flash(response, f"Linked to {town.name}." if town else "Town link cleared.")
+    return response
+
+
+@router.post("/admin/suggestions/{suggestion_id}/reply")
+def admin_set_suggestion_public_reply(
+    suggestion_id: int,
+    request: Request,
+    db: DbSession,
+    correlation_id: CorrelationId,
+    ip_address: ClientIp,
+    current_user: ManageSuggestions,
+    public_reply: str = Form(""),
+    csrf_token: str = Form(...),
+):
+    """Write, change or (empty) remove the response the sender sees beside
+    the status of their suggestion. Nothing is emailed."""
+    verify_csrf(request, csrf_token)
+    suggestion = _get_suggestion(db, suggestion_id)
+    page = f"/admin/suggestions/{suggestion.id}"
+    had_reply = bool(suggestion.public_reply)
+    try:
+        svc.set_public_reply(db, suggestion, public_reply)
+    except svc.ReviewError as exc:
+        response = RedirectResponse(url=page, status_code=303)
+        set_flash(response, str(exc), category="error")
+        return response
+    record_audit(
+        db,
+        actor_id=current_user.id,
+        action=svc.AUDIT_PUBLIC_REPLY,
+        entity_type="suggestion",
+        entity_id=suggestion.id,
+        before={"public_reply": had_reply},
+        after={"public_reply": bool(suggestion.public_reply)},
+        correlation_id=correlation_id,
+        ip_address=ip_address,
+    )
+    response = RedirectResponse(url=page, status_code=303)
+    set_flash(
+        response,
+        "Public response saved. No email was sent."
+        if suggestion.public_reply
+        else "Public response removed.",
+    )
     return response

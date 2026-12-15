@@ -333,6 +333,12 @@ class Settings(BaseSettings):
     # turning them on now would put every visitor on one shared key. Leave
     # this false in production until that helper exists.
     email_code_ip_limits_enabled: bool = False
+    # How many proxies of ours stand in front of the app, each appending the
+    # address it received the connection from to X-Forwarded-For
+    # (app.services.client_ip). 0 trusts nothing: the visitor's own address is
+    # then unknown and per-address limits stay off. Set it only after checking
+    # the header on the real deployment.
+    trusted_proxy_hops: int = 0
     # Codes the whole site may send per hour, across all addresses. Bounds
     # email volume (and the sending account's daily quota) while the per-IP
     # limits are off.
