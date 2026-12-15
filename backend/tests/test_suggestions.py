@@ -175,7 +175,6 @@ def test_admin_lists_filters_and_updates(client, make_user, login, db_session):
         f"/admin/suggestions/{ames.id}",
         data={
             "status": "planned",
-            "admin_notes": "Found 9 calendars",
             "back": "/admin/suggestions?kind=town",
             "csrf_token": client.cookies.get("csrf_token"),
         },
@@ -184,7 +183,7 @@ def test_admin_lists_filters_and_updates(client, make_user, login, db_session):
     assert response.status_code == 303
     assert response.headers["location"] == "/admin/suggestions?kind=town"
     db_session.refresh(ames)
-    assert (ames.status, ames.admin_notes) == ("planned", "Found 9 calendars")
+    assert ames.status == "planned"
     assert db_session.query(AuditLog).filter_by(action="suggestion_updated").count() == 1
 
     bad = client.post(
@@ -451,7 +450,7 @@ def test_bug_report_is_saved_notified_and_shown_back(client, make_user, login, d
         .one()
     )
     assert note.title == "New bug reported"
-    assert note.action_url == "/admin/suggestions?kind=bug"
+    assert note.action_url == f"/admin/suggestions/{row.id}"
 
     html = client.get("/feedback").text
     assert "What you&#39;ve sent" in html or "What you've sent" in html

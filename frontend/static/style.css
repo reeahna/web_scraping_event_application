@@ -3380,6 +3380,28 @@ a.wf-danger, button.wf-danger {
   margin-top: var(--space-3);
 }
 
+/* "Test account" on My Account (only the test account sees it) */
+.test-account-zone {
+  margin-top: var(--space-7);
+  padding-top: var(--space-5);
+  border-top: 1px solid var(--border);
+}
+.reset-list {
+  margin: 0 0 var(--space-3);
+  padding-left: var(--space-5);
+}
+
+/* "Show test submissions" on the admin Suggestions filter bar */
+.filter-bar .filter-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 0.88rem;
+}
+.filter-bar .filter-check input {
+  padding: 0;
+}
+
 /* "Delete account" on My Account */
 .danger-zone {
   margin-top: var(--space-7);
@@ -4113,6 +4135,101 @@ a.wf-danger, button.wf-danger {
 
 .suggestion-status-form button {
   align-self: flex-start;
+}
+
+/* One suggestion's admin page: what was sent and notes beside the review
+   controls on wide screens, stacked on phones. */
+.suggestion-review {
+  display: grid;
+  grid-template-columns: minmax(0, 2fr) minmax(0, 1fr);
+  gap: var(--space-6);
+  align-items: start;
+  margin-top: var(--space-5);
+}
+
+.suggestion-review h2 {
+  margin-top: var(--space-5);
+}
+
+.suggestion-review-side h2:first-child,
+.suggestion-review-main h2:first-child {
+  margin-top: 0;
+}
+
+.suggestion-facts th {
+  width: 12rem;
+  vertical-align: top;
+}
+
+.suggestion-details-full {
+  max-width: none;
+  color: var(--text);
+  font-size: inherit;
+}
+
+.suggestion-notes,
+.suggestion-history,
+.suggestion-matches {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.suggestion-notes li,
+.suggestion-history li,
+.suggestion-matches li {
+  padding: var(--space-3) 0;
+  border-bottom: 1px solid var(--border);
+}
+
+.suggestion-note-meta {
+  margin: 0;
+  color: var(--muted);
+  font-size: var(--font-sm);
+}
+
+.suggestion-note-body {
+  margin: var(--space-1) 0 0;
+  white-space: pre-line;
+}
+
+.suggestion-note-form,
+.suggestion-id-form {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  margin-bottom: var(--space-4);
+}
+
+.suggestion-note-form textarea {
+  padding: var(--space-2);
+  border: 1px solid var(--border-input);
+  border-radius: var(--radius-sm);
+}
+
+.suggestion-note-form button,
+.suggestion-id-form button {
+  align-self: flex-start;
+}
+
+.suggestion-id-form input {
+  max-width: 8rem;
+}
+
+.suggestion-matches .inline-form {
+  display: block;
+  margin-top: var(--space-1);
+}
+
+@media (max-width: 800px) {
+  .suggestion-review {
+    grid-template-columns: minmax(0, 1fr);
+    gap: var(--space-5);
+  }
+
+  .suggestion-facts th {
+    width: auto;
+  }
 }
 
 @media (max-width: 640px) {

@@ -1,5 +1,6 @@
 from app.models.ai_label_batch import AiLabelBatch
 from app.models.ai_label_evaluation import AiLabelEvaluation
+from app.models.ai_label_reuse import AiLabelReuse, AiReuseCheck
 from app.models.all_day_check_use import AllDayCheckUse
 from app.models.audit_log import AuditLog
 from app.models.auto_onboarding_action_result import AutoOnboardingActionResult
@@ -31,7 +32,7 @@ from app.models.role import Role
 from app.models.role_permission import RolePermission
 from app.models.scheduler import SchedulerJobState, SchedulerLeader
 from app.models.site_visit import SitePageDay, SiteVisitorDay, VisitSalt
-from app.models.suggestion import AnonymousFeedbackDay, Suggestion
+from app.models.suggestion import AnonymousFeedbackDay, Suggestion, SuggestionNote
 from app.models.unsupported_site_report import UnsupportedSiteReport
 from app.models.user import User
 from app.models.user_engagement import (
@@ -46,6 +47,8 @@ from app.models.website import Website
 
 __all__ = [
     "AiLabelBatch",
+    "AiLabelReuse",
+    "AiReuseCheck",
     "AiLabelEvaluation",
     "AllDayCheckUse",
     "CityUniversity",
@@ -84,6 +87,7 @@ __all__ = [
     "SiteVisitorDay",
     "VisitSalt",
     "Suggestion",
+    "SuggestionNote",
     "AnonymousFeedbackDay",
     "UnsupportedSiteReport",
     "User",

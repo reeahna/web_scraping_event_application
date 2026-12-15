@@ -397,3 +397,64 @@ def test_phase6_migration_round_trip_preserves_websites_and_events():
         )
     engine.dispose()
     db_file.unlink(missing_ok=True)
+
+
+def test_suggestion_review_downgrade_keeps_every_note_in_full():
+    """628a79c07ccd: old notes become note rows, and downgrade writes all of a
+    suggestion's notes back into admin_notes without shortening them."""
+    db_file, database_url = _database_url("suggestion_review_round_trip.db")
+    before = _run_alembic(database_url, "upgrade", "628a79c07ccd-1")
+    assert before.returncode == 0, before.stderr
+
+    engine = create_engine(database_url)
+    now = datetime.now(UTC)
+    old_note = "Checked the calendar page. " * 40  # over 1,000 characters
+    with engine.begin() as connection:
+        connection.execute(
+            text(
+                "INSERT INTO suggestions (kind, title, status, admin_notes, is_test, "
+                "created_at, updated_at) "
+                "VALUES ('town', 'Ames', 'new', :notes, 0, :now, :now)"
+            ),
+            {"notes": old_note, "now": now},
+        )
+        suggestion_id = connection.execute(
+            text("SELECT id FROM suggestions WHERE title = 'Ames'")
+        ).scalar_one()
+
+    upgrade = _run_alembic(database_url, "upgrade", "628a79c07ccd")
+    assert upgrade.returncode == 0, upgrade.stderr
+    second = "Emailed the city about their events feed. " * 30
+    third = "Feed confirmed; ready to add."
+    with engine.begin() as connection:
+        bodies = connection.execute(
+            text("SELECT body FROM suggestion_notes WHERE suggestion_id = :id"),
+            {"id": suggestion_id},
+        ).scalars().all()
+        assert bodies == [old_note]
+        for offset, body in ((1, second), (2, third)):
+            connection.execute(
+                text(
+                    "INSERT INTO suggestion_notes (suggestion_id, body, created_at) "
+                    "VALUES (:id, :body, :at)"
+                ),
+                {"id": suggestion_id, "body": body, "at": now.replace(year=now.year + offset)},
+            )
+
+    downgrade = _run_alembic(database_url, "downgrade", "-1")
+    assert downgrade.returncode == 0, downgrade.stderr
+    expected = "\n\n".join([third, second, old_note])
+    assert len(expected) > 2000
+    with engine.connect() as connection:
+        assert (
+            connection.execute(
+                text("SELECT admin_notes FROM suggestions WHERE id = :id"),
+                {"id": suggestion_id},
+            ).scalar_one()
+            == expected
+        )
+
+    reupgrade = _run_alembic(database_url, "upgrade", "head")
+    assert reupgrade.returncode == 0, reupgrade.stderr
+    engine.dispose()
+    db_file.unlink(missing_ok=True)

@@ -130,7 +130,24 @@ def layout_data(make_city, make_website, make_event, make_user, db_session):
             dedup_fingerprint=f"layout:admin:{i}",
             action_url=f"/admin/websites/{website.id}",
         )
-    return {"city": city, "event": events[1]}
+    # A town suggestion with a note, a possible duplicate and a matching town,
+    # so its review page shows every section.
+    from app.models.suggestion import Suggestion, SuggestionNote
+
+    suggestion = Suggestion(
+        user_id=member.id, kind="town", title="Ann Arbor", region="Michigan",
+        university="University of Michigan", details=("Calendars: " + LONG_WORD + "\n") * 3,
+    )
+    db_session.add_all([
+        suggestion,
+        Suggestion(kind="town", title="Ann Arbor", region="MI", university="UMich",
+                   contact_email="visitor@example.com"),
+    ])
+    db_session.commit()
+    db_session.add(SuggestionNote(suggestion_id=suggestion.id, author_id=admin.id,
+                                  body="Checked the city calendar. " + LONG_WORD))
+    db_session.commit()
+    return {"city": city, "event": events[1], "suggestion": suggestion}
 
 
 # Reports what pokes past the right edge, so a failure names the element.
@@ -185,7 +202,8 @@ def test_pages_fit_every_screen(browser_name, live_server, layout_data, client, 
                    "/admin/event-categories", "/admin/notifications",
                    "/admin/notifications?status=unread&severity=error&page=1",
                    "/admin/notifications?page=2", "/admin/scheduler",
-                   "/admin/suggestions"]
+                   "/admin/suggestions",
+                   f"/admin/suggestions/{layout_data['suggestion'].id}"]
     visits = (
         [("guest", None, p) for p in public]
         + [("member", "member@example.com", p) for p in member_pages]

@@ -33,13 +33,19 @@ from tests.extraction_helpers import html_handler, patched_http_fetch
     [
         ("Virtual Book Club", VIRTUAL),
         ("Intro to Grant Writing (Webinar)", VIRTUAL),
+        ("Key Job Search Strategies: Insights for Bioscientists (webinars)", VIRTUAL),
         ("Online Info Session: MBA Program", VIRTUAL),
         ("Livestream: Chancellor's Address", VIRTUAL),
         ("PMP Certification Training in Bloomington, IN", CERTIFICATION),
         ("Lean Six Sigma Green Belt 4-Day Classroom", CERTIFICATION),
+        ("TRAINING | SB 2030: Buildings, Energy and Environment (4 AIA LU/HSW)", CERTIFICATION),
         ("ServSafe Certificate Course", CERTIFICATION),
         ("2026 Midwest Higher Education Conference", CONFERENCE),
         ("Symposium on Rural Health", CONFERENCE),
+        (
+            "10th International Workshop on Materials Analysis and Processing in Magnetic Fields",
+            CONFERENCE,
+        ),
         ("Women in Tech Leadership Summit", CONFERENCE),
         ("Last Day to Drop a Class", DEADLINE),
         ("Registration Closes for Spring Intramurals", DEADLINE),
@@ -73,6 +79,10 @@ from tests.extraction_helpers import html_handler, patched_http_fetch
         ("Medicare 101 Educational Event", PROFESSIONAL),
         ("How to Start a Small Mobile Food Business", PROFESSIONAL),
         ("Grow Your Residual Income!", PROFESSIONAL),
+        ("Holiday Connections: Building Business Relationships.", PROFESSIONAL),
+        ("Job Seekers: Holiday Networking Social", PROFESSIONAL),
+        ("Digit Amputations and Replantation", PROFESSIONAL),
+        ("Distal Humerus Fractures + Cases", PROFESSIONAL),
         ("Toddler Storytime", AUDIENCE),
         ("Smith 2 & Ed 3: Lucky Charms", AUDIENCE),
         ("Movie Night for Cravens Floor 1", AUDIENCE),
@@ -381,6 +391,90 @@ from tests.extraction_helpers import html_handler, patched_http_fetch
         ("Apply to West House", DEADLINE),
         ("Rotaract Club Membership Application \u2013 Open Year-Round", DEADLINE),
         ("Thanksgiving To Go Order Pick Up", DEADLINE),
+        ("Baby Gym", AUDIENCE),
+        ("Movement for Oldish Folks", AUDIENCE),
+        ("Read on the Rug", AUDIENCE),
+        ("Advisor Drop In - Indianapolis", INTERNAL),
+        ("Tech Time Drop-In", INTERNAL),
+        ("One-on-one Career Services Help", INTERNAL),
+        ("Habitat Homeowner Program Informational Meeting", INTERNAL),
+        ("At-Home Wreathmaking Kit (pick-up)", DEADLINE),
+        ("AI in 2026: What Faculty Need to Know", INTERNAL),
+        ("Hannukah Faculty Bagel Brunch", INTERNAL),
+        ("Thriving After Your 40s", AUDIENCE),
+        ("Dream Bus at Creekside Elementary", AUDIENCE),
+        ("Madison Writing Assistance at Hawthorne", INTERNAL),
+        ("Eviction Defense Center @Central Com", INTERNAL),
+        ("ESL Conversation Club @West", INTERNAL),
+        ("Call for Participants: Humanities Data Visualization", DEADLINE),
+        ("Brown Sugar Bakery is perfect for any occasion! Order by Tuesday.", DEADLINE),
+        ("All Aboard the Polar Express! - PROGRAM FULL", DEADLINE),
+        ("Holiday Herbal Tea Support Blends @North (RSVP Full)", DEADLINE),
+        ("Ph.D. Students and Postdocs: AGU Practice Presentations", INTERNAL),
+        ("Dissertation Talk: Toward Physical Audio Scaling", INTERNAL),
+        ("Panama Participant Training", INTERNAL),
+        ("Simon Music Building elevators out of service: December 7 – January 15", INTERNAL),
+        ("Career Mentoring Residency Prep Series: Away Rotations", INTERNAL),
+        ("Communications Committee", INTERNAL),
+        ("Cook County Clerk - Information Table", INTERNAL),
+        ("Spirituality and Religion as We Age", AUDIENCE),
+        ("Postpartum Support Group, December 15", AUDIENCE),
+        ("Central- Read to a Therapy Cat", AUDIENCE),
+        ("Hora de cuentos", AUDIENCE),
+        ("Story Starters Welcome & Wonder: Where curiosity and kindness begin", AUDIENCE),
+        ("Brown Club of Baltimore Holiday Happy Hour", AUDIENCE),
+        ("2027 Brown Club of Boston: Volunteering at Cradles to Crayons", AUDIENCE),
+        ("Memory Screening with ADRC (15-minute appointments)", INTERNAL),
+        ("College Application Workshop", INTERNAL),
+        ("Bilingual Sensation Station / Estación sensorial bilingüe", AUDIENCE),
+        ("Fine Motor Fridays", AUDIENCE),
+        ("Creative Aging Seated Yoga", AUDIENCE),
+        ("Kiwanis Key Club of Bloomington Meeting", AUDIENCE),
+        ("Family Fun Night | Read to the Dogs", AUDIENCE),
+        ("Set Sail!: A Hands-On Collage Workshop for Youth", AUDIENCE),
+        ("VITAL English Language Group - Conversation with Tom B.", INTERNAL),
+        ("Community Health Access Program Drop-in", INTERNAL),
+        ("Eviction & Housing Legal Clinic", INTERNAL),
+        ("BB Practice (Finals)", INTERNAL),
+        ("Senior Study @ Maddock", INTERNAL),
+        ("WFHB Quarterly Meet-up for station volunteers and staff", INTERNAL),
+        ("Bloomington Rotary Club", INTERNAL),
+        ("Sensory Crawl, December 16", AUDIENCE),
+        ("Movers & Shakers: BABY RAVE", AUDIENCE),
+        ("Need Medical Care @Central", INTERNAL),
+        ("Veteran Support Services @Central", INTERNAL),
+        ("American Job Center tabling @ Ives", INTERNAL),
+        ("IDP Luncheon Workshop Series for Postdocs", INTERNAL),
+        ("Improving Consent Form Readability for Human Participants", INTERNAL),
+        ("Campus Mail 101", INTERNAL),
+        ("Sensation Stations", AUDIENCE),
+        ("Dance Party - Scarves and Shaker Eggs", AUDIENCE),
+        ("Girl Scouts of Central Indiana Meeting - New Members Welcome", AUDIENCE),
+        ("Book Chat: Youth Edition", AUDIENCE),
+        ("Mini Class with the Little Gym", AUDIENCE),
+        ("Baby Builders, December 22", AUDIENCE),
+        ("Crafting Hour: Office of Student Life Staff Engagement Committee", INTERNAL),
+        ("Canvas New Quizzes", INTERNAL),
+        ("Design in 7 Student Illustrator Submission", DEADLINE),
+        ("Brown Center for Theoretical Physics & Innovation Seminar featuring Daine Danielson, MIT",
+         CONFERENCE),
+        ("NYC Parks Celebrates World Basketball Day - Youth Coed Clinic", AUDIENCE),
+        ("AAUW Money Smart: Smart Future", PROFESSIONAL),
+        ("Call for Vendors: Spring Arts & Crafts Fair!", DEADLINE),
+        ("Care Talk - Child care & parenting: Navigating co-parenting", INTERNAL),
+        ("2026 LRDC Cross Talk Series: Internal Award Presentation", INTERNAL),
+        ("Beyond Compliance: Practical Strategies for Creating Accessible Course Content",
+         INTERNAL),
+        ("Senior Community Day", AUDIENCE),
+        ("TWW Teaching Hunker (Session #4)", INTERNAL),
+        ("Kindermusik with Beyond Arts & Music", AUDIENCE),
+        ("Central- Sensory Friendly Playtime", AUDIENCE),
+        ("School's Off, Movie's On!", AUDIENCE),
+        ("Discover the Oregon MBA", INTERNAL),
+        ("Tech + Communications: Exploring iSchool & Newhouse Dual Programs", INTERNAL),
+        ("Master of Science in Analytics On-Site Small Group Chat", INTERNAL),
+        ("God of Carnage Rehearsal (event ID# 472033)", INTERNAL),
+        ("God of Carnage Designer Run (event ID# 472600)", INTERNAL),
         ("[CLASS FULL] ELL - Evening Chat", DEADLINE),
         ("Building Hours - RSF", INTERNAL),
         ("EBB Exam Software Drop-In Hour", INTERNAL),
@@ -554,6 +648,79 @@ def test_not_attendable_titles(title, reason):
         "Tech Support Group Improv Show",
         "Alumni in Tech Panel",
         "Full Moon Fever: Tom Petty Tribute",
+        "Baby Gym Rats: Comedy Night",
+        "Read on the Rugby Field: Poetry Picnic",
+        "Advisors and Students Mixer",
+        "Tech Time Travel Film Night",
+        "Pick-Up Basketball",
+        "Faculty vs Students Brunch Trivia",
+        "Elementary Particles at the Planetarium",
+        "Writing Assistance Volunteers Social",
+        "Order by Number: A Comedy Show",
+        "Program Full of Surprises: Holiday Revue",
+        "Talk About Your Dissertation Over Coffee",
+        "Participant Training Day Concert",
+        "Thriving After College: Alumni Panel",
+        # An open panel ("Audience: Everyone") at Drexel: kept.
+        "Research Funding Strategies in the Face of Adversity",
+        "Hora del Cafe",
+        "Senior Salute and hot chocolate bar",
+        "The Dramatics Society Presents: God of Carnage",
+        "Open Rehearsal: Symphony Orchestra",
+        "Fashion Designer Runway Show",
+        "Graduate School Application Workshop",
+        "Brown Club of Rhode Island Holiday Party",
+        "Memory and the Brain: A Lecture",
+        "Sensation: A Dance Showcase",
+        "School of Rock Tribute Night",
+        "Discover the Night Sky: Stargazing",
+        "Small Group Chat with the Poet Laureate",
+        "Sensory Friendly Sunday",
+        "Building Relationships: A Healthy Dating Workshop",
+        "Out of Service: An Elevator Pitch Comedy Night",
+        "Communications Committee Open Mic",
+        "Club Fair Information Table",
+        "Fine Motorcycles of the 1960s: A Film Night",
+        "Pub Crawl for Sensory Science Club",
+        "Rave Reviews: Student Film Showcase",
+        "Veterans Day Concert",
+        "Spotlight on Faculty Composers: A Recital",
+        # A UMN student org event where faculty speak to students: kept.
+        "Faculty Spotlight Lunch and Learn",
+        "Pizza for Postdocs and Grad Students Mixer",
+        "Campus Mailroom Holiday Card Drive",
+        "Open Mic for International Students",
+        "Key Club Records Listening Party",
+        "Creative Writing Workshop: Aging Gracefully in Fiction",
+        "Theater for Youth Empowerment: A Panel",
+        "Legal Clinic Comedy Hour",
+        "Workshop for Job Seekers and Students",
+        "Senior Community Day of Service Kickoff",
+        "Former Girl Scouts Panel: Meeting the Moment",
+        "Youth Edition Hip Hop Showcase Afterparty",
+        "Self-Care Talk and Tea",
+        "RCR Robotics Club Showcase",
+        # Research training graduate students take, and student-facing career and
+        # money events (ChatGPT review of #175).
+        "RCR: The Publication Process: An Editor’s View",
+        "RCR: Evaluating Generative AI for your Research Workflow",
+        "Job Seekers: Internship Fair for Students",
+        "Job Seekers: Networking Night for Recent Graduates",
+        "Money Smart: Budgeting Basics for College Students",
+        "Money Smart Monday: Paying Off Student Loans",
+        "Little Gymnasium Open Skate",
+        "Submission Grappling Open Mat",
+        "Jazz Seminar featuring the Faculty Combo",
+        "Canvas Painting Night",
+        "Staff Picks Movie Night",
+        "Youth Clinic Volunteers Holiday Party",
+        "Money Smart Week Trivia Night",
+        "Rotary Club Pancake Breakfast Fundraiser",
+        "Senior Studio Art Exhibition",
+        "English Language Learners Club Potluck",
+        "How We Age: The Science of Longevity",
+        # A student org's watch-together event at UW: kept.
+        'Attend "How Food Shapes Brain Health As We Age" Together',
         "What Is Cancel Culture?",
         "Adult LEGO® Club",
         "Reading Period Study Break",
@@ -917,6 +1084,57 @@ _COURSE_PREP = (
     "your own course. This session is your last opportunity to place an order before "
     "materials are delivered to Canvas and students are billed."
 )
+
+
+@pytest.mark.parametrize(
+    "venue",
+    ["Virtual/Online Events", "Virtual/Online Workshop", "Online / Virtual", "Virtual Event",
+     "(Online)"],
+)
+def test_online_only_venue_is_left_out(venue):
+    title = "Friends of Bronx River Forest Meeting"
+    assert not_attendable_reason(title=title, venue=venue) == VIRTUAL
+
+
+@pytest.mark.parametrize("venue", ["Virtual/Online Events Room 2", "Online Learning Center"])
+def test_rooms_named_for_online_things_are_kept(venue):
+    assert not_attendable_reason(title="Friends of Bronx River Forest Meeting", venue=venue) is None
+
+
+@pytest.mark.parametrize(
+    "venue",
+    ["Children's Program Room", "Children’s Activity Room", "Youth Program Room",
+     "Owen County Public Library · Youth Services Area, 10 S Montgomery St"],
+)
+def test_childrens_room_venue_is_for_kids(venue):
+    assert not_attendable_reason(title="Train Tuesday", venue=venue) == AUDIENCE
+
+
+@pytest.mark.parametrize(
+    "venue", ["Children's Museum Lobby", "Teen Area", "Program Room", "Youth Hostel Common Room"]
+)
+def test_other_rooms_are_kept(venue):
+    assert not_attendable_reason(title="Train Tuesday", venue=venue) is None
+
+
+@pytest.mark.parametrize(
+    ("title", "venue"),
+    [
+        ("Board Games for All Ages", "Youth Program Room"),
+        ("All-Ages Holiday Sing-Along", "Children's Program Room"),
+        ("Adult Coloring Night", "Children’s Activity Room"),
+        ("Craft Night for Grown-Ups", "Ives Children's Program Room, Ives Main Library"),
+        ("Trivia Night (18+)", "Owen County Public Library · Youth Services Area"),
+    ],
+)
+def test_childrens_room_with_all_ages_or_adult_title_is_kept(title, venue):
+    # An explicit all-ages or adult title outranks the room name (ChatGPT review of #176).
+    assert not_attendable_reason(title=title, venue=venue) is None
+
+
+def test_childrens_room_with_age_limited_all_ages_title_is_still_for_kids():
+    title = "All Ages Storytime (ages 2-5)"
+    assert not_attendable_reason(title=title, venue="Youth Program Room") == AUDIENCE
 
 
 @pytest.mark.parametrize("venue", ["Online - Zoom", "Virtual - Teams", "Zoom - Online",

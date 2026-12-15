@@ -49,6 +49,12 @@
 - `SUPERADMIN_EMAIL` grants Super Administrator, but only on a sign-in that proves
   the address: a provider that verifies it (Google) or an emailed code. Microsoft,
   Facebook, X and Yahoo sign-ins can't claim it.
+- The test account (`TEST_USER_EMAIL`, see `docs/test-user.md`) is marked only by
+  the server after a correct email code for that address, signs in only by email
+  code (social providers are refused for it), and is refused at sign-in if it
+  holds any role but Registered User. Admins cannot give it another role, and
+  `SUPERADMIN_EMAIL` can never be the same address. Its sign-ins stay in the
+  sign-in history and audit log.
 - Registered users hold **zero** administrative permissions by default.
 
 ## OAuth (Phase 14)

@@ -30,7 +30,8 @@ To try the site as an ordinary signed-in person without any of that, set
 `TEST_LOGIN_ENABLED=true`: the sign-in page then has a "Sign in as the test user"
 button for a Registered User account (`TEST_USER_EMAIL`), created on first use.
 It is for development and staging; the app refuses to start with it on when
-`APP_ENV=production`.
+`APP_ENV=production`. On the live site the test account signs in with an email
+code instead; see `docs/test-user.md`.
 
 ### Browser tests
 
@@ -201,7 +202,7 @@ without any of it.
 | `REGISTRATION_ENABLED` | `true` | Whether a first sign-in creates a new account |
 | `SUPERADMIN_EMAIL` | unset | Google address that becomes Super Administrator on sign-in |
 | `TEST_LOGIN_ENABLED` | `false` | "Sign in as the test user" button for development/staging; refused with `APP_ENV=production` |
-| `TEST_USER_EMAIL` | `test-user@bulletin.invalid` | The test user's address |
+| `TEST_USER_EMAIL` | `test-user@bulletin.invalid` | The test account's address. On the live site, an email-code sign-in to it marks the account as the test account (`docs/test-user.md`). Must differ from `SUPERADMIN_EMAIL` |
 | `BROWSER_EXTRACTION_ENABLED` | `false` | Headless-browser fallback for sources that need it |
 | `BROWSER_MAX_CONCURRENT` | `1` | Headless browsers one process runs at once (a few hundred MB each) |
 | `ATTENDABILITY_FILTER_ENABLED` | `true` | Leave out non-events (see above) |
@@ -214,6 +215,7 @@ without any of it.
 | `GROQ_MAX_PROMPT_TOKENS` | `0` (off) | Estimated prompt size a labeling request is cut down to (`6500` suits an 8K tokens-per-minute limit) |
 | `GROQ_EVAL_CANDIDATE_MODEL` | `openai/gpt-oss-20b` | Model the AI labeling page's evaluation compares with `GROQ_MODEL` |
 | `GROQ_FALLBACK_MODEL` | unset (off) | Backup Groq model (its own free quota) used only while `GROQ_MODEL` is rate limited. It gives provisional categories to events `GROQ_MODEL` has never labeled, never hides an event or replaces a label or override, and every event it labels stays queued for `GROQ_MODEL` to verify |
+| `AI_LABEL_REUSE_MODE` | `off` | Category reuse for repeated events: `off`, `shadow` (records what reuse would do, changes no event, still sends every event to the model) or `on`. Only the category is reused, never keep/hide. See `../docs/ai-label-reuse.md` |
 | `GEMINI_API_KEY` | unset | AI categorization with Gemini, when no Groq key is set |
 | `GEMINI_FALLBACK_MODEL` | unset | Second Gemini model to try when the main one answers 503 "overloaded" |
 | `GEOCODING_ENABLED`, `GEOCODING_PROVIDER` | off | Fill in map coordinates from addresses |

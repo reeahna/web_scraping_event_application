@@ -452,6 +452,50 @@ def test_feedback_form(open_page, site):
     expect(page.locator(".flash")).to_be_visible()
 
 
+def test_test_account_reset_asks_for_confirmation(open_page, site, make_user, db_session,
+                                                  live_server):
+    from app.config import get_settings
+    from app.services.auth import create_session
+
+    tester = make_user(email="tester@example.invalid", role_name=REGISTERED_USER)
+    tester.is_test_account = True
+    db_session.add(SavedEvent(user_id=tester.id, event_id=site["events"][0].id))
+    db_session.commit()
+    page = open_page()
+    page.context.add_cookies([{
+        "name": get_settings().session_cookie_name,
+        "value": create_session(db_session, tester),
+        "url": live_server,
+    }])
+    page.goto("/account")
+
+    zone = page.locator(".test-account-zone")
+    reset = zone.get_by_role("button", name="Reset the test account")
+    expect(reset).to_be_hidden()
+    zone.locator("summary").click()
+    expect(zone.get_by_text("Saved events", exact=True)).to_be_visible()
+    expect(zone.get_by_text("Its sign-in history and the audit log")).to_be_visible()
+
+    # Nothing is sent until the confirmation word is typed (a wrong word is
+    # refused by the server too: tests/test_test_account.py).
+    reset.click()
+    expect(page).to_have_url(re.compile(r"/account$"))
+    assert page.evaluate("document.getElementById('reset_confirmation').validity.valueMissing")
+    assert db_session.query(SavedEvent).filter_by(user_id=tester.id).count() == 1
+
+    page.locator("#reset_confirmation").fill("RESET")
+    page.get_by_role("button", name="Reset the test account").click()
+    expect(page.locator(".flash")).to_contain_text("The test account has been reset.")
+    db_session.expire_all()
+    assert db_session.query(SavedEvent).filter_by(user_id=tester.id).count() == 0
+
+
+def test_ordinary_accounts_have_no_reset(open_page, site):
+    page = open_page("member")
+    page.goto("/account")
+    expect(page.locator(".test-account-zone")).to_have_count(0)
+
+
 # ---------------------------------------------------------------- admin
 
 
@@ -504,6 +548,31 @@ def test_admin_menus_open_one_at_a_time(open_page, site, screen):
     sources.get_by_role("link").first.click()
     page.wait_for_load_state()
     assert "/admin/" in page.url
+
+
+def test_admin_reviews_a_suggestion(open_page, site, db_session):
+    from app.models.suggestion import Suggestion
+
+    original = Suggestion(kind="bug", title="Map stays grey", details="On the town page.")
+    again = Suggestion(kind="bug", title="Map stays grey", details="Same on iPhone.")
+    db_session.add_all([original, again])
+    db_session.commit()
+
+    page = open_page("admin")
+    page.goto(f"/admin/suggestions/{again.id}")
+    page.locator("#note-body").fill("Seen on Safari only.")
+    page.get_by_role("button", name="Add note").click()
+    expect(page.locator(".flash")).to_contain_text("Note added")
+    expect(page.locator(".suggestion-notes")).to_contain_text("Seen on Safari only.")
+
+    page.locator("#status").select_option("needs_info")
+    page.get_by_role("button", name="Save status").click()
+    expect(page.locator(".suggestion-history")).to_contain_text("New to Needs more info")
+
+    page.get_by_role("button", name=f"Mark as a duplicate of #{original.id}").click()
+    expect(page.locator(".flash")).to_contain_text(f"duplicate of #{original.id}")
+    page.get_by_role("link", name=re.compile(f"#{original.id} Map stays grey")).click()
+    expect(page.locator("body")).to_contain_text("Also asked by 1 other")
 
 
 def test_admin_confirmation_can_be_declined(open_page, site, db_session):

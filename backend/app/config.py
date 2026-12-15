@@ -74,10 +74,14 @@ class Settings(BaseSettings):
     # one-time state record, so this keeps an anonymous visitor from filling
     # that table.
     sign_in_starts_per_15_minutes: int = 30
-    # A "Sign in as the test user" button on the sign-in page, for trying the
-    # site as an ordinary signed-in person in development or staging without a
-    # Google/Microsoft/Facebook account. The account (TEST_USER_EMAIL, a
-    # Registered User) is created on its first use. Anyone who can reach the
+    # The test account (app.services.test_user): an ordinary Registered User
+    # for trying the site while signed in. TEST_USER_EMAIL names it. On the
+    # live site its holder signs in with an email code like anyone else, which
+    # proves they hold that inbox; only then is the account marked as the test
+    # account. The default is an .invalid address that can receive no mail.
+    #
+    # TEST_LOGIN_ENABLED adds a "Sign in as the test user" button to the
+    # sign-in page, for development or staging only. Anyone who can reach the
     # page can use the button, so the app refuses to start with it on when
     # APP_ENV=production.
     test_login_enabled: bool = False
@@ -95,6 +99,21 @@ class Settings(BaseSettings):
     visit_tracking_enabled: bool = True
     visit_flush_seconds: int = 60
     visit_retention_days: int = 180
+
+    # Process memory. Each process (web, scheduler) logs its resident memory
+    # every `memory_log_seconds` (0 turns the line off). The scheduler restarts
+    # itself when it is idle and over `scheduler_recycle_rss_mb` (0 turns that
+    # off) after at least `scheduler_recycle_min_uptime_seconds`; start.sh
+    # starts it again within seconds and the web server is not touched.
+    memory_log_seconds: int = 3600
+    scheduler_recycle_rss_mb: int = 250
+    scheduler_recycle_min_uptime_seconds: int = 3600
+    # The web worker restarts itself once it is over `web_recycle_rss_mb`
+    # after at least `web_recycle_min_uptime_seconds`. 0 (the default) turns
+    # that off; start.sh turns it on, because only there does a gunicorn
+    # master hold the socket and start a new worker at once.
+    web_recycle_rss_mb: int = 0
+    web_recycle_min_uptime_seconds: int = 120
 
     # Restricted browser-assisted recovery (app.services.browser_recovery).
     # Off by default: the restricted Playwright fetch strategy exists but is
@@ -210,6 +229,14 @@ class Settings(BaseSettings):
     # override, and every event it labels stays queued for groq_model to
     # verify. Not enabled until the evaluation results are reviewed.
     groq_fallback_model: str | None = None
+    # Category reuse (app.services.ai_label_reuse): give a waiting event the
+    # category that genuine main-model labels already agree on for the very
+    # same words in the same town and source, instead of asking the model
+    # again. "off" (default) runs none of it; "shadow" only records what it
+    # would have done (every event is still sent to the model and no event is
+    # changed), so its agreement with the model can be measured; "on" applies
+    # it. Category only: a reused label never hides or shows an event.
+    ai_label_reuse_mode: str = "off"
 
     # Asynchronous geocoding (app.services.geocoding). Disabled by default: the
     # application is fully functional without it and no live third-party
@@ -397,6 +424,15 @@ class Settings(BaseSettings):
                 "TEST_LOGIN_ENABLED lets anyone sign in without a password and "
                 "cannot be used with APP_ENV=production."
             )
+        return self
+
+    @model_validator(mode="after")
+    def _test_account_is_never_the_superadmin(self) -> "Settings":
+        # The test account must stay an ordinary Registered User, and the
+        # SUPERADMIN_EMAIL address is made a Super Administrator on sign-in.
+        test, admin = self.test_user_email, self.superadmin_email
+        if test and admin and test.strip().lower() == admin.strip().lower():
+            raise ValueError("TEST_USER_EMAIL must not be the SUPERADMIN_EMAIL address.")
         return self
 
     @model_validator(mode="after")

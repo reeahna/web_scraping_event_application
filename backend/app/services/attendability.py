@@ -26,7 +26,7 @@ from urllib.parse import urlsplit
 
 from sqlalchemy.orm import Session
 
-from app.extraction.locations import is_online_only_location
+from app.extraction.locations import is_online_only_location, without_meeting_details
 from app.extraction.normalize import ONLINE_LOCATION_MARKER
 
 VIRTUAL = "virtual"
@@ -58,7 +58,7 @@ _CANCELLED_TITLE = _rx(
 # "Virtual reality" and "virtual tour of an exhibit you are standing in" are the
 # classic false positives, so "virtual reality/VR" is carved out.
 _VIRTUAL_TITLE = _rx(
-    r"\b(virtual(?!\s+reality)|online|webinar|web\s*cast|livestream(ed)?|live[- ]stream(ed)?|"
+    r"\b(virtual(?!\s+reality)|online|webinars?|web\s*cast|livestream(ed)?|live[- ]stream(ed)?|"
     r"zoom|teleconference)\b"
 )
 # A venue that names only platforms, in two or more parts: "Online - Zoom",
@@ -91,17 +91,22 @@ _VIRTUAL_DESCRIPTION = _rx(
 # "Summit" is also a place name ("Sunset at the Summit"), hence the lookbehinds.
 _CONFERENCE_TITLE = _rx(
     r"\b(conferences?|conferencia|symposium|colloquium|convention|(?<!the )(?<!at )summit|"
-    r"trade show|seminar series|grand rounds|journal club|"
+    r"trade show|seminar series|grand rounds|journal club|international workshop on|"
     r"(attendee|exhibitor|vendor|sponsor) registration)\b|"
     # A research talk: "Materials Seminar", "CCBB Seminar Speaker", "Seminar: ..."
-    r"\bseminar\b(\s+speaker|\s*[:\-–|])|\w\s+seminar\s*$|^\s*seminar\b"
+    r"\bseminar\b(\s+speaker|\s*[:\-–|])|\w\s+seminar\s*$|^\s*seminar\b|"
+    # "Brown Center for Theoretical Physics & Innovation Seminar featuring Daine Danielson".
+    r"\b(physics|chemistry|mathematics|biology|engineering|computer science)\b[\w &]{0,30}"
+    r"\bseminar featuring\b"
 )
 
 # --- certifications and professional courses ---------------------------------
 _CERTIFICATION_TITLE = _rx(
     r"\b(certification|certificate (program|course|training)|accreditation|"
     r"credential(ing)?|exam prep|test prep|ceus?|continuing education|cpe credits?|licensure|"
-    r"pmp|capm|itil|six sigma|scrum master|safe agilist|prince2|cissp|comptia|cert prep)\b"
+    r"pmp|capm|itil|six sigma|scrum master|safe agilist|prince2|cissp|comptia|cert prep|"
+    # Architects' continuing-education units: "SB 2030 ... (4 AIA LU/HSW)".
+    r"aia lu)\b"
 )
 
 # --- aimed at working professionals, or at money rather than fun --------------
@@ -133,6 +138,17 @@ _PROFESSIONAL_TITLE = _rx(
     r"project echo|"
     r"(grow|strengthen|start|scale|build) (a |your )?(small )?(\w+ ){0,2}business|"
     r"business owners?|small business working session|money is expensive|"
+    # "Holiday Connections: Building Business Relationships."
+    r"building business relationships|"
+    # "AAUW Money Smart: Smart Future" (the AAUW's personal finance series for
+    # working women; a campus "Money Smart" budgeting talk for students stays).
+    r"aauw money smart|"
+    # A public library's "Job Seekers: Holiday Networking Social" series for adults
+    # out of work, unless the title names students, interns or graduates. And
+    # orthopedic residents' lectures ("Digit Amputations and Replantation",
+    # "Distal Humerus Fractures + Cases").
+    r"^\s*job seekers?(?=\s*:)(?!.*\b(students?|internships?|interns?|graduates?|grads?|campus|"
+    r"career fair)\b)|replantation|(distal|proximal) (humerus|radius|ulna|femur|tibia)|"
     r"for (executives|people leaders|managers|supervisors)|project management|buying event|"
     r"access mba)\b"
 )
@@ -180,11 +196,41 @@ _AUDIENCE_TITLE = _rx(
     r"teensy weensy|^\s*family time(?=\s*$)|youth research class(es)?|music (and|&) movement|"
     # "Art for Little Ones", "Tiny to Two", "Little Makers", "Senior Cardio Sculpt".
     r"for little ones|tiny to two|^\s*little makers|senior cardio|"
+    # "Baby Gym", "Thriving After Your 40s", "Dream Bus at Creekside Elementary".
+    # "Movement for Oldish Folks", "Read on the Rug".
+    r"\boldish folks\b|^\s*read on the rug\b|"
+    r"^\s*baby gym\s*$|after your [4-9]0s|\bat [\w'’]+ elementary( school)?\s*$|"
     # "1st and 2nd Grade Book Club", "Little Builders: Books and Block Play", "Youth
     # Chess Club", "Matt Heaton Family Sing-along", "Read to a Dog!", "Rainbow Elders".
     r"\d(st|nd|rd|th)( (and|&) \d(st|nd|rd|th))? grade|block play|"
     r"^\s*youth (chess|animation|art|lego|coding) club|family sing-?along|"
-    r"^\s*read to (a dog|dogs|cats)|rainbow elders|"
+    # "Central- Read to a Therapy Cat", "Hora de cuentos", "Story Starters Welcome &
+    # Wonder", "Brown Club of Baltimore Holiday Happy Hour".
+    r"^\s*([\w ]+-\s*)?read to (a (therapy )?(dog|cat)|(therapy )?(dogs|cats))|rainbow elders|"
+    # "Bilingual Sensation Station", "School's Off, Movie's On!" (a library school-break
+    # movie for kids).
+    # "Kindermusik with Beyond Arts & Music", "Central- Sensory Friendly Playtime".
+    # "Spirituality and Religion as We Age", "Postpartum Support Group, December 15".
+    r"\bas we age\s*$|\bpostpartum support\b|"
+    # "Fine Motor Fridays", "Sensory Crawl, December 16", "Movers & Shakers: BABY RAVE".
+    r"^\s*fine motor\b|^\s*sensory crawl\b|\bbaby rave\b|"
+    # "Creative Aging Seated Yoga", "Kiwanis Key Club of Bloomington Meeting" (a high
+    # school club), "Family Fun Night | Read to the Dogs", "... Workshop for Youth".
+    r"\bcreative aging\b|\bkey club (of|meeting)\b|\bread to the (dogs|cats)\s*$|\bfor youth\s*$|"
+    r"\bkindermusik\b|\bsensory[- ]friendly playtime\b|"
+    r"\bsensation stations?\b|^\s*school['’]s off\b|"
+    # "Dance Party - Scarves and Shaker Eggs" (toddlers), "Senior Community Day".
+    r"\bshaker eggs?\b|^\s*senior community day\s*$|"
+    # "Girl Scouts of Central Indiana Meeting - New Members Welcome", "Book Chat:
+    # Youth Edition".
+    r"\b(girl|boy) scouts of [\w ]+ meeting\b|\byouth edition\s*$|"
+    # "Mini Class with the Little Gym" (a children's gym franchise).
+    r"\bthe little gym\b|"
+    # "Baby Builders, December 22" (a library's block play for babies).
+    r"^\s*baby builders\b|"
+    # "NYC Parks Celebrates World Basketball Day - Youth Coed Clinic".
+    r"\byouth (coed )?clinic\s*$|"
+    r"^\s*hora de cuentos\b|^\s*story starters\b|\bbrown club of (?!(rhode island|providence)\b)|"
     # "Time for A,B,C's & 1,2,3's", "Youth Drop-in Chess", "Memory Cafe".
     r"a, ?b, ?c['’]?s|^\s*youth drop[- ]in chess|^\s*memory caf[eé]|"
     # "Bilingual Baby Bounce", "Building Little Readers", "Discovery Tykes", "Little
@@ -221,6 +267,17 @@ _AUDIENCE_TITLE = _rx(
 # "All-Ages Day at the Southwest Teen Space", "Board Games for All Ages": the
 # title itself says everyone is welcome, so a word like "teen" (here the room's
 # name) doesn't make it a program for one age group. Only the title counts.
+# A library's room for children's programs: "Children's Program Room", "Children’s
+# Activity Room", "Owen County Public Library · Youth Services Area".
+_CHILDREN_ROOM_VENUE = _rx(
+    r"\b(children['’]?s|kids['’]?|youth) (activity|program|programming|story) room\b|"
+    r"\byouth services area\b"
+)
+
+# A title that invites grown-ups keeps an event in a children's room listed:
+# "Adult Coloring Night", "Board Games for All Ages" (see _open_to_all_ages).
+_ADULT_TITLE = _rx(r"\b(adults?|grown[- ]?ups?|18\s*\+|21\s*\+)")
+
 _ALL_AGES_TITLE = _rx(r"\ball[- ]ages\b")
 
 # A title that says "all ages" but still states an age limit ("All Ages Teen
@@ -278,6 +335,24 @@ _SERVICE_TITLE = _rx(
     # Advising | FlexMed Drop-Ins", "ISS Study Week + Express Travel Signatures".
     r"\blawyer in the library\b|\bmasshire\b|\badvising\b.*\bdrop[- ]ins?\b|"
     r"\btravel signatures?\b|"
+    # "Madison Writing Assistance at Hawthorne", "Eviction Defense Center @Central Com",
+    # "ESL Conversation Club @West".
+    # "Advisor Drop In - Indianapolis", "Tech Time Drop-In", "One-on-one Career Services
+    # Help", "Habitat Homeowner Program Informational Meeting".
+    r"^\s*advisor drop[- ]in\b|^\s*tech time drop[- ]in\s*$|^\s*one-on-one career services\b|"
+    r"\bhomeowner program informational\b|"
+    # "Memory Screening with ADRC (15-minute appointments)", "College Application
+    # Workshop" (a high school program at a library teen center).
+    r"\bmemory screening\b|^\s*college application workshop\b|"
+    # "Cook County Clerk - Information Table".
+    r"\bclerk\b.*\binformation table\s*$|"
+    # "Need Medical Care @Central", "Veteran Support Services @Central", "American
+    # Job Center tabling @ Ives" (help tables at a library branch).
+    # "VITAL English Language Group - Conversation with Tom B.", "Community Health
+    # Access Program Drop-in", "Eviction & Housing Legal Clinic".
+    r"\benglish language group\b|\bhealth access program\b|\blegal clinic\s*$|"
+    r"^\s*need medical care\b|^\s*veteran support services\b|\bamerican job center\b|"
+    r"\bwriting assistance at\b|\beviction defense center\b|^\s*esl conversation\b|"
     # "Nutritious U Food Pantry (West Bank Skyway)", "West Bank Skyway December 8
     # Clothing Closet", "Pop-up Counselor: Dr. Dylan Harrell".
     r"\bfood pantry\s*(\([^)]*\))?\s*$|\bclothing closet\s*$|^\s*pop-?up counselor\b|"
@@ -298,6 +373,10 @@ _SERVICE_TITLE = _rx(
     # How to apply to a program: "Learn How to Apply for the 2027 Rural
     # Placemaking Studio", "MBA Information Session".
     r"\b(learn )?how to apply\b|\binfo(rmation(al)?)? sessions?\b|"
+    # "Discover the Oregon MBA", "Master of Science in Analytics On-Site Small Group Chat".
+    r"^\s*discover the [\w ]+ mba\b|\bon-site small group chat\b|"
+    # "Tech + Communications: Exploring iSchool & Newhouse Dual Programs".
+    r"\bexploring [\w &]+ dual (degree )?programs?\b|"
     r"\b(volunteer|new member|mentor|tutor|employee) (orientation|training)\b|"
     r"\borientation session\b|"
     # Appointments with a clinic or service: "Corvalan Collab_Individual Clients".
@@ -341,6 +420,8 @@ _STUDENT_DRAW = _rx(
 
 # --- deadlines, academic-calendar dates and reminders --------------------------
 _DEADLINE_TITLE = _rx(
+    # "Design in 7 Student Illustrator Submission".
+    r"\b(student|artist|illustrator|poster|abstract) submissions?\s*$|"
     r"\b(deadline|reminder|"
     r"(registration|enrollment|enrolment|applications?|submissions?|nominations?|"
     r"sign[- ]?ups?|proposals?|abstracts?|rsvps?)\s+(is\s+|are\s+)?(now\s+)?"
@@ -377,7 +458,13 @@ _DEADLINE_TITLE = _rx(
     # to West House", "Rotaract Club Membership Application", "Thanksgiving To
     # Go Order Pick Up".
     r"\bopen call to artists\b|"
-    r"\bcall for (proposals|artists|papers|submissions|entries)\b|^\s*register for\b|"
+    # "Call for Participants: Humanities Data Visualization", "... Order by Tuesday.",
+    # "All Aboard the Polar Express! - PROGRAM FULL", "Herbal Tea Blends (RSVP Full)".
+    r"^\s*call for participants\b|\border by (mon|tues|wednes|thurs|fri|satur|sun)day\b|"
+    # "At-Home Wreathmaking Kit (pick-up)".
+    r"\(pick-?up\)\s*$|"
+    r"\bprogram full\s*$|\(rsvp full\)\s*$|"
+    r"\bcall for (proposals|artists|papers|submissions|entries|vendors)\b|^\s*register for\b|"
     r"\[\w+ sign-?ups\]|^\s*apply (to|for)\b|\bmembership application\b|"
     r"\bapply\b.*\btoday!?\s*$|\border pick ?-?up\b|^\s*\[(class )?full\]|^\s*tour full\b"
 )
@@ -487,6 +574,34 @@ _INTERNAL_TITLE = _rx(
     # "OB-GYN POCUS Practice".
     r"^\s*defense announ\w*ment\b|\bmandatory\)? training\b|^\s*exec interviews\b|"
     r"\bpocus practice\b|"
+    # "Ph.D. Students and Postdocs: AGU Practice Presentations", "Dissertation Talk:
+    # Sensing Molecules", "Panama Participant Training".
+    r"\bpractice presentations?\b|^\s*dissertation talk\b|\bparticipant training\s*$|"
+    # "AI in 2026: What Faculty Need to Know", "Hannukah Faculty Bagel Brunch".
+    r"\bwhat faculty need to know\b|\bfaculty (bagel )?(brunch|breakfast)\b|"
+    # "God of Carnage Rehearsal (event ID# 472033)", "God of Carnage Designer Run".
+    r"\brehearsal \(event id#|\bdesigner run\b|"
+    # "Simon Music Building elevators out of service: December 7 - January 15",
+    # "Career Mentoring Residency Prep Series: Away Rotations", "Communications Committee".
+    r"\belevators? out of service\b|\bresidency prep\b|"
+    # "IDP Luncheon Workshop Series for Postdocs",
+    # "Improving Consent Form Readability for Human Participants", "Campus Mail 101".
+    r"\bfor postdocs\s*$|\bconsent form readability\b|"
+    r"^\s*campus mail\b|"
+    # "BB Practice (Finals)" (a team's practice booking), "Senior Study @ Maddock",
+    # "WFHB Quarterly Meet-up for station volunteers and staff", "Bloomington Rotary Club".
+    r"^\s*bb practice\b|^\s*senior study\b|\bfor (station )?volunteers and staff\b|"
+    r"^\s*[\w ]+ rotary club\s*$|"
+    # "TWW Teaching Hunker (Session #4)" (writing sessions for instructors).
+    r"\bteaching hunker\b|"
+    # Employee and researcher programs: "Care Talk - Child care & parenting: ...",
+    # "LRDC Cross Talk Series: Internal Award Presentation", "Beyond Compliance:
+    # Practical Strategies for Creating Accessible Course Content".
+    # "Crafting Hour: Office of Student Life Staff Engagement Committee", "Canvas New
+    # Quizzes" (an instructor training).
+    r"\bstaff engagement committee\b|^\s*canvas new quizzes\b|"
+    r"^\s*care talk\s*-|\binternal award\b|\baccessible course content\b|"
+    r"^\s*(communications|finance|steering|planning|membership|budget) committee\s*$|"
     # "Officer Check In - Indianapolis", "MCBGP first-year rotation reports", "Faculty
     # Entrepreneur Connect", "Your Teaching, Your Evidence, Your SoTL Story", "Teaching
     # Book Club Fall 2026".
@@ -660,8 +775,15 @@ def not_attendable_reason(
     if _THEME_PERIOD_TITLE.search(title):
         return DEADLINE
     if (
-        _AUDIENCE_TITLE.search(title) and not _open_to_all_ages(title)
-    ) or _FLOOR_PAIR_TITLE.search(title):
+        (_AUDIENCE_TITLE.search(title) and not _open_to_all_ages(title))
+        or _FLOOR_PAIR_TITLE.search(title)
+        or (
+            venue
+            and _CHILDREN_ROOM_VENUE.search(venue)
+            and not _open_to_all_ages(title)
+            and not _ADULT_TITLE.search(title)
+        )
+    ):
         return AUDIENCE
     if _ACADEMIC_TALK_TITLE.search(title) and not _PERFORMANCE_OR_HANDS_ON.search(title):
         return CONFERENCE
@@ -709,22 +831,69 @@ def event_not_attendable_reason(event) -> str | None:
     )
 
 
-def hide_unattendable_events(db: Session, *, apply: bool) -> list[tuple[Any, str]]:
+_LOCATION_FIELDS = ("venue", "address", "corrected_venue", "corrected_address")
+
+
+def stored_meeting_details_cleanup(event) -> dict[str, str | None]:
+    """What taking meeting links, meeting IDs and passcodes out of a stored
+    event's venue and address (and their admin corrections) would leave, as
+    {field: new value}, keeping any physical place written with them. Empty
+    when there is nothing to take out. Changes nothing."""
+    changes: dict[str, str | None] = {}
+    for field in _LOCATION_FIELDS:
+        cleaned, found = without_meeting_details(getattr(event, field))
+        if found:
+            changes[field] = cleaned
+    return changes
+
+
+def remove_stored_meeting_details(event) -> dict[str, str | None]:
+    """Apply stored_meeting_details_cleanup to the event. A change to what a
+    visitor sees (the public venue or address) marks the event's content as
+    updated, like any other change to its details."""
+    from app.services.event_freshness import mark_if_changed, visitor_snapshot
+
+    changes = stored_meeting_details_cleanup(event)
+    if changes:
+        before = visitor_snapshot(event)
+        for field, value in changes.items():
+            setattr(event, field, value)
+        mark_if_changed(event, before)
+    return changes
+
+
+def hide_unattendable_events(
+    db: Session, *, apply: bool, cleaned: list[tuple[Any, dict]] | None = None
+) -> list[tuple[Any, str]]:
     """Find active, unarchived events that are not attendable; deactivate them
     when `apply` is set. Returns (event, reason) for each one found, so a dry
     run can be reviewed first. Used to clean up events imported before the
     import-time filter existed. Reads the events in batches
-    (app.services.event_sweeps), so memory stays flat as the table grows."""
+    (app.services.event_sweeps), so memory stays flat as the table grows.
+
+    It also takes meeting links and passcodes out of every active event's
+    venue and address (with `apply`; a dry run only reports it), so details
+    stored before the import rule existed stop showing without waiting for the
+    source to be imported again. Each such event is appended to `cleaned`, when
+    given, as (event, {field: value it is or would be set to})."""
     from app.services.event_sweeps import active_event_batches
 
     found: list[tuple[Any, str]] = []
     for batch in active_event_batches(db):
         for event in batch:
+            # Decided on the stored values: a venue that is only a meeting
+            # link marks the event as online.
             reason = event_not_attendable_reason(event)
             if reason:
                 found.append((event, reason))
                 if apply:
                     event.is_active = False
+            if apply:
+                changes = remove_stored_meeting_details(event)
+            else:
+                changes = stored_meeting_details_cleanup(event)
+            if changes and cleaned is not None:
+                cleaned.append((event, changes))
         # Committing each batch keeps its work if the process is stopped part
         # way, and lets the unchanged events of the batch be freed.
         if apply:
