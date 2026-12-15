@@ -259,9 +259,10 @@ def test_the_favicon_is_the_serif_b_not_the_old_purple_one(client):
     assert "#394a35" in svg and "#f8f6f1" in svg
 
 
-def test_signed_out_suggest_link_goes_through_sign_in(client):
+def test_signed_out_suggest_link_goes_straight_to_the_form(client):
+    # Towns can be suggested without an account, so no sign-in detour.
     html = client.get("/").text
-    assert 'href="/auth/login?next=%2Fsuggest">Suggest a town' in html
+    assert 'href="/suggest">Suggest a town' in html
 
 
 # --- "things to do in <town>" pages ---------------------------------------------
