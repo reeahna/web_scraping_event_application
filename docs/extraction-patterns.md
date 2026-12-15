@@ -120,8 +120,18 @@ Every stored event date and time is the event's **local wall clock**, and
   stored as a place. Normalization leaves it empty, never fills a home venue for
   that event, and records `venue:online_location` in the history, which the
   attendability filter reads as an online-only event (excluded like one whose
-  venue says "Online"). A value that also names a place ("Kirk Hall and Online")
-  is kept.
+  venue says "Online"). This includes a kind of session ("Virtual workshop",
+  "Online class") and an online venue followed by a note on how to join that
+  names a link, email or registration and holds no digits ("Virtual workshop -
+  see reminder email for link", "Online (link sent after you register)"). A
+  value that also names a place ("Kirk Hall and Online", "Online - Room 220") is
+  kept.
+- **Venues from event pages on a preview**: a preview stores, in its run's
+  `quality["detail_venues"]`, one row per event whose detail page it opened (at
+  most 50): the venue and address after normalization, whether that is a place,
+  online or nothing found, whether meeting details were removed, and whether the
+  import would hide the event. The run page shows them as "Venues from event
+  pages". The page's raw location text is never stored.
 - **Meeting links and passcodes** (`without_meeting_details` in
   `app/extraction/locations.py`): a Zoom, Teams, Google Meet or Webex link, a
   written meeting ID or a passcode is never stored as a venue or address,

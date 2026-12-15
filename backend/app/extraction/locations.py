@@ -29,18 +29,50 @@ _PLACEHOLDER_RE = re.compile(
 
 _MAX_VENUE_LENGTH = 200
 
+# The kind of session an online venue may name: "Virtual workshop",
+# "Online class".
+_SESSION_KIND = (
+    r" (workshops?|sessions?|meetings?|class(es)?|programs?|seminars?|lectures?|"
+    r"presentations?|trainings?|webinars?|events?|gatherings?|talks?|tours?)"
+)
+
 # A venue or address that names an online platform or stream and no place:
-# "Online", "Zoom", "Livestream", "Via Live Webcast". It is not a physical
+# "Online", "Zoom", "Livestream", "Via Live Webcast", "Virtual workshop". It is not a physical
 # venue. A value that also names a place ("Kirk Hall and Online") is a hybrid
 # event's and does not match.
 _ONLINE_ONLY_RE = re.compile(
-    r"^\s*\(?\s*(via\s+)?(online( event| only)?|virtual( event| only)?|zoom( meeting)?|"
+    r"^\s*\(?\s*(via\s+)?((online|virtual)( event| only|" + _SESSION_KIND + r")?|zoom( meeting)?|"
     r"microsoft teams|teams|webex|google meet|livestream|web(inar)?|internet|tbd online|"
     r"to be announced online|(live\s+)?web\s*cast|live[- ]?stream(ed)?|"
     # NYC Parks lists its online meetings at "Virtual/Online Events".
     r"(virtual\s*/\s*online|online\s*/\s*virtual)( events?| workshops?)?)\s*\)?\s*\.?\s*$",
     re.IGNORECASE,
 )
+
+
+# An online venue followed by a note on how to join, and no place: "Virtual
+# workshop - see reminder email for link", "Online (link sent after you
+# register)". The note must name a link, email or registration and hold no
+# digits, so "Online - Room 220" or "Zoom and Kirk Hall" stay as they are.
+_JOIN_NOTE_SPLIT_RE = re.compile(r"\s+[-\u2013\u2014]\s+|\s*[:;,(]\s*")
+_JOIN_NOTE_RE = re.compile(
+    r"\b(links?|e-?mails?|emailed|register(ed|ing)?|registration|rsvp|invite|invitation|"
+    r"instructions|details|login|log-in|sign[- ]?up)\b",
+    re.IGNORECASE,
+)
+
+
+def _online_with_join_note(text: str) -> bool:
+    parts = _JOIN_NOTE_SPLIT_RE.split(text, maxsplit=1)
+    if len(parts) != 2:
+        return False
+    head, note = parts[0].strip(), parts[1].strip(" )")
+    return (
+        bool(head)
+        and bool(_ONLINE_ONLY_RE.match(head))
+        and bool(_JOIN_NOTE_RE.search(note))
+        and not re.search(r"\d", note)
+    )
 
 
 def is_placeholder_venue(value: Any) -> bool:
@@ -119,7 +151,7 @@ def without_meeting_details(value: Any) -> tuple[Any, bool]:
     text = re.sub(r"\(\s*\)|\[\s*\]", " ", text)
     text = re.sub(r"\s+", " ", text).strip()
     text = _trim_online_words(text)
-    if not text or _ONLINE_ONLY_RE.match(text):
+    if not text or _ONLINE_ONLY_RE.match(text) or _online_with_join_note(text):
         return None, True
     return text, True
 
@@ -132,7 +164,7 @@ def is_online_only_location(value: Any) -> bool:
     text = strip_to_text(value)
     if not text:
         return False
-    if _ONLINE_ONLY_RE.match(text):
+    if _ONLINE_ONLY_RE.match(text) or _online_with_join_note(text):
         return True
     if has_meeting_details(value):
         cleaned, _ = without_meeting_details(value)

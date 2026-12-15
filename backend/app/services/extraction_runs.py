@@ -49,6 +49,7 @@ from app.extraction.browser import (
 from app.extraction.dedup import dedupe_within_run
 from app.extraction.detail_pages import (
     DETAIL_SELECTORS_DISABLED_WARNING,
+    detail_page_venue_rows,
     enrich_with_detail_pages,
     has_detail_field_selectors,
 )
@@ -1277,7 +1278,16 @@ async def preview_extraction_detailed(
         pattern_name=config.pattern_name,
         run_type="preview",
         status=status,
-        quality=quality.as_dict(),
+        quality={
+            **quality.as_dict(),
+            "detail_venues": detail_page_venue_rows(
+                outcome.outcomes,
+                config,
+                hidden_reason=candidate_not_attendable_reason
+                if get_settings().attendability_filter_enabled
+                else None,
+            ),
+        },
         source_url=config.api_endpoint or config.listing_url or "",
         final_url=outcome.last_response.final_url if outcome.last_response else None,
         events_found=len(outcome.outcomes),

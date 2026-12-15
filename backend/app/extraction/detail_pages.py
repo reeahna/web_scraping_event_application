@@ -20,6 +20,8 @@ JSON feed, which has no card to select a link from) falls back to its
 from __future__ import annotations
 
 import dataclasses
+from collections.abc import Callable
+from typing import Any
 from urllib.parse import urljoin, urlsplit
 
 from bs4 import BeautifulSoup
@@ -135,3 +137,57 @@ async def enrich_with_detail_pages(
             )
         )
     return enriched
+
+
+# A preview stores what each opened detail page produced, so the venues can be
+# checked on the run page before a configuration is approved. Only the
+# normalized result is kept (never the page's raw location text, which can
+# hold a meeting link or passcode), for at most this many events.
+MAX_DETAIL_VENUE_ROWS = 50
+_SKIPPED_WARNING = "detail_page_fetch_skipped_max_reached:"
+_FAILED_WARNING = "detail_page_fetch_failed:"
+
+
+def detail_page_venue_rows(
+    outcomes: list[tuple[EventCandidate, Any]],
+    config: SiteConfiguration,
+    *,
+    hidden_reason: Callable[[EventCandidate], str | None] | None = None,
+) -> list[dict[str, Any]]:
+    """One row per event whose detail page this run opened (or tried to): the
+    venue and address it ended with, what kind of location that is, and
+    whether the import would hide the event and why."""
+    from app.extraction.normalize import MEETING_DETAILS_MARKER, ONLINE_LOCATION_MARKER
+
+    if config.max_detail_fetches <= 0 or not has_detail_field_selectors(config):
+        return []
+    rows: list[dict[str, Any]] = []
+    for candidate, result in outcomes:
+        if len(rows) >= MAX_DETAIL_VENUE_ROWS:
+            break
+        if not _detail_url(candidate) or any(
+            w.startswith(_SKIPPED_WARNING) for w in candidate.warnings
+        ):
+            continue
+        history = candidate.transformation_history
+        if any(w.startswith(_FAILED_WARNING) for w in candidate.warnings):
+            location = "page not fetched"
+        elif candidate.venue or candidate.address:
+            location = "place"
+        elif ONLINE_LOCATION_MARKER in history:
+            location = "online"
+        else:
+            location = "no venue found"
+        rows.append(
+            {
+                "title": (candidate.title or "")[:150],
+                "start_date": candidate.start_date.isoformat() if candidate.start_date else None,
+                "venue": candidate.venue,
+                "address": candidate.address,
+                "location": location,
+                "meeting_details_removed": MEETING_DETAILS_MARKER in history,
+                "valid": bool(getattr(result, "is_valid", True)),
+                "hidden_reason": hidden_reason(candidate) if hidden_reason else None,
+            }
+        )
+    return rows
