@@ -452,6 +452,12 @@ from tests.extraction_helpers import html_handler, patched_http_fetch
         ("Girl Scouts of Central Indiana Meeting - New Members Welcome", AUDIENCE),
         ("Book Chat: Youth Edition", AUDIENCE),
         ("Mini Class with the Little Gym", AUDIENCE),
+        ("Baby Builders, December 22", AUDIENCE),
+        ("Crafting Hour: Office of Student Life Staff Engagement Committee", INTERNAL),
+        ("Canvas New Quizzes", INTERNAL),
+        ("Design in 7 Student Illustrator Submission", DEADLINE),
+        ("Brown Center for Theoretical Physics & Innovation Seminar featuring Daine Danielson, MIT",
+         CONFERENCE),
         ("NYC Parks Celebrates World Basketball Day - Youth Coed Clinic", AUDIENCE),
         ("AAUW Money Smart: Smart Future", PROFESSIONAL),
         ("Call for Vendors: Spring Arts & Crafts Fair!", DEADLINE),
@@ -703,6 +709,10 @@ def test_not_attendable_titles(title, reason):
         "Money Smart: Budgeting Basics for College Students",
         "Money Smart Monday: Paying Off Student Loans",
         "Little Gymnasium Open Skate",
+        "Submission Grappling Open Mat",
+        "Jazz Seminar featuring the Faculty Combo",
+        "Canvas Painting Night",
+        "Staff Picks Movie Night",
         "Youth Clinic Volunteers Holiday Party",
         "Money Smart Week Trivia Night",
         "Rotary Club Pancake Breakfast Fundraiser",
@@ -1089,6 +1099,42 @@ def test_online_only_venue_is_left_out(venue):
 @pytest.mark.parametrize("venue", ["Virtual/Online Events Room 2", "Online Learning Center"])
 def test_rooms_named_for_online_things_are_kept(venue):
     assert not_attendable_reason(title="Friends of Bronx River Forest Meeting", venue=venue) is None
+
+
+@pytest.mark.parametrize(
+    "venue",
+    ["Children's Program Room", "Children’s Activity Room", "Youth Program Room",
+     "Owen County Public Library · Youth Services Area, 10 S Montgomery St"],
+)
+def test_childrens_room_venue_is_for_kids(venue):
+    assert not_attendable_reason(title="Train Tuesday", venue=venue) == AUDIENCE
+
+
+@pytest.mark.parametrize(
+    "venue", ["Children's Museum Lobby", "Teen Area", "Program Room", "Youth Hostel Common Room"]
+)
+def test_other_rooms_are_kept(venue):
+    assert not_attendable_reason(title="Train Tuesday", venue=venue) is None
+
+
+@pytest.mark.parametrize(
+    ("title", "venue"),
+    [
+        ("Board Games for All Ages", "Youth Program Room"),
+        ("All-Ages Holiday Sing-Along", "Children's Program Room"),
+        ("Adult Coloring Night", "Children’s Activity Room"),
+        ("Craft Night for Grown-Ups", "Ives Children's Program Room, Ives Main Library"),
+        ("Trivia Night (18+)", "Owen County Public Library · Youth Services Area"),
+    ],
+)
+def test_childrens_room_with_all_ages_or_adult_title_is_kept(title, venue):
+    # An explicit all-ages or adult title outranks the room name (ChatGPT review of #176).
+    assert not_attendable_reason(title=title, venue=venue) is None
+
+
+def test_childrens_room_with_age_limited_all_ages_title_is_still_for_kids():
+    title = "All Ages Storytime (ages 2-5)"
+    assert not_attendable_reason(title=title, venue="Youth Program Room") == AUDIENCE
 
 
 @pytest.mark.parametrize("venue", ["Online - Zoom", "Virtual - Teams", "Zoom - Online",
