@@ -106,3 +106,58 @@ def test_zero_event_record_says_where_json_stopped_parsing():
     response = make_response('{"data": [', final_url=FEED, content_type="application/json")
     summary = describe_zero_event_response(response, CONFIG)
     assert summary["json_error"].startswith("body is not valid JSON (parsing stopped at")
+
+
+# --- A later page that gives no records (Clemson, Dec 15) ---
+
+
+async def _run_with_page_two(db_session, website, page_two):
+    def handler(request: httpx.Request) -> httpx.Response:
+        if "/live/json/events" not in str(request.url):
+            return httpx.Response(404)
+        number = int(request.url.params.get("page", "1"))
+        if number == 2:
+            return page_two()
+        return httpx.Response(200, json=_page(number),
+                              headers={"content-type": "application/json"})
+
+    with patched_http_fetch(handler):
+        return await run_extraction(db_session, website, triggered_by_user_id=None)
+
+
+def _warnings(result):
+    return [str(w) for w in (result.warnings or [])]
+
+
+@pytest.mark.asyncio
+async def test_unreadable_later_page_marks_the_listing_incomplete(db_session, clemson_source):
+    from app.services.extraction_runs import listing_incomplete
+
+    result = await _run_with_page_two(
+        db_session, clemson_source,
+        lambda: httpx.Response(200, content=b"\x00\x01 not json",
+                               headers={"content-type": "application/json"}),
+    )
+    assert result.status == "success"
+    assert "pagination_stopped_at_unread_page:2:invalid_json" in _warnings(result)
+    assert listing_incomplete(result.warnings)
+
+
+@pytest.mark.asyncio
+async def test_empty_page_before_the_stated_last_page_is_reported(db_session, clemson_source):
+    empty = {**_page(2), "data": []}
+    result = await _run_with_page_two(
+        db_session, clemson_source,
+        lambda: httpx.Response(200, json=empty, headers={"content-type": "application/json"}),
+    )
+    assert "pagination_stopped_at_unread_page:2:no_records_of_3_pages" in _warnings(result)
+
+
+@pytest.mark.asyncio
+async def test_empty_last_page_without_a_page_count_is_the_end(db_session, clemson_source):
+    result = await _run_with_page_two(
+        db_session, clemson_source,
+        lambda: httpx.Response(200, json={"data": []},
+                               headers={"content-type": "application/json"}),
+    )
+    assert not any("unread_page" in w for w in _warnings(result))
