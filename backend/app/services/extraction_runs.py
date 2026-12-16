@@ -683,10 +683,12 @@ def _is_json(response: FetchResponse | None) -> bool:
 
 
 def _invalid_json_kind(text: str, exc: ValueError) -> str:
-    """Where a body stopped being JSON, without quoting it: cut off at the end
-    (the server stopped sending partway), something before the JSON starts,
-    something after it ends, or a fault inside it (with its position as a
-    percentage of the body)."""
+    """Where a body stopped being JSON, without quoting it: the body ends
+    before the document does (apparent truncation; parsing alone cannot say
+    why, for example whether the server stopped sending), something before the
+    JSON starts, something after it ends, or a fault inside it (with its
+    position as a percentage of the body). Invalid UTF-8 is not a fault here:
+    the body is decoded with replacement characters before parsing."""
     stripped = text.lstrip()
     if stripped[:1] not in ("{", "["):
         return "invalid_json_prefix"
@@ -695,11 +697,13 @@ def _invalid_json_kind(text: str, exc: ValueError) -> str:
     if message.startswith("Extra data"):
         return "invalid_json_extra_data"
     if message.startswith("Unterminated string"):
-        # A string still open when the input ended.
-        return "invalid_json_cut_off"
+        # No closing quote before the body ended: a string still open at the
+        # end of the input. (A stray newline or tab inside a string is an
+        # "Invalid control character" fault instead.)
+        return "invalid_json_apparent_truncation"
     if isinstance(position, int):
         if position >= len(text.rstrip()):
-            return "invalid_json_cut_off"
+            return "invalid_json_apparent_truncation"
         percent = position * 100 // max(len(text), 1)
         return f"invalid_json_at_{percent}pct"
     return "invalid_json"
