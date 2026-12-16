@@ -16,6 +16,7 @@ from the observed request, never hardcoded.
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from urllib.parse import parse_qsl, urlsplit, urlunsplit
@@ -202,6 +203,49 @@ def render_recipe(
         params=params,
         headers=headers,
         json_body=json_body,
+    )
+
+
+# --- token step --------------------------------------------------------------
+
+# A token step's response must be one short URL-safe word: anything longer or
+# richer (an HTML page, a JSON object, a login form) is refused, never parsed.
+TOKEN_MAX_BYTES = 512
+_TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{8,256}$")
+
+
+def parse_token(body: bytes) -> str | None:
+    """The token in a token-step response body, or None when the body is not
+    a short URL-safe token. Accepts the bare token (surrounding whitespace
+    ignored) or the same token as a JSON string literal (`"abc123..."`)."""
+    if not body or len(body) > TOKEN_MAX_BYTES:
+        return None
+    try:
+        text = body.decode("utf-8").strip()
+    except UnicodeDecodeError:
+        return None
+    if len(text) >= 2 and text[0] == '"' and text[-1] == '"':
+        try:
+            decoded = json.loads(text)
+        except (json.JSONDecodeError, ValueError):
+            return None
+        if not isinstance(decoded, str):
+            return None
+        text = decoded.strip()
+    return text if _TOKEN_RE.match(text) else None
+
+
+def with_token(rendered: RenderedRequest, query_param: str, token: str) -> RenderedRequest:
+    """A copy of `rendered` with `token` in `query_param` (replacing any
+    stored value of that parameter)."""
+    params = dict(rendered.params)
+    params[query_param] = token
+    return RenderedRequest(
+        method=rendered.method,
+        endpoint=rendered.endpoint,
+        params=params,
+        headers=dict(rendered.headers),
+        json_body=rendered.json_body,
     )
 
 
@@ -477,4 +521,9 @@ def summarize_recipe(recipe: RequestRecipe | None) -> dict | None:
             else None
         ),
         "horizon_days": recipe.window.horizon_days,
+        "token_step": (
+            {"url": recipe.token_step.url, "query_param": recipe.token_step.query_param}
+            if recipe.token_step is not None
+            else None
+        ),
     }

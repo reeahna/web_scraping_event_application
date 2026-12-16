@@ -214,6 +214,19 @@ def _verdict(response: FetchResponse, summary: dict[str, Any], size: int) -> str
     return "unclear"
 
 
+def _json_error(body: bytes, exc: ValueError) -> str:
+    """Why the body did not parse, without quoting any of it: compressed or
+    binary data, or where the JSON stopped parsing."""
+    if body.startswith(b"\x1f\x8b"):
+        return "body is not valid JSON: it is still gzip-compressed data"
+    if body.startswith(b"\xef\xbb\xbf"):
+        return "body is not valid JSON: it starts with a byte order mark"
+    position = getattr(exc, "pos", None)
+    if isinstance(position, int):
+        return f"body is not valid JSON (parsing stopped at character {position})"
+    return "body is not valid JSON"
+
+
 def describe_zero_event_response(
     response: FetchResponse, config: SiteConfiguration | None
 ) -> dict[str, Any]:
@@ -239,8 +252,8 @@ def describe_zero_event_response(
         if "json" in content_type or stripped[:1] in ("{", "["):
             try:
                 summary["json"] = _json_shape(json.loads(text))
-            except ValueError:
-                summary["json_error"] = "body is not valid JSON"
+            except ValueError as exc:
+                summary["json_error"] = _json_error(response.body or b"", exc)
         if "calendar" in content_type or stripped.startswith("BEGIN:VCALENDAR"):
             summary["ics"] = {"vevent_count": text.count("BEGIN:VEVENT")}
         if "html" in content_type or stripped[:1] == "<":

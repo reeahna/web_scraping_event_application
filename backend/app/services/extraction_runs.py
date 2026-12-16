@@ -21,8 +21,9 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 
 from sqlalchemy.orm import Session
@@ -39,13 +40,20 @@ from app.core.onboarding import (
     UNSUPPORTED,
 )
 from app.core.onboarding import can_transition as _can_transition
+from app.core.redaction import REDACTED, ephemeral_secret
 from app.core.timezones import local_date, resolve_zone_name
+from app.core.url_safety import same_origin
 from app.extraction.browser import (
     BrowserRenderFetchStrategy,
     BrowserStructuredResponseFetchStrategy,
 )
 from app.extraction.dedup import dedupe_within_run
-from app.extraction.detail_pages import enrich_with_detail_pages
+from app.extraction.detail_pages import (
+    DETAIL_SELECTORS_DISABLED_WARNING,
+    detail_page_venue_rows,
+    enrich_with_detail_pages,
+    has_detail_field_selectors,
+)
 from app.extraction.detection import run_detection as detect_patterns
 from app.extraction.diagnostics import (
     describe_zero_event_response,
@@ -62,10 +70,15 @@ from app.extraction.fetch import (
 from app.extraction.inference.quality import evaluate_preview_quality
 from app.extraction.inference.types import PreviewQualityResult
 from app.extraction.normalize import normalize_candidate
-from app.extraction.pagination import build_pagination_strategy
+from app.extraction.pagination import build_pagination_strategy, stated_total_pages
 from app.extraction.recurrence import expand_candidates
 from app.extraction.registry import REGISTRY
-from app.extraction.request_recipe import render_recipe
+from app.extraction.request_recipe import (
+    TOKEN_MAX_BYTES,
+    parse_token,
+    render_recipe,
+    with_token,
+)
 from app.extraction.types import (
     EventCandidate,
     ExtractionResult,
@@ -287,6 +300,28 @@ def _left_out_of_town(
         return home_town and candidate_outside_home_town(candidate, website.city)
 
     return excluded
+
+
+def _import_filter_reason(
+    config: SiteConfiguration, website: Website
+) -> Callable[[EventCandidate], str | None]:
+    """Which of the import's filters would leave a valid event out, in the
+    order run_extraction applies them: the geographic filter, the home-town
+    check, then attendability. None when all three keep it. Duplicates and
+    updates to stored events are decided only by an import."""
+    home_town = _home_town_filter_applies(config)
+    attendability = get_settings().attendability_filter_enabled
+
+    def reason(candidate: EventCandidate) -> str | None:
+        if geo_should_drop(candidate):
+            return "geographic filter"
+        if home_town and candidate_outside_home_town(candidate, website.city):
+            return "outside home town"
+        if attendability:
+            return candidate_not_attendable_reason(candidate)
+        return None
+
+    return reason
 
 
 def _fallback_timezone(website: Website) -> str | None:
@@ -622,12 +657,17 @@ PAGE_CAP_WARNING = "pagination_max_pages_reached"
 # boundaries moved while it was being read, so as many other records were
 # probably never served at all.
 PAGE_OVERLAP_WARNING = "pagination_overlap"
+# A later page of a numbered feed gave no records although it was not the
+# listing's end: it could not be read, or the feed states more pages. The walk
+# stops there, but the run says so instead of passing as complete.
+UNREAD_PAGE_WARNING = "pagination_stopped_at_unread_page"
 INCOMPLETE_LISTING_WARNINGS = (
     PAGE_CAP_WARNING,
     PAGE_OVERLAP_WARNING,
     "recipe_max_pages_reached",
     "max_events_reached",
     "pagination_stopped_at_block",
+    UNREAD_PAGE_WARNING,
 )
 
 
@@ -636,6 +676,73 @@ def listing_incomplete(warnings) -> bool:
     return any(
         str(w).split(":", 1)[0] in INCOMPLETE_LISTING_WARNINGS for w in (warnings or ())
     )
+
+
+def _is_json(response: FetchResponse | None) -> bool:
+    return response is not None and "json" in (response.content_type or "").lower()
+
+
+def _invalid_json_kind(text: str, exc: ValueError) -> str:
+    """Where a body stopped being JSON, without quoting it: the body ends
+    before the document does (apparent truncation; parsing alone cannot say
+    why, for example whether the server stopped sending), something before the
+    JSON starts, something after it ends, or a fault inside it (with its
+    position as a percentage of the body). Invalid UTF-8 is not a fault here:
+    the body is decoded with replacement characters before parsing."""
+    stripped = text.lstrip()
+    if stripped[:1] not in ("{", "["):
+        return "invalid_json_prefix"
+    position = getattr(exc, "pos", None)
+    message = getattr(exc, "msg", "")
+    if message.startswith("Extra data"):
+        return "invalid_json_extra_data"
+    if message.startswith("Unterminated string"):
+        # No closing quote before the body ended: a string still open at the
+        # end of the input. (A stray newline or tab inside a string is an
+        # "Invalid control character" fault instead.)
+        return "invalid_json_apparent_truncation"
+    if isinstance(position, int):
+        if position >= len(text.rstrip()):
+            return "invalid_json_apparent_truncation"
+        percent = position * 100 // max(len(text), 1)
+        return f"invalid_json_at_{percent}pct"
+    return "invalid_json"
+
+
+def _unread_page_reason(
+    response: FetchResponse,
+    page_number: int,
+    *,
+    stated_here: int | None,
+    stated_before: int | None,
+    json_feed: bool,
+) -> str | None:
+    """Why a later page of a JSON feed that gave no records was not the
+    listing's end, or None when it was. `stated_here` is the page count this
+    page states; `stated_before` the largest count earlier pages stated;
+    `json_feed` says the first page was JSON. Names only the kind of problem,
+    never page content.
+
+    A page within the stated count should have records, so an empty one is
+    not the end. The page's own count is the newest word on the listing's
+    length: when it says the listing now ends before this page, the empty page
+    is the end. Without any stated count, an empty page is the end."""
+    if not (json_feed or _is_json(response)):
+        return None
+    body = response.body or b""
+    if not body.strip():
+        return "empty_body"
+    text = response.text
+    try:
+        json.loads(text)
+    except ValueError as exc:
+        if body.startswith(b"\x1f\x8b"):
+            return "still_gzip"
+        return f"{_invalid_json_kind(text, exc)}:{len(body)}_bytes"
+    expected = stated_here if stated_here is not None else stated_before
+    if expected is not None and expected >= page_number:
+        return f"no_records_of_{expected}_pages"
+    return None
 
 
 def _one_more_page(config: SiteConfiguration) -> SiteConfiguration:
@@ -679,6 +786,7 @@ async def _fetch_legacy_pages(
     max_events_reached = False
     records_on_earlier_pages: set[str] = set()
     repeated_records = 0
+    expected_pages: int | None = None
     while current_request is not None:
         response = await fetch.fetch(current_request, config.fetch)
         if first_response is None:
@@ -695,9 +803,21 @@ async def _fetch_legacy_pages(
             break
         if not content_type_allowed(response.content_type, config.fetch):
             warnings.append(f"unexpected_content_type:{response.content_type}")
+            if page_index > 0 and config.pagination.strategy == "query_param":
+                # A later page that is an error or HTML page is not the end
+                # of the listing.
+                warnings.append(f"{UNREAD_PAGE_WARNING}:{page_index + 1}:unexpected_content_type")
             break
         response_hash_by_page[response.final_url] = response.body_hash
         last_ok_response = response
+        # The largest page count earlier pages stated: a later page that
+        # drops its own page count is still held to it.
+        pages_stated_before = expected_pages
+        stated_here: int | None = None
+        if config.pagination.strategy == "query_param":
+            stated_here = stated_total_pages(response)
+            if stated_here is not None:
+                expected_pages = max(expected_pages or 0, stated_here)
         page_candidates = pattern.extract(response, config)
         page_records = {c.raw_record_hash for c in page_candidates if c.raw_record_hash}
         repeated_records += len(page_records & records_on_earlier_pages)
@@ -716,6 +836,15 @@ async def _fetch_legacy_pages(
         # with no records; asking for page after empty page up to the cap
         # only spends requests (IU's feed answered pages 16 to 25 empty).
         if config.pagination.strategy == "query_param" and not page_candidates:
+            if page_index > 0:
+                reason = _unread_page_reason(
+                    response, page_index + 1,
+                    stated_here=stated_here,
+                    stated_before=pages_stated_before,
+                    json_feed=_is_json(first_response),
+                )
+                if reason is not None:
+                    warnings.append(f"{UNREAD_PAGE_WARNING}:{page_index + 1}:{reason}")
             break
         # Ask the strategy for the next page as if the cap allowed one more,
         # so the walk can tell "the listing ended" apart from "we stopped at
@@ -745,6 +874,65 @@ async def _fetch_legacy_pages(
     return first_response, response, max_events_reached
 
 
+def _token_step_blocked(response: FetchResponse, problem: str) -> FetchResponse:
+    """A failed token step as the run's response: blocked, with the body (which
+    could hold a token-like value) dropped."""
+    return replace(
+        response, body=b"", body_hash=hashlib.sha256(b"").hexdigest(),
+        headers={}, blocked_reason=f"token_step:{problem}",
+    )
+
+
+async def _fetch_recipe_token(
+    recipe, fetch: FetchStrategy, config: SiteConfiguration, now: datetime, timezone: str | None
+) -> str | FetchResponse:
+    """Run a recipe's token step: one GET to its same-site token URL through
+    the same fetch strategy as every other request (SSRF checks on every hop),
+    with every hop held to the endpoint's origin before it connects, the body
+    capped just above TOKEN_MAX_BYTES, and the recipe's own headers (e.g.
+    Referer). Returns the token, or a blocked FetchResponse that stops the run.
+    The token lives only in the caller's run; it is never stored or logged."""
+    step = recipe.token_step
+    rendered = render_recipe(recipe, now_utc=now, timezone=timezone)
+    headers = {k: v for k, v in rendered.headers.items() if k.lower() != "content-type"}
+    token_fetch_config = config.fetch.model_copy(
+        update={"max_response_bytes": TOKEN_MAX_BYTES}
+    )
+    response = await fetch.fetch(
+        FetchRequest(url=step.url, headers=headers, same_origin_as=recipe.endpoint),
+        token_fetch_config,
+    )
+    if response.blocked_reason is not None:
+        return _token_step_blocked(response, response.blocked_reason)
+    if not 200 <= response.status_code < 300:
+        return _token_step_blocked(response, f"http_{response.status_code}")
+    if not same_origin(response.final_url, recipe.endpoint):
+        # Unreachable through HttpFetchStrategy (same_origin_as stops earlier);
+        # kept for any other FetchStrategy.
+        return _token_step_blocked(response, "cross_origin_redirect")
+    if response.truncated or len(response.body) > TOKEN_MAX_BYTES:
+        return _token_step_blocked(response, "response_too_large")
+    token = parse_token(response.body)
+    if token is None:
+        return _token_step_blocked(response, "not_a_token")
+    return token
+
+
+def _scrub_token(response: FetchResponse, token: str) -> FetchResponse:
+    """`response` with `token` removed from every URL and header it carries,
+    so nothing the run records (final URL, redirects, diagnostics) holds it."""
+    def scrub(text: str) -> str:
+        return text.replace(token, REDACTED) if text else text
+
+    return replace(
+        response,
+        request_url=scrub(response.request_url),
+        final_url=scrub(response.final_url),
+        redirect_history=tuple(scrub(u) for u in response.redirect_history),
+        headers={k: scrub(v) for k, v in response.headers.items()},
+    )
+
+
 async def _fetch_recipe_pages(
     config: SiteConfiguration,
     pattern,
@@ -761,6 +949,37 @@ async def _fetch_recipe_pages(
     recipe = config.request_recipe
     timezone = resolve_zone_name(config.timezone, fallback_timezone)
     now = datetime.now(UTC)
+    if recipe.token_step is None:
+        return await _walk_recipe_pages(
+            config, pattern, fetch, all_candidates, warnings, response_hash_by_page,
+            now=now, timezone=timezone, token=None,
+        )
+    token_result = await _fetch_recipe_token(recipe, fetch, config, now, timezone)
+    if isinstance(token_result, FetchResponse):
+        return token_result, token_result, False
+    with ephemeral_secret(token_result):
+        return await _walk_recipe_pages(
+            config, pattern, fetch, all_candidates, warnings, response_hash_by_page,
+            now=now, timezone=timezone, token=token_result,
+        )
+
+
+async def _walk_recipe_pages(
+    config: SiteConfiguration,
+    pattern,
+    fetch: FetchStrategy,
+    all_candidates: list[EventCandidate],
+    warnings: list[str],
+    response_hash_by_page: dict[str, str],
+    *,
+    now: datetime,
+    timezone: str | None,
+    token: str | None,
+) -> tuple[FetchResponse | None, FetchResponse | None, bool]:
+    """The page walk behind _fetch_recipe_pages. With a token (from the
+    recipe's token step) each request carries it, every hop must stay on the
+    endpoint's origin, and each response is scrubbed of it before use."""
+    recipe = config.request_recipe
     seen_hashes: set[str] = set()
     first_response: FetchResponse | None = None
     response: FetchResponse | None = None
@@ -772,11 +991,16 @@ async def _fetch_recipe_pages(
             recipe, now_utc=now, timezone=timezone,
             page_offset=offset, page_number=page_index + 1,
         )
+        if token is not None:
+            rendered = with_token(rendered, recipe.token_step.query_param, token)
         request = FetchRequest(
             url=rendered.endpoint, method=rendered.method,
             headers=rendered.headers, params=rendered.params, json_body=rendered.json_body,
+            same_origin_as=recipe.endpoint if token is not None else None,
         )
         response = await fetch.fetch(request, config.fetch)
+        if token is not None:
+            response = _scrub_token(response, token)
         if first_response is None:
             first_response = response
         if response.blocked_reason is not None:
@@ -887,6 +1111,12 @@ async def _execute_pipeline(
         wants_detail_fetch = bool(config.detail_page_selector) or any(
             key.startswith("detail_") for key in config.field_selectors
         )
+        if (
+            config.max_detail_fetches == 0
+            and all_candidates
+            and has_detail_field_selectors(config)
+        ):
+            warnings.append(DETAIL_SELECTORS_DISABLED_WARNING)
         if wants_detail_fetch:
             all_candidates = await enrich_with_detail_pages(
                 all_candidates, _detail_fetch_strategy(config, fetch), config
@@ -1165,7 +1395,12 @@ async def preview_extraction_detailed(
         pattern_name=config.pattern_name,
         run_type="preview",
         status=status,
-        quality=quality.as_dict(),
+        quality={
+            **quality.as_dict(),
+            "detail_venues": detail_page_venue_rows(
+                outcome.outcomes, config, hidden_reason=_import_filter_reason(config, website)
+            ),
+        },
         source_url=config.api_endpoint or config.listing_url or "",
         final_url=outcome.last_response.final_url if outcome.last_response else None,
         events_found=len(outcome.outcomes),

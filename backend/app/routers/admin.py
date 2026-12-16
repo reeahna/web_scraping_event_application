@@ -6,7 +6,7 @@ from sqlalchemy import func
 
 from app.core.csrf import verify_csrf
 from app.core.exceptions import AppError, NotFoundError
-from app.core.permissions import DEFAULT_ROLES, SUPER_ADMINISTRATOR
+from app.core.permissions import DEFAULT_ROLES, REGISTERED_USER, SUPER_ADMINISTRATOR
 from app.core.report_status import DISMISSED, RESOLVED
 from app.core.templating import render
 from app.dependencies import ClientIp, CorrelationId, CurrentUser, DbSession
@@ -324,7 +324,16 @@ def update_user_roles(
         .first()
     )
 
+    if target.is_test_account and role.name == REGISTERED_USER and action == "revoke":
+        raise AppError(
+            "The test account always keeps the Registered User role.", status_code=403
+        )
     if action == "assign":
+        if target.is_test_account and role.name != REGISTERED_USER:
+            raise AppError(
+                "The test account can only hold the Registered User role.",
+                status_code=403,
+            )
         if not role.is_active:
             raise AppError("Cannot assign a deactivated role.", status_code=409)
         if not can_assign_role(db, current_user, role):

@@ -10,6 +10,8 @@
 
 {% macro invalid(name) %}{% if errors.get(name) %} aria-invalid="true" aria-describedby="{{ name }}-error"{% endif %}{% endmacro %}
 
+{% macro described(name, hint="") %}{% set ids = [hint] if hint else [] %}{% if errors.get(name) %}{% set ids = ids + [name ~ "-error"] %} aria-invalid="true"{% endif %}{% if ids %} aria-describedby="{{ ids | join(' ') }}"{% endif %}{% endmacro %}
+
 {% block content %}
 <div class="page-container suggest-page">
   <h1>Make a suggestion</h1>
@@ -29,6 +31,12 @@
   <form method="post" action="/suggest" class="suggest-form">
     <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
     <input type="hidden" name="kind" value="{{ form.kind }}" />
+    {# Off screen, skipped by Tab and hidden from screen readers: only form
+       bots fill it (see HONEYPOT_FIELD in the router). #}
+    <div class="form-trap" aria-hidden="true">
+      <label for="{{ honeypot_field }}">Leave this empty</label>
+      <input type="text" id="{{ honeypot_field }}" name="{{ honeypot_field }}" value="" tabindex="-1" autocomplete="off" />
+    </div>
 
     {% if form.kind == "town" %}
     <div class="suggest-field">
@@ -47,11 +55,25 @@
       {{ field_error("university") }}
     </div>
     <div class="suggest-field">
+      <label for="source_url">Town or campus events website <span class="suggest-optional">(optional)</span></label>
+      <p class="suggest-hint" id="source_url-hint">If you know where events are listed, paste the link. It helps us add the town sooner.</p>
+      <input type="url" id="source_url" name="source_url" value="{{ form.source_url }}" maxlength="{{ limits.url }}" inputmode="url" placeholder="https://"{{ described("source_url", "source_url-hint") }} />
+      {{ field_error("source_url") }}
+    </div>
+    <div class="suggest-field">
       <label for="details">Anything else?</label>
-      <p class="suggest-hint" id="details-hint">Links to event calendars in town or on campus help us add it sooner.</p>
-      <textarea id="details" name="details" rows="4" maxlength="{{ limits.details }}" aria-describedby="details-hint"{{ invalid("details") }}>{{ form.details }}</textarea>
+      <p class="suggest-hint" id="details-hint">Other calendars in town or on campus, or anything that would help.</p>
+      <textarea id="details" name="details" rows="4" maxlength="{{ limits.details }}"{{ described("details", "details-hint") }}>{{ form.details }}</textarea>
       {{ field_error("details") }}
     </div>
+    {% if not current_user %}
+    <div class="suggest-field">
+      <label for="contact_email">Your email <span class="suggest-optional">(optional)</span></label>
+      <p class="suggest-hint" id="contact_email-hint">Only if you'd like to hear back. Without an email we can't follow up with you individually. We won't add you to any list. <a href="/auth/login?next=%2Fsuggest">Sign in</a> instead to see the status of your suggestions here.</p>
+      <input type="email" id="contact_email" name="contact_email" value="{{ form.contact_email }}" maxlength="{{ limits.email }}" autocomplete="email"{{ described("contact_email", "contact_email-hint") }} />
+      {{ field_error("contact_email") }}
+    </div>
+    {% endif %}
     <button type="submit">Suggest this town</button>
     {% else %}
     <div class="suggest-field">
@@ -78,6 +100,9 @@
           <span class="suggest-item-kind">{{ {"town": "Town", "bug": "Bug"}.get(s.kind, "Feature") }}</span>
           <span class="suggest-item-title">{{ s.title }}{% if s.kind == "town" and s.region %}, {{ s.region }}{% endif %}</span>
           {% if s.kind == "town" and s.university %}<span class="suggest-item-sub">{{ s.university }}</span>{% endif %}
+          {% if s.public_reply %}
+          <p class="suggest-reply"><span class="suggest-reply-label">Response from the {{ site_name }} team</span>{{ s.public_reply }}</p>
+          {% endif %}
         </div>
         <span class="suggest-status suggest-status-{{ s.status }}">{{ status_label(s.kind, s.status) }}</span>
       </li>

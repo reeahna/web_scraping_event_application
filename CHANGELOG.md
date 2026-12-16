@@ -75,6 +75,28 @@ lines. Lines may use `**bold**`, `` `code` `` and `[links](https://...)`.
 ### For everyone
 - Every event page has an **Add to calendar** button that saves that one event to Google Calendar, Apple Calendar or Outlook, with its date, time and place. (#156)
 
+## [1.15.0] - 2026-12-15
+
+### For everyone
+- You can suggest a new town without signing in, and add a link to where its events are listed. Bug reports can now include the page or event where it happened and what you expected instead. If you're signed in, you'll see the team's response next to the status of anything you've sent. (#178)
+
+### Admin and behind the scenes
+- A source preview that reads event pages now lists, on its run page, the venue each page would give the event, whether it is online, whether a meeting link was removed, and whether an import filter would leave the event out. You can check venues before approving a configuration. (#179)
+
+## [1.14.1] - 2026-12-09
+
+### Admin and behind the scenes
+- Administrators can try the live site as an ordinary signed-in visitor with a dedicated test account. Its suggestions and bug reports skip notifications and stay out of the Suggestions list unless you tick **Show test submissions**, its visits are left out of the visitor log, and it can reset itself from My Account. (#162)
+
+## [1.14.0] - 2026-12-02
+
+### For everyone
+- You can sign in with just your email address: enter it, and we email you a 6-digit code to type in. No password and no Google account needed. (#145)
+- You no longer need to sign in to suggest a feature or report a bug on **New features / bug fixes**. Leave your email if you'd like a reply. (#146)
+
+### Admin and behind the scenes
+- Each suggestion and bug report has its own page under **Suggestions**: add private, dated notes, mark it **Needs more info**, see who changed its status and when, check possible duplicates and link a town suggestion to the town it became. The list now opens on the ones still waiting. (#163)
+
 ## [1.13.0] - 2026-11-25
 
 ### For everyone

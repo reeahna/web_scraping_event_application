@@ -35,8 +35,9 @@ class Settings(BaseSettings):
     database_url: str = f"sqlite:///{(BASE_DIR / 'app.db').as_posix()}"
     log_level: str = "INFO"
 
-    # Auth / sessions. Sign-in is only through Google, Microsoft, Facebook, X or Yahoo
-    # (app.services.oauth); the app stores no passwords.
+    # Auth / sessions. Sign-in is through Google, Microsoft, Facebook, X or Yahoo
+    # (app.services.oauth) or a code sent by email (app.services.email_sign_in);
+    # the app stores no passwords.
     session_cookie_name: str = "session_token"
     session_ttl_seconds: int = 43200  # 12 hours
     csrf_cookie_name: str = "csrf_token"
@@ -73,10 +74,14 @@ class Settings(BaseSettings):
     # one-time state record, so this keeps an anonymous visitor from filling
     # that table.
     sign_in_starts_per_15_minutes: int = 30
-    # A "Sign in as the test user" button on the sign-in page, for trying the
-    # site as an ordinary signed-in person in development or staging without a
-    # Google/Microsoft/Facebook account. The account (TEST_USER_EMAIL, a
-    # Registered User) is created on its first use. Anyone who can reach the
+    # The test account (app.services.test_user): an ordinary Registered User
+    # for trying the site while signed in. TEST_USER_EMAIL names it. On the
+    # live site its holder signs in with an email code like anyone else, which
+    # proves they hold that inbox; only then is the account marked as the test
+    # account. The default is an .invalid address that can receive no mail.
+    #
+    # TEST_LOGIN_ENABLED adds a "Sign in as the test user" button to the
+    # sign-in page, for development or staging only. Anyone who can reach the
     # page can use the button, so the app refuses to start with it on when
     # APP_ENV=production.
     test_login_enabled: bool = False
@@ -94,6 +99,21 @@ class Settings(BaseSettings):
     visit_tracking_enabled: bool = True
     visit_flush_seconds: int = 60
     visit_retention_days: int = 180
+
+    # Process memory. Each process (web, scheduler) logs its resident memory
+    # every `memory_log_seconds` (0 turns the line off). The scheduler restarts
+    # itself when it is idle and over `scheduler_recycle_rss_mb` (0 turns that
+    # off) after at least `scheduler_recycle_min_uptime_seconds`; start.sh
+    # starts it again within seconds and the web server is not touched.
+    memory_log_seconds: int = 3600
+    scheduler_recycle_rss_mb: int = 250
+    scheduler_recycle_min_uptime_seconds: int = 3600
+    # The web worker restarts itself once it is over `web_recycle_rss_mb`
+    # after at least `web_recycle_min_uptime_seconds`. 0 (the default) turns
+    # that off; start.sh turns it on, because only there does a gunicorn
+    # master hold the socket and start a new worker at once.
+    web_recycle_rss_mb: int = 0
+    web_recycle_min_uptime_seconds: int = 120
 
     # Restricted browser-assisted recovery (app.services.browser_recovery).
     # Off by default: the restricted Playwright fetch strategy exists but is
@@ -209,6 +229,14 @@ class Settings(BaseSettings):
     # override, and every event it labels stays queued for groq_model to
     # verify. Not enabled until the evaluation results are reviewed.
     groq_fallback_model: str | None = None
+    # Category reuse (app.services.ai_label_reuse): give a waiting event the
+    # category that genuine main-model labels already agree on for the very
+    # same words in the same town and source, instead of asking the model
+    # again. "off" (default) runs none of it; "shadow" only records what it
+    # would have done (every event is still sent to the model and no event is
+    # changed), so its agreement with the model can be measured; "on" applies
+    # it. Category only: a reused label never hides or shows an event.
+    ai_label_reuse_mode: str = "off"
 
     # Asynchronous geocoding (app.services.geocoding). Disabled by default: the
     # application is fully functional without it and no live third-party
@@ -270,6 +298,63 @@ class Settings(BaseSettings):
     email_enabled: bool = False
     email_backend: str = "noop"
     email_from: str = "alerts@example.com"
+    # The "smtp" backend (app.services.email.SmtpEmailSender). Any SMTP server
+    # works, for example a Gmail account with an app password
+    # (smtp.gmail.com, port 587, SMTP_USERNAME = the address, SMTP_PASSWORD =
+    # the app password, EMAIL_FROM = the same address). Port 465 uses TLS from
+    # the start; any other port must offer STARTTLS.
+    smtp_host: str | None = None
+    smtp_port: int = 587
+    smtp_username: str | None = None
+    smtp_password: str | None = None
+    smtp_timeout_seconds: float = 15.0
+
+    # Sign in with a code sent by email (app.services.email_sign_in). Separate
+    # from EMAIL_ENABLED, so it can be on while alert emails stay off. Offered
+    # only when this is on AND EMAIL_BACKEND is a backend that really sends.
+    email_sign_in_enabled: bool = False
+    # Secret key the codes are hashed with (HMAC-SHA256). Kept out of the
+    # database, so a copy of the database alone cannot be used to work out a
+    # code. At least 32 characters; email sign-in stays off without it.
+    # Generate one with: python -c "import secrets; print(secrets.token_urlsafe(48))"
+    email_code_secret: str | None = None
+    # Codes one address can be sent per hour, and codes one IP address can ask
+    # for (to any addresses) per hour. Each new code invalidates the last.
+    # These limits are fixed windows (each clock hour, each quarter hour)
+    # counted in the database with an atomic conditional update, so they hold
+    # across workers, instances, restarts and simultaneous requests without a
+    # shared rate-limit store.
+    email_codes_per_address_per_hour: int = 5
+    email_codes_per_ip_per_hour: int = 10
+    # The per-IP limits (EMAIL_CODES_PER_IP_PER_HOUR and
+    # EMAIL_CODE_FAILURES_PER_IP_PER_15_MINUTES) are off until there is one
+    # shared, verified way to find a visitor's real IP behind Render's proxy.
+    # The app sees the proxy's address, and X-Forwarded-For can be forged, so
+    # turning them on now would put every visitor on one shared key. Leave
+    # this false in production until that helper exists.
+    email_code_ip_limits_enabled: bool = False
+    # How many proxies of ours stand in front of the app, each appending the
+    # address it received the connection from to X-Forwarded-For
+    # (app.services.client_ip). 0 trusts nothing: the visitor's own address is
+    # then unknown and per-address limits stay off. Set it only after checking
+    # the header on the real deployment.
+    trusted_proxy_hops: int = 0
+    # Codes the whole site may send per hour, across all addresses. Bounds
+    # email volume (and the sending account's daily quota) while the per-IP
+    # limits are off.
+    email_codes_site_per_hour: int = 60
+    # And per day (each UTC day), so a busy day cannot pass the sending
+    # account's daily quota even with every hour under its cap. 400 leaves
+    # room under Gmail's roughly 500 messages a day; set it to the quota of
+    # whichever sender is used.
+    email_codes_site_per_day: int = 400
+    # Wrong guesses allowed on one code before it stops working, and wrong
+    # codes one IP address may enter per 15-minute window (every check takes
+    # a slot up front; a correct code gives it back).
+    email_code_max_attempts: int = 5
+    email_code_failures_per_ip_per_15_minutes: int = 30
+    # Sign-in history rows older than this are deleted.
+    sign_in_history_retention_days: int = 180
 
     # External authentication (Phase 14). Each provider is independently
     # configured and is considered ENABLED only when it has a client id AND
@@ -344,6 +429,28 @@ class Settings(BaseSettings):
             raise ValueError(
                 "TEST_LOGIN_ENABLED lets anyone sign in without a password and "
                 "cannot be used with APP_ENV=production."
+            )
+        return self
+
+    @model_validator(mode="after")
+    def _test_account_is_never_the_superadmin(self) -> "Settings":
+        # The test account must stay an ordinary Registered User, and the
+        # SUPERADMIN_EMAIL address is made a Super Administrator on sign-in.
+        test, admin = self.test_user_email, self.superadmin_email
+        if test and admin and test.strip().lower() == admin.strip().lower():
+            raise ValueError("TEST_USER_EMAIL must not be the SUPERADMIN_EMAIL address.")
+        return self
+
+    @model_validator(mode="after")
+    def _no_logged_sign_in_codes_in_production(self) -> "Settings":
+        if (
+            self.email_sign_in_enabled
+            and self.email_backend == "console"
+            and self.app_env == "production"
+        ):
+            raise ValueError(
+                "EMAIL_BACKEND=console writes sign-in codes to the log and cannot be "
+                "used with EMAIL_SIGN_IN_ENABLED in APP_ENV=production."
             )
         return self
 

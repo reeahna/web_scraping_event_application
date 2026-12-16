@@ -111,6 +111,26 @@
 {% endif %}
 {% endif %}
 
+{% set detail_venues = (run.quality or {}).get("detail_venues") %}
+{% if detail_venues %}
+<h2>Venues from event pages</h2>
+<p class="audit-meta">What each event page this preview opened would give the event, after cleanup ({{ detail_venues | length }} event{{ "" if detail_venues | length == 1 else "s" }}). Nothing here was saved as an event. "Import filters" covers the geographic, home-town and attendability filters only; duplicates and updates to stored events are decided by an import.</p>
+<table>
+  <thead><tr><th>Event</th><th>Date</th><th>Venue saved</th><th>Location</th><th>Import filters</th></tr></thead>
+  <tbody>
+    {% for row in detail_venues %}
+    <tr>
+      <td>{{ row.title }}</td>
+      <td>{{ row.start_date or "" }}</td>
+      <td>{{ row.venue or "none" }}{% if row.address %}<div class="audit-meta">{{ row.address }}</div>{% endif %}</td>
+      <td>{{ row.location }}{% if row.meeting_details_removed %}<div class="audit-meta">meeting link or passcode removed</div>{% endif %}</td>
+      <td>{% if not row.valid %}rejected{% elif row.hidden_reason %}left out ({{ row.hidden_reason }}){% else %}kept{% endif %}</td>
+    </tr>
+    {% endfor %}
+  </tbody>
+</table>
+{% endif %}
+
 <h2>Warnings</h2>
 {% if run.warnings %}
 <ul>{% for warning in run.warnings %}<li>{{ warning }}</li>{% endfor %}</ul>

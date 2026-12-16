@@ -43,7 +43,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, time, timedelta
 
-from sqlalchemy import Date, Time, and_, case, exists, func, literal, not_, or_, select
+from sqlalchemy import Date, Time, and_, case, exists, func, literal, not_, or_, select, true
 from sqlalchemy.orm import Session, aliased
 
 from app.config import get_settings
@@ -266,6 +266,48 @@ def _not_ended(event, *, today: DateBound) -> object:
             event.start_date == today.shifted(-1).sql(zone),
             clock.isnot(None),
             event.end_time > clock,
+        ),
+    )
+
+
+def _not_started(event, *, today: DateBound) -> object:
+    """The "Not started yet" filter: events that have not begun in their own
+    town. It runs on top of _not_ended, so ended events are already gone.
+
+    Kept: anything starting after today; today's events with a real start
+    time later than the town's clock now; today's events with no known start
+    time (midnight counts as none), since we cannot tell whether they have
+    begun, unless they are marked all day. Left out: today's all-day events,
+    events already under way (including last night's overnight show and a
+    multi-day event that began before today) and anything without a start
+    date. Times are read on the event's own clock, as in _not_ended. Without
+    a clock (a plain date) a timed event today is kept, for the same reason
+    as an untimed one."""
+    if isinstance(today, LocalDates) and today.clocks:
+        zone = _clock_zone(event, today)
+        day = today.sql(zone)
+        clock = today.clock_sql(zone)
+    else:
+        day = _bound(today)
+        clock = None
+    starts_later_today = (
+        true()
+        if clock is None
+        else or_(
+            not_(_real_time(event.start_time)),
+            clock.is_(None),
+            event.start_time > clock,
+        )
+    )
+    return and_(
+        event.start_date.isnot(None),
+        or_(
+            event.start_date > day,
+            and_(
+                event.start_date == day,
+                event.all_day.isnot(True),
+                starts_later_today,
+            ),
         ),
     )
 
@@ -528,9 +570,7 @@ def _filter_conditions(
     elif recurrence == "single":
         conditions.append(entity.recurrence_parent_id.is_(None))
     if upcoming_only:
-        conditions.append(
-            and_(entity.start_date.isnot(None), entity.start_date > _bound(today))
-        )
+        conditions.append(_not_started(entity, today=today))
     if date_from is not None:
         date_from = _bound(date_from)
         conditions.append(

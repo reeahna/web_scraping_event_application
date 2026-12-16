@@ -30,6 +30,63 @@ python -m app.scheduler
 
 If a second scheduler process is started by mistake it claims the DB leader row
 only if the current leader's heartbeat has gone stale; otherwise it stays idle.
+A scheduler that shuts down cleanly gives up the leader row, so its
+replacement takes over on its first heartbeat instead of after 90 seconds.
+
+### Memory recycle
+
+The scheduler and the web server share one 512 MB instance. A long-lived
+scheduler keeps the memory its biggest imports reached, so the container total
+climbs a step every scrape window. Every 10 minutes the scheduler checks its
+resident memory; when it is idle (no import running or queued, no sweep) and
+over `SCHEDULER_RECYCLE_RSS_MB` (default 250, 0 = off), and has been up at least
+`SCHEDULER_RECYCLE_MIN_UPTIME_SECONDS` (default 3600), it stops itself the same
+way SIGTERM does and `start.sh` starts a fresh one 5 seconds later. The web
+server is not restarted. A fresh scheduler re-runs the on-start jobs (sweeps
+at +2 and +7 minutes), as after a deploy.
+
+The web process grows too, mostly when a crawler pages through every town at
+once. In production `start.sh` runs it as one uvicorn worker under a gunicorn
+master. Every 15 seconds the worker checks its resident memory. Once it is
+over `WEB_RECYCLE_RSS_MB` (180 in `start.sh`, lowered from 200 to pay for the preloaded master; the app default 0 = off, as
+under plain `uvicorn`) and has been up at least
+`WEB_RECYCLE_MIN_UPTIME_SECONDS` (default 120), it waits for a moment with no
+request in flight (up to 2 minutes) and then ends itself the way SIGTERM does.
+The master, which keeps the listening socket, has the app preloaded
+(`app/core/gunicorn_conf.py`), so the new worker is a fork that serves within
+a second; new requests wait on the socket meanwhile instead of failing. A
+request still running 3 seconds into a memory restart is cancelled, so the
+whole pause stays under Render's 5-second health-check timeout (re-importing
+the app instead of forking takes about 7 seconds on the instance). A deploy
+stop allows running requests 10 seconds. The scheduler is not touched.
+
+#### Memory budget and limits
+
+Measured memory (prod hourly lines Dec 9 to 10; gunicorn rows measured locally). Preloading costs about 18 MB in total (146 MB proportional set size for master and worker, against 128 MB without it):
+
+| Process | At start | Seen in use | Cap |
+|---|---|---|---|
+| gunicorn master (app preloaded) | 99 MB resident, 66 MB of it its own | flat | none |
+| web worker | 113 MB resident, 80 MB of it its own (the rest shared with the master) | 155 MB, 231 MB after a full-site crawl (before preloading) | 180 MB resident |
+| scheduler | 144 MB | 221 to 240 MB | 250 MB, only when idle |
+
+Counting the shared pages once, the caps add up to about 496 MiB (master 66 + web 180 + scheduler 250) of the 512 MiB instance, so the caps are a
+safety net, not a guarantee:
+
+- Each cap covers one process. Nothing bounds the container total.
+- The web worker can pass its cap by however much it grows in the 15 seconds
+  between checks, and for up to 2 more minutes while requests keep it busy.
+  A worker less than 2 minutes old is never restarted.
+- The scheduler restarts only when idle, so it can stay over 250 MB for a
+  whole import.
+
+A crawl and a big import at the same moment can still run the instance out of
+memory. If that happens, the fix is the `standard` plan (2 GB) or a separate
+worker service for the scheduler, not smaller caps.
+
+Both processes log `memory web: rss=...MB` / `memory scheduler: rss=...MB`
+every `MEMORY_LOG_SECONDS` (default 3600, 0 = off), and a line ending in
+`recycling` when they restart for memory.
 This is a safety net, not a substitute for running a single instance.
 
 ## How it works

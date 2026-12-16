@@ -1,5 +1,6 @@
 from app.models.ai_label_batch import AiLabelBatch
 from app.models.ai_label_evaluation import AiLabelEvaluation
+from app.models.ai_label_reuse import AiLabelReuse, AiReuseCheck
 from app.models.all_day_check_use import AllDayCheckUse
 from app.models.audit_log import AuditLog
 from app.models.auto_onboarding_action_result import AutoOnboardingActionResult
@@ -14,6 +15,7 @@ from app.models.categorization_rule import CategorizationRule
 from app.models.category_photo import CategoryPhoto
 from app.models.city import City
 from app.models.city_university import CityUniversity
+from app.models.email_sign_in import EmailSignInCode, SignInHistory, SignInRateCounter
 from app.models.event import Event
 from app.models.event_category import EventCategory
 from app.models.event_page_check import EventPageCheck
@@ -30,7 +32,12 @@ from app.models.role import Role
 from app.models.role_permission import RolePermission
 from app.models.scheduler import SchedulerJobState, SchedulerLeader
 from app.models.site_visit import SitePageDay, SiteVisitorDay, VisitSalt
-from app.models.suggestion import Suggestion
+from app.models.suggestion import (
+    AnonymousAddressDay,
+    AnonymousFeedbackDay,
+    Suggestion,
+    SuggestionNote,
+)
 from app.models.unsupported_site_report import UnsupportedSiteReport
 from app.models.user import User
 from app.models.user_engagement import (
@@ -45,6 +52,8 @@ from app.models.website import Website
 
 __all__ = [
     "AiLabelBatch",
+    "AiLabelReuse",
+    "AiReuseCheck",
     "AiLabelEvaluation",
     "AllDayCheckUse",
     "CityUniversity",
@@ -61,8 +70,11 @@ __all__ = [
     "City",
     "Event",
     "EventCategory",
+    "EmailSignInCode",
     "EventPageCheck",
     "EventProvenance",
+    "SignInHistory",
+    "SignInRateCounter",
     "ExternalIdentity",
     "OAuthLoginState",
     "ExtractionError",
@@ -80,6 +92,9 @@ __all__ = [
     "SiteVisitorDay",
     "VisitSalt",
     "Suggestion",
+    "SuggestionNote",
+    "AnonymousAddressDay",
+    "AnonymousFeedbackDay",
     "UnsupportedSiteReport",
     "User",
     "UserRole",
