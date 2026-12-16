@@ -150,6 +150,11 @@ _PROFESSIONAL_TITLE = _rx(
     r"^\s*job seekers?(?=\s*:)(?!.*\b(students?|internships?|interns?|graduates?|grads?|campus|"
     r"career fair)\b)|replantation|(distal|proximal) (humerus|radius|ulna|femur|tibia)|"
     r"for (executives|people leaders|managers|supervisors)|project management|buying event|"
+    # An angel investors' meeting ("Keiretsu Forum South-East & Texas - December
+    # Meeting"), a course for nonprofit staff ("Nebraska Nonprofit Management
+    # Institute - ...") and behavior analysts' training ("Focused and
+    # Comprehensive ABA Models").
+    r"keiretsu forum|nonprofit management institute|aba models|"
     r"access mba)\b"
 )
 
@@ -261,7 +266,12 @@ _AUDIENCE_TITLE = _rx(
     r"\bclub of greater\b|"
     r"\balumni (association|chapter|club|reception|game watch|awards?))\b|"
     # "Art Hive for 50+": the "+" ends the title, so no word boundary follows.
-    r"\b(50|55|60|62|65)\s*\+"
+    r"\b(50|55|60|62|65)\s*\+|"
+    # Extension programs for homeowners only ("Pesticide Safety For Homeowners"; one
+    # that also names renters, tenants or students stays) and a school-age library
+    # party ("Last Day of School Party"; a college's "End of Semester" party stays).
+    r"^(?!.*\b(renters?|tenants?|students?)\b).*\bfor homeowners\b|"
+    r"^\s*last day of school party\s*$"
 )
 
 # "All-Ages Day at the Southwest Teen Space", "Board Games for All Ages": the
@@ -276,6 +286,11 @@ _CHILDREN_ROOM_VENUE = _rx(
 
 # A title that invites grown-ups keeps an event in a children's room listed:
 # "Adult Coloring Night", "Board Games for All Ages" (see _open_to_all_ages).
+# Programs in a children's room that teens and adults go to as well (ahna,
+# 2026-12-16): "Anime Jeopardy!", "Pokémon Scavenger Hunt", "Decorate and Gift a Mug".
+_CHILDREN_ROOM_GENERAL_TITLE = _rx(
+    r"\banime\b|\bpok[eé]mon\b|\bjeopardy\b|\bscavenger hunt\b|\bgift a mug\b"
+)
 _ADULT_TITLE = _rx(r"\b(adults?|grown[- ]?ups?|18\s*\+|21\s*\+)")
 
 _ALL_AGES_TITLE = _rx(r"\ball[- ]ages\b")
@@ -377,6 +392,9 @@ _SERVICE_TITLE = _rx(
     r"^\s*discover the [\w ]+ mba\b|\bon-site small group chat\b|"
     # "Tech + Communications: Exploring iSchool & Newhouse Dual Programs".
     r"\bexploring [\w &]+ dual (degree )?programs?\b|"
+    # "Future-Ready Careers: Discover Graduate Programs in AI, ...", "PreMed
+    # PreHealth: Ask the Admissions Director".
+    r"\bdiscover graduate programs?\b|\bask the admissions (director|dean|office|team)\b|"
     r"\b(volunteer|new member|mentor|tutor|employee) (orientation|training)\b|"
     r"\borientation session\b|"
     # Appointments with a clinic or service: "Corvalan Collab_Individual Clients".
@@ -401,6 +419,9 @@ _CLASS_SESSION_TITLE = _rx(
 
 # A theme week or month is a banner over other events, not one itself:
 # "Wellness Week", "Pride Month".
+# A post the calendar itself says is not an event: "INFORMATIONAL POST (NOT AN EVENT)".
+_NOT_AN_EVENT_LOCATION = _rx(r"\bnot an event\b")
+
 _THEME_PERIOD_TITLE = _rx(r"^\s*([\w'&-]+\s+){1,3}(week|month)\s*$")
 
 # The description says outright that it is a symposium or conference.
@@ -441,7 +462,10 @@ _DEADLINE_TITLE = _rx(
     # "Walter Center Closed", "Close at 5:00 p.m. for Thanksgiving", "UNIVERSITY
     # HOLIDAY - Thanksgiving Day", "Thanksgiving Holiday - City Facilities Closed".
     # "Norris Mini Courses Early Registration", "Donations Accepted For Toy Swap".
-    r"\bearly registration\s*$|^\s*donations accepted\b|\bleader registration\s*$|"
+    # "Norris Mini Courses Regular Registration", "Holiday Stress Buster Massage
+    # Specials", "Home for the Holidays Limited-Time Membership Special".
+    r"\b(early|regular) registration\s*$|\b(massage|membership) specials?\s*$|"
+    r"^\s*donations accepted\b|\bleader registration\s*$|"
     # "Seller Item Drop-Off: Hoofer Ski Resale", "Open for Recreational Play from 11am-5pm".
     r"\bitem drop-?off\b|^\s*open for recreational play\b|"
     # An academic calendar line: "WCAS Reading Period begins", "Reading/Review/Recitation Week".
@@ -458,6 +482,10 @@ _DEADLINE_TITLE = _rx(
     # to West House", "Rotaract Club Membership Application", "Thanksgiving To
     # Go Order Pick Up".
     r"\bopen call to artists\b|"
+    # "Call to Artists: Afrofuturism Week Exhibition" asks for submissions; the show
+    # itself ("Call to Artists Exhibition: Opening Reception") stays.
+    r"^\s*call to artists\b(?!.*\b(opening|reception|showcase|on view|gallery night|"
+    r"artists? talk|closing)\b)|"
     # "Call for Participants: Humanities Data Visualization", "... Order by Tuesday.",
     # "All Aboard the Polar Express! - PROGRAM FULL", "Herbal Tea Blends (RSVP Full)".
     r"^\s*call for participants\b|\border by (mon|tues|wednes|thurs|fri|satur|sun)day\b|"
@@ -599,7 +627,8 @@ _INTERNAL_TITLE = _rx(
     # Practical Strategies for Creating Accessible Course Content".
     # "Crafting Hour: Office of Student Life Staff Engagement Committee", "Canvas New
     # Quizzes" (an instructor training).
-    r"\bstaff engagement committee\b|^\s*canvas new quizzes\b|"
+    # "Wellness Walk: Office of Student Life Engagement Committee" (the same staff committee).
+    r"\b(staff|office of student life) engagement committee\b|^\s*canvas new quizzes\b|"
     r"^\s*care talk\s*-|\binternal award\b|\baccessible course content\b|"
     r"^\s*(communications|finance|steering|planning|membership|budget) committee\s*$|"
     # "Officer Check In - Indianapolis", "MCBGP first-year rotation reports", "Faculty
@@ -761,6 +790,8 @@ def not_attendable_reason(
 
     if _DEADLINE_TITLE.search(title) or _ACADEMIC_PERIOD_TITLE.search(title):
         return DEADLINE
+    if any(_NOT_AN_EVENT_LOCATION.search(v) for v in (venue, address) if v):
+        return DEADLINE
     if (
         _INTERNAL_TITLE.search(title)
         or _INTERNAL_CODES.search(title)
@@ -782,6 +813,7 @@ def not_attendable_reason(
             and _CHILDREN_ROOM_VENUE.search(venue)
             and not _open_to_all_ages(title)
             and not _ADULT_TITLE.search(title)
+            and not _CHILDREN_ROOM_GENERAL_TITLE.search(title)
         )
     ):
         return AUDIENCE

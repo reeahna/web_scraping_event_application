@@ -654,3 +654,31 @@ def test_sweep_takes_down_an_event_whose_source_category_names_another_campus(
 
     found = hide_out_of_town_events(db_session, apply=False)
     assert [e.title for e in found] == ["IUNited Meetings [Fall 2026]"]
+
+
+@pytest.mark.parametrize(
+    ("title", "venue", "town"),
+    [
+        ("Tour – Sea Turtle Hospital", "Whitney Laboratory Sea Turtle Hospital, St. Augustine",
+         "Gainesville"),
+        ("Collegiate Racing Series Homestead Miami", "Homestead Miami Speedway",
+         "West Lafayette"),
+        ("California Women’s Basketball vs Nebraska", ", Chase Center", "Berkeley"),
+        ("Mattin Novice State Tournament - Fundraising", "Glass City Center", "Ann Arbor"),
+    ],
+)
+def test_dec16_venues_in_nearby_towns_are_away(title, venue, town):
+    assert names_nearby_town(title, venue, town)
+
+
+@pytest.mark.parametrize(
+    ("title", "venue", "town"),
+    [
+        ("Florida Gators Women's Basketball vs Jacksonville", "Exactech Arena", "Gainesville"),
+        ("Men's Basketball - Purdue vs. Miami (OH)", "Mackey Arena", "West Lafayette"),
+        ("California Men’s Basketball vs Southern", "Haas Pavilion", "Berkeley"),
+        ("Toledo Rockets Watch Party", "Blind Pig", "Ann Arbor"),
+    ],
+)
+def test_dec16_home_venues_are_kept(title, venue, town):
+    assert not names_nearby_town(title, venue, town)
