@@ -182,7 +182,7 @@ async def test_unreadable_later_page_keeps_unseen_events(
     assert result.status == "success"
     assert any(w.startswith("pagination_stopped_at_unread_page:2:") for w in warnings)
     if kind != "html":
-        assert f"pagination_stopped_at_unread_page:2:{kind}" in warnings
+        assert any(w.startswith(f"pagination_stopped_at_unread_page:2:{kind}") for w in warnings)
     assert listing_incomplete(result.warnings)
     run = db_session.get(ExtractionRun, result.run_id)
     assert not run.events_missing
@@ -265,3 +265,44 @@ async def test_page_that_says_the_listing_shrank_is_the_end(db_session, clemson_
     with patched_http_fetch(_page_three_handler(lambda: _json(shrunk))):
         result = await run_extraction(db_session, clemson_source, triggered_by_user_id=None)
     assert not any("unread_page" in w for w in _warnings(result))
+
+
+TRUNCATED = "invalid_json_apparent_truncation"
+
+
+@pytest.mark.parametrize(
+    ("body", "kind"),
+    [
+        ('{"meta": {"total_pages": 3}, "data": [{"title": "Cut', TRUNCATED),
+        ('{"meta": {"total_pages": 3}, "data": [{"title": "Cut"}, \n  \n', TRUNCATED),
+        # A raw newline inside a string early in a long body is a fault at
+        # that point, not a truncation.
+        ('{"data": [{"title": "Line\nbreak"}], "pad": "' + "x" * 200 + '"}', "invalid_json_at_"),
+        ('Warning: something\n{"data": []}', "invalid_json_prefix"),
+        ('{"data": []}{"data": []}', "invalid_json_extra_data"),
+        ('{"data": [1, 2,, 3], "pad": "' + "x" * 80 + '"}', "invalid_json_at_"),
+    ],
+)
+def test_unreadable_json_reason_says_where_it_broke_without_content(body, kind):
+    from app.services.extraction_runs import _unread_page_reason
+
+    response = make_response(body, final_url=FEED, content_type="application/json")
+    reason = _unread_page_reason(
+        response, 3, stated_here=None, stated_before=3, json_feed=True
+    )
+    assert reason.startswith(kind)
+    assert reason.endswith(f":{len(body.encode())}_bytes")
+    assert "Cut" not in reason and "Warning" not in reason
+
+
+def test_invalid_utf8_inside_a_string_is_not_an_unreadable_body():
+    from app.services.extraction_runs import _unread_page_reason
+
+    body = b'{"meta": {"total_pages": 3}, "data": [], "note": "caf\xe9"}'
+    response = make_response(body, final_url=FEED, content_type="application/json")
+    reason = _unread_page_reason(
+        response, 2, stated_here=None, stated_before=3, json_feed=True
+    )
+    # Decoded with replacement characters, so it parses: the page is reported
+    # as empty within the stated count, not as broken JSON.
+    assert reason == "no_records_of_3_pages"
