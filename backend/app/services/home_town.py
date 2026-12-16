@@ -174,6 +174,14 @@ _NEARBY_TOWNS = {
     ),
     "iowa city": re.compile(r"\b(Cedar Rapids|Des Moines)\b"),
     "evanston": re.compile(r"\b(Orland Park|Naperville|Schaumburg|Joliet)\b"),
+    # "Tour – Sea Turtle Hospital" at UF's Whitney Laboratory in St. Augustine.
+    "gainesville": re.compile(r"\b(Whitney Laboratory|St\.? Augustine)\b"),
+    # "Collegiate Racing Series Homestead Miami" at Homestead-Miami Speedway.
+    "west lafayette": re.compile(r"\bHomestead[- ]Miami\b"),
+    # Cal's games at San Francisco's Chase Center.
+    "berkeley": re.compile(r"\bChase Center\b"),
+    # Toledo's Glass City Center.
+    "ann arbor": re.compile(r"\b(Glass City Center|Toledo)\b"),
 }
 
 

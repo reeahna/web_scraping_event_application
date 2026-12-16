@@ -41,11 +41,18 @@ _SESSION_KIND = (
 # venue. A value that also names a place ("Kirk Hall and Online") is a hybrid
 # event's and does not match.
 _ONLINE_ONLY_RE = re.compile(
-    r"^\s*\(?\s*(via\s+)?((online|virtual)( event| only|" + _SESSION_KIND + r")?|zoom( meeting)?|"
+    # Northwestern's calendar can put the time before the place: "All Day Online",
+    # "1:00 PM - 2:00 PM Online".
+    r"^\s*(all day\s+|\d{1,2}(:\d\d)?\s*[ap]\.?m\.?\s*[-\u2013]\s*"
+    r"\d{1,2}(:\d\d)?\s*[ap]\.?m\.?\s+)?"
+    r"\(?\s*(via\s+)?((online|virtual)( event| only|" + _SESSION_KIND + r")?|zoom( meeting)?|"
     r"microsoft teams|teams|webex|google meet|livestream|web(inar)?|internet|tbd online|"
     r"to be announced online|(live\s+)?web\s*cast|live[- ]?stream(ed)?|"
     # NYC Parks lists its online meetings at "Virtual/Online Events".
-    r"(virtual\s*/\s*online|online\s*/\s*virtual)( events?| workshops?)?)\s*\)?\s*\.?\s*$",
+    r"(virtual\s*/\s*online|online\s*/\s*virtual)( events?| workshops?)?)"
+    # "Webinar (Online)". ("Online via Zoom" names two platforms and stays listed
+    # unless it is for instructors, #125.)
+    r"(\s*\(\s*(online|virtual)\s*\))?\s*\)?\s*\.?\s*$",
     re.IGNORECASE,
 )
 
@@ -56,7 +63,7 @@ _ONLINE_ONLY_RE = re.compile(
 # it must name a link, email or registration, so any place in the note keeps
 # the location as it is: "Online - Kirk Hall, registration required" and
 # "Online - Main Library, email for link" are hybrid venues, not online ones.
-_JOIN_NOTE_SPLIT_RE = re.compile(r"\s+[-\u2013\u2014]\s+|\s*[:;,(]\s*")
+_JOIN_NOTE_SPLIT_RE = re.compile(r"\s+[-\u2013\u2014]\s+|\s*[:;,(|]\s*")
 _JOIN_NOTE_KEY_RE = re.compile(
     r"\b(links?|e-?mails?|emailed|register(ed|ing)?|registration|rsvp|invite|invitation|"
     r"instructions|details|login|sign[- ]?up)\b",

@@ -1171,3 +1171,91 @@ def test_a_venue_naming_a_place_is_not_platform_only(venue):
         description="Course maps can help you see how your courses fit together.",
         venue=venue,
     ) is None
+
+
+@pytest.mark.parametrize(
+    ("title", "reason"),
+    [
+        ("Keiretsu Forum South-East & Texas - December Meeting", PROFESSIONAL),
+        (
+            "Nebraska Nonprofit Management Institute - Understanding Nonprofit Financial "
+            "Statements",
+            PROFESSIONAL,
+        ),
+        ("Focused and Comprehensive ABA Models", PROFESSIONAL),
+        ("Pesticide Safety For Homeowners", AUDIENCE),
+        ("Last Day of School Party", AUDIENCE),
+        ("Wellness Walk: Office of Student Life Engagement Committee", INTERNAL),
+        ("Future-Ready Careers: Discover Graduate Programs in AI, Applied Data Science", INTERNAL),
+        ("PreMed PreHealth: Ask the Admissions Director", INTERNAL),
+        ("Norris Mini Courses Regular Registration", DEADLINE),
+        ("Holiday Stress Buster Massage Specials", DEADLINE),
+        ("Home for the Holidays Limited-Time Membership Special", DEADLINE),
+        ("Call to Artists: Afrofuturism Week Exhibition", DEADLINE),
+    ],
+)
+def test_dec16_titles_are_left_out(title, reason):
+    assert not_attendable_reason(title=title) == reason
+
+
+@pytest.mark.parametrize(
+    "title",
+    [
+        "Student Forum on Housing",
+        "Nonprofit Career Fair",
+        "ABBA Tribute Night",
+        "Off-Campus Housing 101: Renting Your First Apartment",
+        "End of Semester Party",
+        "Student Engagement Fair",
+        "Graduate Student Social",
+        "Mini Courses: Intro to Pottery",
+        "The ConstelLate Show: Holiday Special",
+        "Calling All Artists: Open Studio Night",
+        "Call to Action Rally",
+        # Review of #180: homeowner workshops that also name renters or students, and
+        # the exhibitions a call to artists leads to.
+        "Housing Rights for Homeowners and Renters",
+        "Financial Aid for Homeowners and Students",
+        "Tenant and Renter Workshop: Tips for Homeowners and Tenants",
+        "Call to Artists Exhibition: Opening Reception",
+        "Call to Artists Showcase",
+        "Call to Artists: Afrofuturism Week Exhibition on View",
+    ],
+)
+def test_dec16_lookalikes_are_kept(title):
+    assert not_attendable_reason(title=title) is None
+
+
+def test_a_post_the_calendar_says_is_not_an_event_is_left_out():
+    assert not_attendable_reason(
+        title="WHAT IS THOMISTIC INSTITUTE", venue="INFORMATIONAL POST (NOT AN EVENT)"
+    ) == DEADLINE
+    assert not_attendable_reason(title="Open Mic", venue="Not Another Bar") is None
+
+
+@pytest.mark.parametrize(
+    "venue",
+    ["Webinar (Online)", "Zoom | Register for link", "All Day Online",
+     "1:00 PM - 2:00 PM Online"],
+)
+def test_dec16_online_venues_are_left_out(venue):
+    assert not_attendable_reason(title="Mindful Mondays", venue=venue) == VIRTUAL
+
+
+@pytest.mark.parametrize(
+    "venue",
+    ["2501 Wang Hall Via Zoom", "All Day Online Learning Center", "Zoom | Kirk Hall 101"],
+)
+def test_dec16_online_lookalike_venues_are_kept(venue):
+    assert not_attendable_reason(title="Mindful Mondays", venue=venue) is None
+
+
+@pytest.mark.parametrize(
+    "title", ["Anime Jeopardy!", "Pokémon Scavenger Hunt", "Decorate and Gift a Mug"]
+)
+def test_teen_and_general_programs_in_a_childrens_room_are_kept(title):
+    assert not_attendable_reason(title=title, venue="Children's Program Room") is None
+
+
+def test_other_childrens_room_programs_are_still_for_kids():
+    assert not_attendable_reason(title="Music & Fun!", venue="Children's Program Room") == AUDIENCE
