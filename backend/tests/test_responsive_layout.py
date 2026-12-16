@@ -455,3 +455,79 @@ def test_open_admin_menu_stays_reachable_on_a_small_phone(
             context.close()
         finally:
             browser.close()
+
+
+# Reports how the Suggestions table fits: whether the page itself scrolls
+# sideways, and whether the table's own box (the .table-scroll wrapper, or the
+# table itself on a phone) is narrower than the table and so scrolls inside.
+_SUGGESTIONS_TABLE_JS = """
+() => {
+  const table = document.querySelector('.admin-body table');
+  const wrapper = table.closest('.table-scroll');
+  const scrolls = (el) => el && el.scrollWidth > el.clientWidth + 1
+    && ['auto', 'scroll'].includes(getComputedStyle(el).overflowX);
+  return {
+    pageScrollsSideways: document.documentElement.scrollWidth > window.innerWidth + 1,
+    tableScrollsInside: scrolls(wrapper) || scrolls(table),
+    rows: table.querySelectorAll('tbody tr').length,
+  };
+}
+"""
+
+# True when `el` is on screen and is what a tap at its centre would hit.
+_REACHABLE_JS = """
+(el) => {
+  const r = el.getBoundingClientRect();
+  if (r.width === 0 || r.height === 0) return false;
+  if (r.left < 0 || r.right > window.innerWidth + 1) return false;
+  const x = r.left + r.width / 2, y = r.top + r.height / 2;
+  const hit = document.elementFromPoint(x, y);
+  return !!hit && (hit === el || el.contains(hit));
+}
+"""
+
+
+@pytest.mark.parametrize("browser_name", BROWSERS)
+@pytest.mark.parametrize(
+    "screen", ["phone-320", "phone-390", "phone-landscape-844", "ipad-portrait-768"]
+)
+def test_suggestions_table_scrolls_inside_its_box(
+    browser_name, screen, live_server, layout_data, client, login
+):
+    """With suggestions listed, the admin Suggestions page never scrolls
+    sideways on a narrow screen, upright or turned sideways. Where the table is
+    wider than the screen it scrolls inside its own box, and every filter and
+    every row's status menu, Save button and Notes link can still be reached."""
+    width, height = VIEWPORTS[screen]
+    cookie = session_cookie(client, login, "admin@example.com")
+    with playwright_api.sync_playwright() as pw:
+        browser = launch(pw, browser_name)
+        try:
+            context = browser.new_context(viewport={"width": width, "height": height})
+            context.add_cookies([{**cookie, "url": live_server}])
+            page = context.new_page()
+            page.goto(live_server + "/admin/suggestions?status=all", wait_until="load")
+
+            fit = page.evaluate(_SUGGESTIONS_TABLE_JS)
+            assert fit["rows"] >= 2, "the layout data should list suggestions"
+            assert not fit["pageScrollsSideways"], f"{screen}: the page scrolls sideways"
+            if width <= 768:
+                # Five columns cannot fit this narrow a screen, so the table
+                # must be scrolling inside its box rather than being cut off.
+                assert fit["tableScrollsInside"], f"{screen}: the table does not scroll"
+
+            controls = page.locator(
+                "form.filter-bar select, form.filter-bar button, "
+                "form.suggestion-status-form select, form.suggestion-status-form button, "
+                "form.suggestion-status-form a"
+            )
+            assert controls.count() >= 3 + 3 * fit["rows"]
+            for i in range(controls.count()):
+                control = controls.nth(i)
+                control.scroll_into_view_if_needed()
+                assert control.evaluate(_REACHABLE_JS), (
+                    f"{screen}: cannot reach {control.evaluate('e => e.outerHTML')[:80]}"
+                )
+            context.close()
+        finally:
+            browser.close()
