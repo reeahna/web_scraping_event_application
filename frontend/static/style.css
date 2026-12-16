@@ -1423,6 +1423,12 @@ button[aria-disabled="true"] {
   font-size: 0.88rem;
 }
 
+/* A menu with a long option (such as "Open (New, Needs more info, Planned)")
+   shrinks to the screen instead of running past it on a narrow phone. */
+.filter-bar select {
+  max-width: 100%;
+}
+
 /* Admin Notifications: two compact menus, a quiet reset link, and a one-line
    count under them. */
 .notifications-header {
