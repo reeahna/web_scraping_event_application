@@ -23,8 +23,10 @@ async def _run() -> None:
     settings = get_settings()
     configure_logging(settings.log_level)
     init_monitoring(settings, component="scheduler")
-    runtime = SchedulerRuntime()
     stop = asyncio.Event()
+    # A memory recycle stops the process the same way a signal does; start.sh
+    # then starts a fresh one.
+    runtime = SchedulerRuntime(on_recycle=stop.set)
 
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGINT, signal.SIGTERM):

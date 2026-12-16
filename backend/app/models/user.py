@@ -1,7 +1,7 @@
 from datetime import datetime
 from typing import TYPE_CHECKING
 
-from sqlalchemy import Boolean, DateTime, String
+from sqlalchemy import Boolean, DateTime, String, false
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.database import Base
@@ -23,6 +23,14 @@ class User(Base, TimestampMixin):
     # (Google does; Facebook never does). Unverified accounts work normally.
     email_verified_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), default=None
+    )
+    # The live-site test account (app.services.test_user). Set only by the
+    # server, when someone proves they hold the TEST_USER_EMAIL inbox; no form,
+    # page or API field can set or clear it. It keeps the account to the
+    # Registered User role and keeps its activity out of admin queues,
+    # notifications and the visitor log.
+    is_test_account: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default=false()
     )
 
     user_roles: Mapped[list["UserRole"]] = relationship(

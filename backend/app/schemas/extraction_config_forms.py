@@ -42,6 +42,20 @@ _SCOPED_JSON_FIELDS: tuple[str, ...] = (
 )
 
 
+def has_detail_selectors(form: ConfigFormInput) -> bool:
+    """True when the form's configuration reads anything from event pages: a
+    detail-page selector, or a `detail_<field>` entry in field_selectors."""
+    if form.detail_page_selector.strip():
+        return True
+    try:
+        selectors = json.loads(form.field_selectors or "{}")
+    except json.JSONDecodeError:
+        return False
+    return isinstance(selectors, dict) and any(
+        str(name).startswith("detail_") for name in selectors
+    )
+
+
 # Patterns whose source is an API endpoint rather than a listing page.
 API_ENDPOINT_PATTERNS: tuple[str, ...] = ("wordpress_rest", "the_events_calendar", "livewhale_json")
 
@@ -58,6 +72,11 @@ def shown_fields(form: ConfigFormInput) -> frozenset[str]:
         shown.add("listing_url")
     if pattern == "generic_html_cards":
         shown |= {"event_container_selector", "detail_page_selector", "max_detail_fetches"}
+    if has_detail_selectors(form):
+        # Any pattern can read event pages through detail_* selectors; the
+        # budget is shown whenever it applies, so a 0 left by onboarding can
+        # be seen and changed.
+        shown.add("max_detail_fetches")
     if pattern == "json_ld_event":
         shown |= {"allow_page_url_as_canonical_fallback", "allow_offers_url_as_event_url"}
     if pattern != "wordpress_rest":

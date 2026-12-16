@@ -110,3 +110,43 @@ async def test_late_on_start_job_still_runs():
         assert ran == ["college_towns"]
     finally:
         runtime._scheduler.shutdown(wait=False)
+
+
+@pytest.mark.asyncio
+async def test_frequent_ticks_tolerate_a_late_start(db_session, monkeypatch):
+    """The one-minute ticks (AI labeling among them) run even when they start a
+    few seconds late. With APScheduler's 1-second default, a busy process that
+    started every tick 1 to 3 s late skipped AI labeling every minute for hours
+    while scraping carried on."""
+    import asyncio
+
+    from app.config import get_settings
+
+    settings = get_settings()
+    monkeypatch.setattr(settings, "groq_api_key", "gsk_test")
+    monkeypatch.setattr(settings, "gemini_scheduled_enabled", True)
+    runtime = SchedulerRuntime(holder="test")
+    ran: list[str] = []
+
+    async def mark() -> None:
+        ran.append("categorization")
+
+    monkeypatch.setattr(runtime, "_categorization_tick", mark)
+    runtime.start()
+    try:
+        runtime._scheduler.pause()
+        for job_id in ("dispatch", "onboarding", "alerts", "bulk_import", "categorization"):
+            assert runtime._scheduler.get_job(job_id).misfire_grace_time == 60, job_id
+        assert runtime._scheduler.get_job("heartbeat").misfire_grace_time == 30
+        # The labeling tick is already 5 s overdue when the scheduler wakes up.
+        runtime._scheduler.modify_job(
+            "categorization", next_run_time=datetime.now(UTC) - timedelta(seconds=5)
+        )
+        runtime._scheduler.resume()
+        for _ in range(50):
+            if ran:
+                break
+            await asyncio.sleep(0.05)
+        assert ran == ["categorization"]
+    finally:
+        runtime._scheduler.shutdown(wait=False)

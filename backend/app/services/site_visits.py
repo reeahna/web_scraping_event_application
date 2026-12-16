@@ -141,6 +141,12 @@ def _salt_for(day: date) -> str:
         return salt
 
 
+def daily_salt(day: date) -> str:
+    """That day's random salt, shared with other features that need to hash
+    an address for one day only. Deleted when the day ends."""
+    return _salt_for(day)
+
+
 def visitor_hash(
     day: date,
     ip: str,
@@ -449,6 +455,10 @@ class VisitTrackingMiddleware:
         if "prefetch" in purpose:
             return
         if state.get("authenticated_by_api_key"):
+            return
+        if state.get("visit_test_account"):
+            # Signed in as the test account (app.services.test_user). Its
+            # views before sign-in are anonymous and still counted.
             return
         hit = Hit(
             path=scope["path"],

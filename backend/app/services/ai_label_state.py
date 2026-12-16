@@ -17,7 +17,13 @@ pipeline.
   model's queue until that model verifies it, and the backup never hides an
   event. Backup failures count in ai_fallback_attempts, never ai_attempts.
 
-Kept free of HTTP and provider code so the import path can use it cheaply.
+* ``ai_content_digest`` (category reuse, app.services.ai_label_reuse) is a
+  digest of the model's own payload for the event, stored wherever
+  ``ai_input_hash`` is. ``ai_label_origin`` is NULL for a label the model
+  gave and names the reuse path otherwise; a model answer always clears it.
+
+Kept free of HTTP and provider code so the import path can use it cheaply
+(the digest helper imports the categorizer only when it is called).
 """
 
 from __future__ import annotations
@@ -51,6 +57,21 @@ def ai_input_hash(event: Any) -> str:
     return hashlib.sha256(json.dumps(parts, ensure_ascii=False).encode("utf-8")).hexdigest()
 
 
+def content_digest_for(event: Any) -> str:
+    """The category-reuse digest of the event's current words, with the
+    description limit the running service sends to the model."""
+    from app.config import get_settings
+    from app.services.ai_categorizer import content_digest
+
+    return content_digest(
+        title=event.title,
+        description=event.description,
+        source_category=event.source_category,
+        venue=event.venue,
+        description_chars=get_settings().ai_description_chars,
+    )
+
+
 def requeue_if_inputs_changed(event: Any) -> bool:
     """Called after a re-scrape has written the event's fields. When the words
     the model reads differ from those it last saw, send the event back to the
@@ -62,9 +83,13 @@ def requeue_if_inputs_changed(event: Any) -> bool:
     if event.ai_input_hash is None:
         if event.category_source == "ai":
             event.ai_input_hash = current
+            event.ai_content_digest = content_digest_for(event)
         return False
     if event.ai_input_hash == current:
         return False
+    # The old words' digest no longer describes the event: it leaves its old
+    # reuse group at once (and so stops counting as a source there).
+    event.ai_content_digest = content_digest_for(event)
     if event.ai_label_status == NEEDS_REVIEW:
         event.ai_label_status = None
     elif event.category_source == "ai":
@@ -83,11 +108,13 @@ def record_label(
     """Bookkeeping for an event the main model just labeled (final)."""
     event.ai_label_status = LABELED
     event.ai_model = model[:100] if model else None
+    event.ai_label_origin = None
     event.ai_attempts = 0
     event.ai_fallback_attempts = 0
     event.ai_last_error = None
     event.ai_last_attempt_at = now or datetime.now(UTC)
     event.ai_input_hash = ai_input_hash(event)
+    event.ai_content_digest = content_digest_for(event)
 
 
 def record_provisional_label(event: Any, *, model: str, now: datetime | None = None) -> None:
@@ -97,6 +124,7 @@ def record_provisional_label(event: Any, *, model: str, now: datetime | None = N
     event.ai_model = model[:100]
     event.ai_last_attempt_at = now or datetime.now(UTC)
     event.ai_input_hash = ai_input_hash(event)
+    event.ai_content_digest = content_digest_for(event)
 
 
 def record_fallback_failure(event: Any, reason: str, *, now: datetime | None = None) -> None:
@@ -116,6 +144,7 @@ def record_unsuccessful_attempt(
     event.ai_last_error = reason[:300]
     event.ai_last_attempt_at = now or datetime.now(UTC)
     event.ai_input_hash = ai_input_hash(event)
+    event.ai_content_digest = content_digest_for(event)
     if event.ai_attempts >= AI_MAX_ATTEMPTS:
         event.ai_label_status = NEEDS_REVIEW
         return True

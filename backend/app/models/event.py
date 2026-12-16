@@ -7,6 +7,7 @@ from sqlalchemy import (
     DateTime,
     Float,
     ForeignKey,
+    Index,
     Integer,
     String,
     Text,
@@ -27,6 +28,11 @@ if TYPE_CHECKING:
 
 class Event(Base, TimestampMixin):
     __tablename__ = "events"
+    __table_args__ = (
+        # Finds the events with identical words in one town and source for
+        # category reuse (app.services.ai_label_reuse).
+        Index("ix_events_reuse_key", "city_id", "website_id", "ai_content_digest"),
+    )
 
     id: Mapped[int] = mapped_column(primary_key=True)
 
@@ -130,6 +136,14 @@ class Event(Base, TimestampMixin):
     # Backup-model answers that gave no usable provisional category. Separate
     # from ai_attempts: a backup failure never counts against the main model.
     ai_fallback_attempts: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    # Category reuse (app.services.ai_label_reuse). ai_content_digest is a
+    # digest of exactly the words the model read (its payload without the
+    # event id), stored next to ai_input_hash; with city_id and website_id it
+    # is the key that finds identical events. ai_label_origin is NULL for a
+    # label the model itself gave, or "reused_history" / "reused_queue" for a
+    # category copied from such labels. Reused labels are never sources.
+    ai_content_digest: Mapped[str | None] = mapped_column(String(64), default=None)
+    ai_label_origin: Mapped[str | None] = mapped_column(String(16), default=None)
     # When an administrator last activated or deactivated the event by hand.
     # Automatic hiding (the AI's "keep" verdict) never overrules that decision.
     visibility_set_by_admin_at: Mapped[datetime | None] = mapped_column(

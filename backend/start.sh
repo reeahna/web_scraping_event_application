@@ -19,5 +19,21 @@ alembic upgrade head
 
 # The web server is the container's primary process. The container lives and
 # dies with it, so the platform restarts the container only when the web server
-# itself exits — not on a scheduler blip.
-exec uvicorn app.main:app --host 0.0.0.0 --port "${PORT:-8100}"
+# itself exits, not on a scheduler blip.
+#
+# gunicorn runs the app as one uvicorn worker. The master process holds the
+# listening socket, so when the worker restarts itself for memory (over
+# WEB_RECYCLE_RSS_MB, see app/core/web_memory.py) a new worker, forked from the
+# preloaded master (app/core/gunicorn_conf.py), serves within a second and
+# requests queue on the socket instead of failing. --timeout 0 keeps uvicorn's
+# behaviour of never killing a slow request while the worker runs; a memory
+# restart cancels any request still running after 3 s, a deploy after 10 s.
+export WEB_RECYCLE_RSS_MB="${WEB_RECYCLE_RSS_MB:-180}"
+exec gunicorn app.main:app \
+  --config python:app.core.gunicorn_conf \
+  --worker-class app.core.web_memory.DrainCappedWorker \
+  --workers 1 \
+  --bind "0.0.0.0:${PORT:-8100}" \
+  --timeout 0 \
+  --graceful-timeout 30 \
+  --access-logfile -

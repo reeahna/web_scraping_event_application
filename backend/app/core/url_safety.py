@@ -102,3 +102,13 @@ def validate_public_url(url: str) -> str:
         raise UnsafeURLError(f"'{hostname}' resolves to a blocked address range ({ip})")
 
     return url
+
+
+def same_origin(a: str, b: str) -> bool:
+    """True when two absolute URLs share scheme, host and port."""
+    pa, pb = urlsplit(a), urlsplit(b)
+    return (pa.scheme.lower(), (pa.hostname or "").lower(), pa.port) == (
+        pb.scheme.lower(),
+        (pb.hostname or "").lower(),
+        pb.port,
+    )

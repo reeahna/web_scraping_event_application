@@ -34,6 +34,7 @@ def test_signs_in_as_an_ordinary_user_on_the_homepage(client, db_session, test_l
     assert resp.status_code == 303 and resp.headers["location"] == "/"
     user = db_session.query(User).filter_by(email="tester@bulletin.invalid").one()
     assert [ur.role.name for ur in user.user_roles] == [REGISTERED_USER]
+    assert user.is_test_account
     assert client.get("/account").status_code == 200
     assert client.get("/admin", follow_redirects=False).status_code in (303, 403)
 

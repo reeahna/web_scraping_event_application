@@ -108,4 +108,6 @@ def resolve_current_user(request: Request, db: Session, cookie_name: str) -> Use
     db.commit()
     # Lets the visitor log (app.services.site_visits) show who was signed in.
     request.state.visit_user_id = user.id
+    # The test account's page views are left out of the visitor log.
+    request.state.visit_test_account = bool(user.is_test_account)
     return user

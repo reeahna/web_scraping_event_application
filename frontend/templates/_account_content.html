@@ -106,6 +106,38 @@
   </p>
   {% endif %}
 
+  {% if current_user.is_test_account %}
+  <section class="test-account-zone" aria-labelledby="test-account-heading">
+    <h2 id="test-account-heading">Test account</h2>
+    <p>This is {{ site_name }}'s test account. It works like any visitor's account, but what
+    it sends stays out of the admin queues and its visits aren't counted.</p>
+    <details class="danger-zone-details"{% if errors.reset %} open{% endif %}>
+      <summary>Reset the test account</summary>
+      <p>Resetting clears:</p>
+      <ul class="reset-list">
+        {% for item in reset_clears %}<li>{{ item }}</li>{% endfor %}
+      </ul>
+      <p>It keeps:</p>
+      <ul class="reset-list">
+        {% for item in reset_keeps %}<li>{{ item }}</li>{% endfor %}
+      </ul>
+      <form method="post" action="/account/test-reset" class="admin-form account-form">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
+        <label for="reset_confirmation">Type {{ reset_confirmation_word }} to confirm</label>
+        <input type="text" id="reset_confirmation" name="confirmation" required
+               autocomplete="off"{% if errors.reset %} aria-invalid="true"
+               aria-describedby="reset_error"{% endif %} />
+        {% if errors.reset %}
+        <span class="field-error" id="reset_error">{{ errors.reset }}</span>
+        {% endif %}
+        <div class="form-actions">
+          <button type="submit" class="btn-danger">Reset the test account</button>
+        </div>
+      </form>
+    </details>
+  </section>
+  {% endif %}
+
   <section class="danger-zone" aria-labelledby="delete-account-heading">
     <h2 id="delete-account-heading">Delete account</h2>
     <p>This permanently deletes your account, saved events, follows and alert settings.

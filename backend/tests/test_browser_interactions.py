@@ -262,6 +262,16 @@ def test_town_filters_apply_and_clear(open_page, site):
     assert _results_count(page) == 2
     expect(page.get_by_text("Lecture on Great Lakes Transit")).to_have_count(0)
 
+    # "Not started yet" is a labelled checkbox; every event here is in the
+    # coming days, so ticking it keeps all three.
+    page.goto("/city/ann-arbor")
+    page.locator("summary.filter-more-toggle").click()
+    page.get_by_label("Not started yet").check()
+    page.get_by_role("button", name="Apply filters").click()
+    page.wait_for_url(re.compile(r"upcoming_only=1"))
+    expect(page.get_by_label("Not started yet")).to_be_checked()
+    assert _results_count(page) == 3
+
     # Search by title.
     page.goto("/city/ann-arbor")
     page.locator("#q").fill("Orchestra")
@@ -442,6 +452,50 @@ def test_feedback_form(open_page, site):
     expect(page.locator(".flash")).to_be_visible()
 
 
+def test_test_account_reset_asks_for_confirmation(open_page, site, make_user, db_session,
+                                                  live_server):
+    from app.config import get_settings
+    from app.services.auth import create_session
+
+    tester = make_user(email="tester@example.invalid", role_name=REGISTERED_USER)
+    tester.is_test_account = True
+    db_session.add(SavedEvent(user_id=tester.id, event_id=site["events"][0].id))
+    db_session.commit()
+    page = open_page()
+    page.context.add_cookies([{
+        "name": get_settings().session_cookie_name,
+        "value": create_session(db_session, tester),
+        "url": live_server,
+    }])
+    page.goto("/account")
+
+    zone = page.locator(".test-account-zone")
+    reset = zone.get_by_role("button", name="Reset the test account")
+    expect(reset).to_be_hidden()
+    zone.locator("summary").click()
+    expect(zone.get_by_text("Saved events", exact=True)).to_be_visible()
+    expect(zone.get_by_text("Its sign-in history and the audit log")).to_be_visible()
+
+    # Nothing is sent until the confirmation word is typed (a wrong word is
+    # refused by the server too: tests/test_test_account.py).
+    reset.click()
+    expect(page).to_have_url(re.compile(r"/account$"))
+    assert page.evaluate("document.getElementById('reset_confirmation').validity.valueMissing")
+    assert db_session.query(SavedEvent).filter_by(user_id=tester.id).count() == 1
+
+    page.locator("#reset_confirmation").fill("RESET")
+    page.get_by_role("button", name="Reset the test account").click()
+    expect(page.locator(".flash")).to_contain_text("The test account has been reset.")
+    db_session.expire_all()
+    assert db_session.query(SavedEvent).filter_by(user_id=tester.id).count() == 0
+
+
+def test_ordinary_accounts_have_no_reset(open_page, site):
+    page = open_page("member")
+    page.goto("/account")
+    expect(page.locator(".test-account-zone")).to_have_count(0)
+
+
 # ---------------------------------------------------------------- admin
 
 
@@ -494,6 +548,70 @@ def test_admin_menus_open_one_at_a_time(open_page, site, screen):
     sources.get_by_role("link").first.click()
     page.wait_for_load_state()
     assert "/admin/" in page.url
+
+
+def test_admin_reviews_a_suggestion(open_page, site, db_session):
+    from app.models.suggestion import Suggestion
+
+    original = Suggestion(kind="bug", title="Map stays grey", details="On the town page.")
+    again = Suggestion(kind="bug", title="Map stays grey", details="Same on iPhone.")
+    db_session.add_all([original, again])
+    db_session.commit()
+
+    page = open_page("admin")
+    page.goto(f"/admin/suggestions/{again.id}")
+    page.locator("#note-body").fill("Seen on Safari only.")
+    page.get_by_role("button", name="Add note").click()
+    expect(page.locator(".flash")).to_contain_text("Note added")
+    expect(page.locator(".suggestion-notes")).to_contain_text("Seen on Safari only.")
+
+    page.locator("#status").select_option("needs_info")
+    page.get_by_role("button", name="Save status").click()
+    expect(page.locator(".suggestion-history")).to_contain_text("New to Needs more info")
+
+    page.get_by_role("button", name=f"Mark as a duplicate of #{original.id}").click()
+    expect(page.locator(".flash")).to_contain_text(f"duplicate of #{original.id}")
+    page.get_by_role("link", name=re.compile(f"#{original.id} Map stays grey")).click()
+    expect(page.locator("body")).to_contain_text("Also asked by 1 other")
+
+
+def test_visitor_suggests_a_town_and_reads_the_reply(open_page, site, db_session):
+    from app.models.suggestion import Suggestion
+
+    # Signed out: the footer leads to both forms, and a town can be suggested.
+    page = open_page()
+    page.goto("/")
+    expect(page.locator(".site-footer").get_by_role("link", name="Report a bug")).to_have_attribute(
+        "href", "/feedback?kind=bug"
+    )
+    page.locator(".site-footer").get_by_role("link", name="Suggest a town").click()
+    page.locator("#title").fill("Ames")
+    page.locator("#university").fill("Iowa State University")
+    page.locator("#source_url").fill("https://example.com/events")
+    page.get_by_role("button", name="Suggest this town").click()
+    expect(page.locator(".flash")).to_contain_text("adding Ames")
+    row = db_session.query(Suggestion).filter_by(title="Ames").one()
+    assert row.user_id is None and row.source_url == "https://example.com/events"
+
+    # A signed-in member's bug report gets a public response they can read.
+    member = open_page("member")
+    member.goto("/feedback?kind=bug")
+    member.locator("#title").fill("Map stays grey")
+    member.locator("#page_url").fill("/city/ann-arbor")
+    member.locator("#details").fill("The map never loads.")
+    member.locator("#expected").fill("Event pins.")
+    member.get_by_role("button", name="Send bug report").click()
+    expect(member.locator(".flash")).to_contain_text("Thanks for letting us know")
+    bug = db_session.query(Suggestion).filter_by(title="Map stays grey").one()
+
+    admin = open_page("admin")
+    admin.goto(f"/admin/suggestions/{bug.id}")
+    admin.locator("#public-reply").fill("Fixed today. Thank you!")
+    admin.get_by_role("button", name="Save response").click()
+    expect(admin.locator(".flash")).to_contain_text("No email was sent")
+
+    member.goto("/feedback")
+    expect(member.locator(".suggest-reply")).to_contain_text("Fixed today. Thank you!")
 
 
 def test_admin_confirmation_can_be_declined(open_page, site, db_session):

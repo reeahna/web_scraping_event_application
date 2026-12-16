@@ -1666,6 +1666,15 @@ a.metric-tile-link:hover .metric-label {
   border: 0;
 }
 
+/* A spam-trap field: kept in the form for bots, off screen for people. */
+.form-trap {
+  position: absolute;
+  left: -10000px;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+}
+
 /* Collapsed "add a new X" form above a list. */
 .create-panel {
   margin-bottom: var(--space-5);
@@ -3383,6 +3392,28 @@ a.wf-danger, button.wf-danger {
   margin-top: var(--space-3);
 }
 
+/* "Test account" on My Account (only the test account sees it) */
+.test-account-zone {
+  margin-top: var(--space-7);
+  padding-top: var(--space-5);
+  border-top: 1px solid var(--border);
+}
+.reset-list {
+  margin: 0 0 var(--space-3);
+  padding-left: var(--space-5);
+}
+
+/* "Show test submissions" on the admin Suggestions filter bar */
+.filter-bar .filter-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 0.88rem;
+}
+.filter-bar .filter-check input {
+  padding: 0;
+}
+
 /* "Delete account" on My Account */
 .danger-zone {
   margin-top: var(--space-7);
@@ -3469,6 +3500,79 @@ a.wf-danger, button.wf-danger {
   font-weight: 500;
   cursor: pointer;
   border-style: dashed;
+}
+/* Sign in with a code sent by email */
+.signin-email {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  text-align: left;
+}
+.signin-email label {
+  font-weight: 500;
+  font-size: var(--font-sm);
+}
+.signin-email input {
+  min-height: 48px;
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--border-input);
+  border-radius: var(--radius-md);
+  font: inherit;
+  width: 100%;
+}
+.signin-email input:focus-visible {
+  outline: 3px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+.signin-email .field-error {
+  margin: 0;
+}
+.signin-code-input {
+  font-size: 1.4rem;
+  letter-spacing: 0.3em;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+}
+.signin-button-primary {
+  width: 100%;
+  font: inherit;
+  font-weight: 600;
+  cursor: pointer;
+  background: var(--text);
+  border-color: var(--text);
+  color: var(--surface);
+}
+.signin-button-primary:hover {
+  background: var(--text);
+  color: var(--surface);
+  opacity: 0.9;
+}
+.signin-divider {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  margin: var(--space-4) 0;
+  color: var(--muted);
+  font-size: var(--font-sm);
+}
+.signin-divider::before,
+.signin-divider::after {
+  content: "";
+  flex: 1;
+  border-top: 1px solid var(--border);
+}
+.signin-resend .link-button {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-decoration: underline;
+  cursor: pointer;
+}
+.signin-resend .link-button:focus-visible {
+  outline: 3px solid var(--focus-ring);
+  outline-offset: 2px;
 }
 .signin-note {
   text-wrap: balance;
@@ -3911,6 +4015,7 @@ a.wf-danger, button.wf-danger {
 }
 
 .suggest-required,
+.suggest-optional,
 .suggest-hint {
   color: var(--muted);
   font-size: var(--font-sm);
@@ -3999,6 +4104,26 @@ a.wf-danger, button.wf-danger {
   font-size: var(--font-sm);
 }
 
+/* The team's public response to one of your suggestions. */
+.suggest-reply {
+  margin: var(--space-2) 0 0;
+  padding-left: var(--space-3);
+  border-left: 3px solid var(--accent-soft);
+  font-size: var(--font-sm);
+  white-space: pre-line;
+  overflow-wrap: anywhere;
+}
+
+.suggest-reply-label {
+  display: block;
+  font-weight: 600;
+  white-space: normal;
+}
+
+.suggestion-link {
+  overflow-wrap: anywhere;
+}
+
 .suggest-status {
   flex: 0 0 auto;
   padding: 2px var(--space-3);
@@ -4042,6 +4167,101 @@ a.wf-danger, button.wf-danger {
 
 .suggestion-status-form button {
   align-self: flex-start;
+}
+
+/* One suggestion's admin page: what was sent and notes beside the review
+   controls on wide screens, stacked on phones. */
+.suggestion-review {
+  display: grid;
+  grid-template-columns: minmax(0, 2fr) minmax(0, 1fr);
+  gap: var(--space-6);
+  align-items: start;
+  margin-top: var(--space-5);
+}
+
+.suggestion-review h2 {
+  margin-top: var(--space-5);
+}
+
+.suggestion-review-side h2:first-child,
+.suggestion-review-main h2:first-child {
+  margin-top: 0;
+}
+
+.suggestion-facts th {
+  width: 12rem;
+  vertical-align: top;
+}
+
+.suggestion-details-full {
+  max-width: none;
+  color: var(--text);
+  font-size: inherit;
+}
+
+.suggestion-notes,
+.suggestion-history,
+.suggestion-matches {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.suggestion-notes li,
+.suggestion-history li,
+.suggestion-matches li {
+  padding: var(--space-3) 0;
+  border-bottom: 1px solid var(--border);
+}
+
+.suggestion-note-meta {
+  margin: 0;
+  color: var(--muted);
+  font-size: var(--font-sm);
+}
+
+.suggestion-note-body {
+  margin: var(--space-1) 0 0;
+  white-space: pre-line;
+}
+
+.suggestion-note-form,
+.suggestion-id-form {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  margin-bottom: var(--space-4);
+}
+
+.suggestion-note-form textarea {
+  padding: var(--space-2);
+  border: 1px solid var(--border-input);
+  border-radius: var(--radius-sm);
+}
+
+.suggestion-note-form button,
+.suggestion-id-form button {
+  align-self: flex-start;
+}
+
+.suggestion-id-form input {
+  max-width: 8rem;
+}
+
+.suggestion-matches .inline-form {
+  display: block;
+  margin-top: var(--space-1);
+}
+
+@media (max-width: 800px) {
+  .suggestion-review {
+    grid-template-columns: minmax(0, 1fr);
+    gap: var(--space-5);
+  }
+
+  .suggestion-facts th {
+    width: auto;
+  }
 }
 
 @media (max-width: 640px) {

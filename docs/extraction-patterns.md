@@ -109,7 +109,46 @@ Every stored event date and time is the event's **local wall clock**, and
 - **Detail selectors** (`app/extraction/detail_pages.py`): `detail_<field>`
   selectors read the card's `detail_link`, or the event's `canonical_url` when
   the record has no detail link (an RSS or JSON feed), within
-  `max_detail_fetches`.
+  `max_detail_fetches`. The configure page shows "Maximum detail-page fetches"
+  for any pattern whose configuration has a detail selector (feed onboarding
+  sets it to 0). A run whose configuration has `detail_<field>` selectors but a
+  budget of 0 reads no page and says so
+  (`detail_selectors_disabled:max_detail_fetches_0`).
+- **Online-only locations** (`is_online_only_location` in
+  `app/extraction/locations.py`): a venue or address that names only an online
+  platform or stream ("Online", "Zoom", "Livestream", "Via Live Webcast") is not
+  stored as a place. Normalization leaves it empty, never fills a home venue for
+  that event, and records `venue:online_location` in the history, which the
+  attendability filter reads as an online-only event (excluded like one whose
+  venue says "Online"). This includes a kind of session ("Virtual workshop",
+  "Online class") and an online venue followed by a note on how to join, when
+  every word of the note is joining wording and it names a link, email or
+  registration ("Virtual workshop - see reminder email for link", "Online (link
+  sent after you register)"). A value that also names a place ("Kirk Hall and
+  Online", "Online - Room 220", "Online - Kirk Hall, registration required") is
+  kept.
+- **Venues from event pages on a preview**: a preview stores, in its run's
+  `quality["detail_venues"]`, one row per event whose detail page it opened (at
+  most 50): the venue and address after normalization, whether a venue was saved, it was
+  online or nothing was found, whether meeting details were removed, and which
+  import filter (geographic, home town or attendability) would leave the event
+  out. Duplicates and updates to stored events are decided only by an import. The run page shows them as "Venues from event
+  pages". The page's raw location text is never stored.
+- **Meeting links and passcodes** (`without_meeting_details` in
+  `app/extraction/locations.py`): a Zoom, Teams, Google Meet or Webex link, a
+  written meeting ID or a passcode is never stored as a venue or address,
+  because it lets anyone join the meeting. Normalization takes them out and
+  records `venue:meeting_details_removed`. The physical part of a hybrid
+  location stays ("Rockefeller Library and zoom: https://...zoom.us/j/..."
+  becomes "Rockefeller Library") and the event stays listed. A location that was
+  only meeting details is left empty and treated like "Zoom": an online-only
+  event, kept as a valid extraction result but left out by the attendability
+  filter. Platform wording with no link ("Online via Zoom") is unchanged and
+  follows the existing rules. Events stored before this rule are cleaned by the
+  daily attendability sweep (`hide_unattendable_events`, which also runs a few
+  minutes after the scheduler starts): it removes the details from active
+  events' venues, addresses and admin corrections, and hides active events
+  whose venue was only a meeting link.
 - **Locations** (`app/extraction/locations.py`): reads a schema.org `location`
   of any shape. The `json_ld_event` pattern uses it when `location.name` finds
   nothing, and `livewhale_json` falls back to `location_title`, `location_name`,
@@ -209,6 +248,29 @@ An empty `events_root` (`""`) reads a response that is itself the record
 array (`[{...}, ...]`), which lets the same mapping serve other event APIs of
 that shape, such as library calendars that answer with a bare list. Pair it with
 a `request_recipe` when the API needs a date window in its query.
+
+**Token step.** Some Simpleview sites only answer the `find/` API when the
+request carries a short-lived public token that the site's own page first asks
+for from a small endpoint on the same site. A `request_recipe` can say so with
+`token_step: {"url": "<token URL on the endpoint's site>", "query_param":
+"token"}`. Each HTTP run then makes one GET to that URL through the same
+SSRF-safe fetch layer (same Referer as the listing request), reads at most 512
+bytes, accepts only one URL-safe token (8 to 256 of `A-Z a-z 0-9 _ -`, bare or
+as a JSON string) and puts it in that query parameter on every page of that run.
+Every hop of the token request, and of each listing request that carries the
+token, must share the endpoint's scheme, host and port; this is checked before
+each hop connects, so a cross-site redirect is refused, not followed. An error
+status, an oversized body or anything that isn't a token stops the run as
+blocked (`token_step:...`) before the listing is requested.
+
+The token is never stored. The configuration holds only the URL and the
+parameter name (that is all the admin page shows), the token is removed from
+every URL and header the run records, and while the run uses it the token is
+replaced with `[redacted]` in app log lines, logged tracebacks and Sentry events
+and breadcrumbs (`app/core/redaction.py`). The next run fetches a fresh one.
+Sources without a `token_step` behave exactly as before. A browser-executed
+source ignores the token step (the page fetches its own token).
+Nothing in the code names a site: the token URL is configuration.
 
 **`paged_json_events`.** First-party event APIs shaped like a Spring Data
 page: records in a top-level `content` array (or `items`/`results`/`records`/

@@ -30,7 +30,8 @@ To try the site as an ordinary signed-in person without any of that, set
 `TEST_LOGIN_ENABLED=true`: the sign-in page then has a "Sign in as the test user"
 button for a Registered User account (`TEST_USER_EMAIL`), created on first use.
 It is for development and staging; the app refuses to start with it on when
-`APP_ENV=production`.
+`APP_ENV=production`. On the live site the test account signs in with an email
+code instead; see `docs/test-user.md`.
 
 ### Browser tests
 
@@ -78,16 +79,52 @@ plain-text guide to the site, and each town has an iCalendar feed at
 
 **Accounts.** There are no passwords. People sign in at `/auth/login` with
 Google, Microsoft, Facebook, X or Yahoo (each switches on when its client ID and secret are
-set), and the first sign-in creates the account. A new account gets only the
+set), or with a 6-digit code emailed to them (on when `EMAIL_SIGN_IN_ENABLED` is
+true and an email backend is set up, see "Email" below), and the first sign-in
+creates the account. A new account gets only the
 **Registered User** role, which has no admin permissions. The address in
 `SUPERADMIN_EMAIL` becomes Super Administrator when it signs in through a provider
-that has verified it (Google). Signed-in users can save events
+that has verified it (Google) or with a code sent to it. Signed-in users can save events
 (`/account/saved`), follow towns, set alert preferences (`/account/alerts`), and
 delete their account from `/account`. Signing in lands on the homepage (admins
 land in `/admin`) unless the person was on their way to a particular page.
 Deleting an account really removes it, so the same email address can sign up
 again later and gets a fresh, empty account. Starting a sign-in is limited to 30 per
 address in 15 minutes.
+
+**Email code sign-in.** The person types their address and gets a code that
+works once, for 10 minutes. Asking again invalidates every earlier code, so only
+the newest works. Only an HMAC-SHA256 of each code is stored
+(`email_sign_in_codes`), keyed with `EMAIL_CODE_SECRET` (32+ characters, never in
+the database; email sign-in stays off without it). A correct code is claimed with
+one conditional database update, so two requests racing with the same code
+cannot both sign in. Limits: 5 codes per address per hour, 60 codes for the
+whole site per hour (`EMAIL_CODES_SITE_PER_HOUR`) and 400 per UTC day
+(`EMAIL_CODES_SITE_PER_DAY`, set it under the sender's daily quota), 5 wrong
+guesses per code.
+Per-IP limits (10 code requests per IP address per hour, 30 wrong codes per IP
+address per 15 minutes) exist but stay off (`EMAIL_CODE_IP_LIMITS_ENABLED=false`)
+until the app has one shared, verified way to find a visitor's real IP behind
+Render's proxy: today every request appears to come from the proxy, and
+`X-Forwarded-For` can be forged. They are fixed windows counted in the database (`sign_in_rate_counters`,
+keyed by a hash of the address, never the address itself), and each request takes
+its slot with one conditional update (`count < limit`), so they hold across
+workers, instances, restarts and simultaneous requests without Redis. The page looks the same, and the email is
+sent after the response, whether the address has an account, is disabled, has
+hit its hourly limit or (with `REGISTRATION_ENABLED=false`) is new. Every sign-in
+(any method), code request and code rejected goes in `sign_in_history`, which is
+deleted with the account and after `SIGN_IN_HISTORY_RETENTION_DAYS` (180). The
+scheduler deletes expired history, codes and counters every hour, so this holds
+even when nobody asks for a code.
+
+**Email.** `EMAIL_BACKEND=smtp` sends through any SMTP server, always over TLS.
+A free option is a Gmail account with 2-step verification and an
+[app password](https://myaccount.google.com/apppasswords): `SMTP_HOST=smtp.gmail.com`,
+`SMTP_PORT=587`, `SMTP_USERNAME` and `EMAIL_FROM` = the Gmail address,
+`SMTP_PASSWORD` = the app password (Gmail allows about 500 messages a day).
+`EMAIL_SIGN_IN_ENABLED` and `EMAIL_ENABLED` (alerts) switch the two uses on
+separately. `EMAIL_BACKEND=console` logs messages, codes included, for local
+development; it is refused for sign-in codes in production.
 
 The privacy policy and terms are at `/privacy` and `/terms`.
 
@@ -165,7 +202,7 @@ without any of it.
 | `REGISTRATION_ENABLED` | `true` | Whether a first sign-in creates a new account |
 | `SUPERADMIN_EMAIL` | unset | Google address that becomes Super Administrator on sign-in |
 | `TEST_LOGIN_ENABLED` | `false` | "Sign in as the test user" button for development/staging; refused with `APP_ENV=production` |
-| `TEST_USER_EMAIL` | `test-user@bulletin.invalid` | The test user's address |
+| `TEST_USER_EMAIL` | `test-user@bulletin.invalid` | The test account's address. On the live site, an email-code sign-in to it marks the account as the test account (`docs/test-user.md`). Must differ from `SUPERADMIN_EMAIL` |
 | `BROWSER_EXTRACTION_ENABLED` | `false` | Headless-browser fallback for sources that need it |
 | `BROWSER_MAX_CONCURRENT` | `1` | Headless browsers one process runs at once (a few hundred MB each) |
 | `ATTENDABILITY_FILTER_ENABLED` | `true` | Leave out non-events (see above) |
@@ -178,10 +215,19 @@ without any of it.
 | `GROQ_MAX_PROMPT_TOKENS` | `0` (off) | Estimated prompt size a labeling request is cut down to (`6500` suits an 8K tokens-per-minute limit) |
 | `GROQ_EVAL_CANDIDATE_MODEL` | `openai/gpt-oss-20b` | Model the AI labeling page's evaluation compares with `GROQ_MODEL` |
 | `GROQ_FALLBACK_MODEL` | unset (off) | Backup Groq model (its own free quota) used only while `GROQ_MODEL` is rate limited. It gives provisional categories to events `GROQ_MODEL` has never labeled, never hides an event or replaces a label or override, and every event it labels stays queued for `GROQ_MODEL` to verify |
+| `AI_LABEL_REUSE_MODE` | `off` | Category reuse for repeated events: `off`, `shadow` (records what reuse would do, changes no event, still sends every event to the model) or `on`. Only the category is reused, never keep/hide. See `../docs/ai-label-reuse.md` |
 | `GEMINI_API_KEY` | unset | AI categorization with Gemini, when no Groq key is set |
 | `GEMINI_FALLBACK_MODEL` | unset | Second Gemini model to try when the main one answers 503 "overloaded" |
 | `GEOCODING_ENABLED`, `GEOCODING_PROVIDER` | off | Fill in map coordinates from addresses |
-| `EMAIL_ENABLED`, `EMAIL_BACKEND` | off | Alert emails |
+| `EMAIL_ENABLED`, `EMAIL_BACKEND` | off, `noop` | Alert emails; backend `noop`, `console` or `smtp` |
+| `EMAIL_SIGN_IN_ENABLED` | `false` | Sign in with a code sent by email (needs a backend that sends and `EMAIL_CODE_SECRET`) |
+| `EMAIL_CODE_SECRET` | unset | Key the codes are hashed with, 32+ characters; keep it out of the database and backups |
+| `EMAIL_CODES_SITE_PER_HOUR` | `60` | Sign-in codes the whole site may send per hour |
+| `EMAIL_CODES_SITE_PER_DAY` | `400` | Sign-in codes the whole site may send per UTC day; keep it under the sender's daily quota (Gmail about 500) |
+| `EMAIL_CODE_IP_LIMITS_ENABLED` | `false` | Per-IP code limits; keep off until visitor IPs can be trusted behind the proxy |
+| `SIGN_IN_HISTORY_RETENTION_DAYS` | `180` | How long sign-in history rows are kept (the scheduler cleans up hourly) |
+| `EMAIL_FROM` | `alerts@example.com` | Sender address (with Gmail SMTP, the Gmail address) |
+| `SMTP_HOST`, `SMTP_PORT`, `SMTP_USERNAME`, `SMTP_PASSWORD` | unset, `587` | SMTP server for `EMAIL_BACKEND=smtp` |
 | `CONTACT_EMAIL` | unset | Shown on the privacy policy and terms |
 | `GOOGLE_/MICROSOFT_/FACEBOOK_/X_/YAHOO_CLIENT_ID` and `_SECRET` | unset | Sign-in providers; set at least one (Google for the admin) |
 | `OAUTH_REDIRECT_BASE_URL` | `PUBLIC_BASE_URL` | Base of the provider callback URLs, if different from the site's address |
