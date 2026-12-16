@@ -267,10 +267,11 @@ _AUDIENCE_TITLE = _rx(
     r"\balumni (association|chapter|club|reception|game watch|awards?))\b|"
     # "Art Hive for 50+": the "+" ends the title, so no word boundary follows.
     r"\b(50|55|60|62|65)\s*\+|"
-    # Extension programs for homeowners ("Pesticide Safety For Homeowners") and a
-    # school-age library party ("Last Day of School Party"; a college's "End of Semester"
-    # party stays).
-    r"\bfor homeowners\b|^\s*last day of school party\s*$"
+    # Extension programs for homeowners only ("Pesticide Safety For Homeowners"; one
+    # that also names renters, tenants or students stays) and a school-age library
+    # party ("Last Day of School Party"; a college's "End of Semester" party stays).
+    r"^(?!.*\b(renters?|tenants?|students?)\b).*\bfor homeowners\b|"
+    r"^\s*last day of school party\s*$"
 )
 
 # "All-Ages Day at the Southwest Teen Space", "Board Games for All Ages": the
@@ -285,6 +286,11 @@ _CHILDREN_ROOM_VENUE = _rx(
 
 # A title that invites grown-ups keeps an event in a children's room listed:
 # "Adult Coloring Night", "Board Games for All Ages" (see _open_to_all_ages).
+# Programs in a children's room that teens and adults go to as well (ahna,
+# 2026-12-16): "Anime Jeopardy!", "Pokémon Scavenger Hunt", "Decorate and Gift a Mug".
+_CHILDREN_ROOM_GENERAL_TITLE = _rx(
+    r"\banime\b|\bpok[eé]mon\b|\bjeopardy\b|\bscavenger hunt\b|\bgift a mug\b"
+)
 _ADULT_TITLE = _rx(r"\b(adults?|grown[- ]?ups?|18\s*\+|21\s*\+)")
 
 _ALL_AGES_TITLE = _rx(r"\ball[- ]ages\b")
@@ -475,7 +481,11 @@ _DEADLINE_TITLE = _rx(
     # OFA Dance Community Courses", "Involvement Fair [Tuesday Sign-Ups]", "Apply
     # to West House", "Rotaract Club Membership Application", "Thanksgiving To
     # Go Order Pick Up".
-    r"\bopen call to artists\b|^\s*call to artists\b|"
+    r"\bopen call to artists\b|"
+    # "Call to Artists: Afrofuturism Week Exhibition" asks for submissions; the show
+    # itself ("Call to Artists Exhibition: Opening Reception") stays.
+    r"^\s*call to artists\b(?!.*\b(opening|reception|showcase|on view|gallery night|"
+    r"artists? talk|closing)\b)|"
     # "Call for Participants: Humanities Data Visualization", "... Order by Tuesday.",
     # "All Aboard the Polar Express! - PROGRAM FULL", "Herbal Tea Blends (RSVP Full)".
     r"^\s*call for participants\b|\border by (mon|tues|wednes|thurs|fri|satur|sun)day\b|"
@@ -803,6 +813,7 @@ def not_attendable_reason(
             and _CHILDREN_ROOM_VENUE.search(venue)
             and not _open_to_all_ages(title)
             and not _ADULT_TITLE.search(title)
+            and not _CHILDREN_ROOM_GENERAL_TITLE.search(title)
         )
     ):
         return AUDIENCE

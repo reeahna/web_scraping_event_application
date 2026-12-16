@@ -1212,6 +1212,14 @@ def test_dec16_titles_are_left_out(title, reason):
         "The ConstelLate Show: Holiday Special",
         "Calling All Artists: Open Studio Night",
         "Call to Action Rally",
+        # Review of #180: homeowner workshops that also name renters or students, and
+        # the exhibitions a call to artists leads to.
+        "Housing Rights for Homeowners and Renters",
+        "Financial Aid for Homeowners and Students",
+        "Tenant and Renter Workshop: Tips for Homeowners and Tenants",
+        "Call to Artists Exhibition: Opening Reception",
+        "Call to Artists Showcase",
+        "Call to Artists: Afrofuturism Week Exhibition on View",
     ],
 )
 def test_dec16_lookalikes_are_kept(title):
@@ -1240,3 +1248,14 @@ def test_dec16_online_venues_are_left_out(venue):
 )
 def test_dec16_online_lookalike_venues_are_kept(venue):
     assert not_attendable_reason(title="Mindful Mondays", venue=venue) is None
+
+
+@pytest.mark.parametrize(
+    "title", ["Anime Jeopardy!", "Pokémon Scavenger Hunt", "Decorate and Gift a Mug"]
+)
+def test_teen_and_general_programs_in_a_childrens_room_are_kept(title):
+    assert not_attendable_reason(title=title, venue="Children's Program Room") is None
+
+
+def test_other_childrens_room_programs_are_still_for_kids():
+    assert not_attendable_reason(title="Music & Fun!", venue="Children's Program Room") == AUDIENCE
