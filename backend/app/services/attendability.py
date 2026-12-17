@@ -157,7 +157,7 @@ _PROFESSIONAL_TITLE = _rx(
     r"keiretsu forum|nonprofit management institute|aba models|"
     # A corporate communication course ("Crucial Conversations Workshop") and a
     # professional society's chapter meeting ("SME Professional Chapter 275 Kickoff").
-    r"crucial conversations|professional chapter \d+|"
+    r"crucial conversations\W*\s*(workshop|training|course)|professional chapter \d+|"
     r"access mba)\b"
 )
 
@@ -231,7 +231,10 @@ _AUDIENCE_TITLE = _rx(
     r"\bshaker eggs?\b|^\s*senior community day\s*$|"
     # "Girl Scouts of Central Indiana Meeting - New Members Welcome", "Book Chat:
     # Youth Edition".
-    r"\b(girl|boy) scouts of [\w ]+ meeting\b|\b(kids?|youth) edition\s*$|"
+    r"\b(girl|boy) scouts of [\w ]+ meeting\b|\byouth edition\s*$|"
+    # A library story time for children: "Story Surprise! - Kid Edition". Other
+    # "Kids Edition" events (a family festival) stay.
+    r"^(?=.*\b(story|stories|storytime|book)\b).*\bkids? edition\s*$|"
     # "Dance Party for Littles".
     r"\bfor littles\b|"
     # "Mini Class with the Little Gym" (a children's gym franchise).

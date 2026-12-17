@@ -1232,6 +1232,7 @@ def test_dec16_lookalikes_are_kept(title):
         ("Dance Party for Littles", AUDIENCE),
         ("Story Surprise! - Kid Edition", AUDIENCE),
         ("Story Time: Kids Edition", AUDIENCE),
+        ("Crucial Conversations Training", PROFESSIONAL),
         ("Crucial Conversations\u00ae Workshop", PROFESSIONAL),
         ("SME Professional Chapter 275 Kickoff", PROFESSIONAL),
         ("Dottie Stop: Hy-Vee", INTERNAL),
@@ -1256,6 +1257,10 @@ def test_dec17_titles_are_left_out(title, reason):
         "Directors Edition Screening",
         "Dottie's Diner Open Mic",
         "Difficult Conversations About Climate: Student Panel",
+        # Review of #183: other events with these words stay.
+        "Crucial Conversations: Community Town Hall",
+        "Family Festival: Kid Edition",
+        "Trivia Night: Kid Edition",
     ],
 )
 def test_dec17_lookalikes_are_kept(title):
