@@ -59,7 +59,12 @@ Open the live site in Safari, not in an app's built-in browser.
 
 ### Admin on the phone (reads only)
 
+Sign in with an administrator account first: /admin is only open to
+administrators and an ordinary account cannot open it. Signing in is the
+only step here that touches an account; everything after it only reads pages.
+
 - [ ] Open /admin. The Menu button shows the admin sections; each section opens on tap, and only one is open at a time.
+- [ ] With the Menu open, scroll down: every link down to Log out can be reached, including with the phone turned sideways.
 - [ ] Websites and Events lists: you can reach every column (the table scrolls inside its own box) and the action buttons are tappable.
 - [ ] Do not press any action button during this pass.
 
@@ -79,6 +84,8 @@ Open the live site in Safari, not in an app's built-in browser.
 - [ ] My Account menu: opens on click, closes on Escape and on a click elsewhere.
 
 ### Admin (reads only)
+
+Sign in with an administrator account first, as on the iPhone.
 
 - [ ] Hover each admin menu: it opens, and moving to another menu closes the first.
 - [ ] Click a menu, then press Escape: it closes.
