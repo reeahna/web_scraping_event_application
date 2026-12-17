@@ -155,6 +155,9 @@ _PROFESSIONAL_TITLE = _rx(
     # Institute - ...") and behavior analysts' training ("Focused and
     # Comprehensive ABA Models").
     r"keiretsu forum|nonprofit management institute|aba models|"
+    # A corporate communication course ("Crucial Conversations Workshop") and a
+    # professional society's chapter meeting ("SME Professional Chapter 275 Kickoff").
+    r"crucial conversations\W*\s*(workshop|training|course)|professional chapter \d+|"
     r"access mba)\b"
 )
 
@@ -229,6 +232,11 @@ _AUDIENCE_TITLE = _rx(
     # "Girl Scouts of Central Indiana Meeting - New Members Welcome", "Book Chat:
     # Youth Edition".
     r"\b(girl|boy) scouts of [\w ]+ meeting\b|\byouth edition\s*$|"
+    # A library story time for children: "Story Surprise! - Kid Edition". Other
+    # "Kids Edition" events (a family festival) stay.
+    r"^(?=.*\b(story|stories|storytime|book)\b).*\bkids? edition\s*$|"
+    # "Dance Party for Littles".
+    r"\bfor littles\b|"
     # "Mini Class with the Little Gym" (a children's gym franchise).
     r"\bthe little gym\b|"
     # "Baby Builders, December 22" (a library's block play for babies).
@@ -314,6 +322,8 @@ _SERVICE_TITLE = _rx(
     r"\bdrop[- ]in (career|advising|tutoring|coaching|hours?|help|consultations?|writing)\b|"
     # A building's open hours: "Building Hours - RSF".
     r"^\s*building hours\b|"
+    # A library bookmobile's stop: "Dottie Stop: Hy-Vee".
+    r"^\s*dottie stop\b|"
     r"\b(career coaching|study tables?|tutoring hours|writing (center|tutor)|advising hours)\b|"
     # "Drop-in Academic Coaching", "Study Abroad Walk-In Hours", "Adult Tutoring",
     # "Veteran Services Drop In".
@@ -482,6 +492,8 @@ _DEADLINE_TITLE = _rx(
     # to West House", "Rotaract Club Membership Application", "Thanksgiving To
     # Go Order Pick Up".
     r"\bopen call to artists\b|"
+    # A church calendar's fasting period: "Nativity Fast Ends".
+    r"\bfast (ends|begins)\s*$|"
     # "Call to Artists: Afrofuturism Week Exhibition" asks for submissions; the show
     # itself ("Call to Artists Exhibition: Opening Reception") stays.
     r"^\s*call to artists\b(?!.*\b(opening|reception|showcase|on view|gallery night|"
