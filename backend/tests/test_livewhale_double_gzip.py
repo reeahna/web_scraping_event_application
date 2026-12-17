@@ -291,7 +291,7 @@ def test_unreadable_json_reason_says_where_it_broke_without_content(body, kind):
         response, 3, stated_here=None, stated_before=3, json_feed=True
     )
     assert reason.startswith(kind)
-    assert reason.endswith(f":{len(body.encode())}_bytes")
+    assert f":{len(body.encode())}_bytes:encoding_none" in reason
     assert "Cut" not in reason and "Warning" not in reason
 
 
@@ -306,3 +306,26 @@ def test_invalid_utf8_inside_a_string_is_not_an_unreadable_body():
     # Decoded with replacement characters, so it parses: the page is reported
     # as empty within the stated count, not as broken JSON.
     assert reason == "no_records_of_3_pages"
+
+
+@pytest.mark.parametrize(
+    ("body", "headers", "expected"),
+    [
+        (__import__("zlib").compress(b'{"data": []}'), {}, "invalid_json_prefix_zlib"),
+        (b"\x28\xb5\x2f\xfd" + b"\x00" * 20, {}, "invalid_json_prefix_zstd"),
+        (b"<html>oops</html>", {}, "invalid_json_prefix_html"),
+        (b"\x8b\x05\x80\x00\xff" * 4, {"Content-Encoding": "br"}, "invalid_json_prefix_binary"),
+        (b"Warning: notice\n{}", {}, "invalid_json_prefix_text"),
+    ],
+)
+def test_prefix_reason_names_how_the_body_starts_and_its_encoding(body, headers, expected):
+    from app.services.extraction_runs import _unread_page_reason
+
+    response = make_response(body, final_url=FEED, content_type="application/json",
+                             headers=headers)
+    reason = _unread_page_reason(
+        response, 4, stated_here=None, stated_before=28, json_feed=True
+    )
+    assert reason.startswith(f"{expected}:{len(body)}_bytes:encoding_")
+    assert reason.endswith("encoding_br" if headers else "encoding_none")
+    assert "oops" not in reason and "Warning" not in reason
