@@ -1226,6 +1226,42 @@ def test_dec16_lookalikes_are_kept(title):
     assert not_attendable_reason(title=title) is None
 
 
+@pytest.mark.parametrize(
+    ("title", "reason"),
+    [
+        ("Dance Party for Littles", AUDIENCE),
+        ("Story Surprise! - Kid Edition", AUDIENCE),
+        ("Story Time: Kids Edition", AUDIENCE),
+        ("Crucial Conversations\u00ae Workshop", PROFESSIONAL),
+        ("SME Professional Chapter 275 Kickoff", PROFESSIONAL),
+        ("Dottie Stop: Hy-Vee", INTERNAL),
+        ("Nativity Fast Ends", DEADLINE),
+        ("Lenten Fast Begins", DEADLINE),
+    ],
+)
+def test_dec17_titles_are_left_out(title, reason):
+    assert not_attendable_reason(title=title) == reason
+
+
+@pytest.mark.parametrize(
+    "title",
+    [
+        "Alpha Kappa Psi Professional Chapter Meeting",
+        "Pancake Breakfast Ends Finals Week",
+        "Free Breakfast",
+        "Breaking the Fast: Iftar Dinner",
+        "Fast Food Trivia Night",
+        "Little Shop of Horrors",
+        "Littles and Bigs Reveal Night",
+        "Directors Edition Screening",
+        "Dottie's Diner Open Mic",
+        "Difficult Conversations About Climate: Student Panel",
+    ],
+)
+def test_dec17_lookalikes_are_kept(title):
+    assert not_attendable_reason(title=title) is None
+
+
 def test_a_post_the_calendar_says_is_not_an_event_is_left_out():
     assert not_attendable_reason(
         title="WHAT IS THOMISTIC INSTITUTE", venue="INFORMATIONAL POST (NOT AN EVENT)"
