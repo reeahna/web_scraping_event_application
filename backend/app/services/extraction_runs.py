@@ -682,6 +682,51 @@ def _is_json(response: FetchResponse | None) -> bool:
     return response is not None and "json" in (response.content_type or "").lower()
 
 
+def _body_start_kind(body: bytes) -> str:
+    """What a body that does not start as JSON starts with, by its leading
+    bytes only (never quoted): a compressed format's signature, an HTML page,
+    a byte order mark, or other text or binary data."""
+    head = body.lstrip(b" \t\r\n")[:4]
+    if not head:
+        return "empty"
+    if head[:2] == b"\x1f\x8b":
+        return "gzip"
+    if head == b"\x28\xb5\x2f\xfd":
+        return "zstd"
+    # zlib: deflate method (CM 8), window size CINFO at most 7, and the
+    # header checksum (FCHECK) valid.
+    if (
+        len(head) >= 2
+        and head[0] & 0x0F == 8
+        and head[0] >> 4 <= 7
+        and (head[0] * 256 + head[1]) % 31 == 0
+    ):
+        return "zlib"
+    if head[:3] == b"\xef\xbb\xbf":
+        return "bom"
+    if head[:1] == b"<":
+        return "html"
+    if head and all(32 <= b < 127 for b in head):
+        return "text"
+    return "binary"
+
+
+_KNOWN_CODINGS = frozenset({"gzip", "x-gzip", "deflate", "br", "zstd", "compress", "identity"})
+
+
+def _encoding_label(headers: dict[str, str]) -> str:
+    """The response's Content-Encoding as a label built only from known
+    coding names: "none" when absent, each coding in order joined by "-"
+    (e.g. "gzip-br"), and "unknown" for any other value, so no header text
+    from the source is ever recorded."""
+    value = next((v for k, v in (headers or {}).items() if k.lower() == "content-encoding"), "")
+    tokens = [t.strip().lower() for t in value.split(",") if t.strip()]
+    if not tokens:
+        return "none"
+    labels = [t if t in _KNOWN_CODINGS else "unknown" for t in tokens[:4]]
+    return "-".join(labels)
+
+
 def _invalid_json_kind(text: str, exc: ValueError) -> str:
     """Where a body stopped being JSON, without quoting it: the body ends
     before the document does (apparent truncation; parsing alone cannot say
@@ -736,9 +781,13 @@ def _unread_page_reason(
     try:
         json.loads(text)
     except ValueError as exc:
+        encoding = _encoding_label(response.headers)
         if body.startswith(b"\x1f\x8b"):
-            return "still_gzip"
-        return f"{_invalid_json_kind(text, exc)}:{len(body)}_bytes"
+            return f"still_gzip:{len(body)}_bytes:encoding_{encoding}"
+        kind = _invalid_json_kind(text, exc)
+        if kind == "invalid_json_prefix":
+            kind = f"{kind}_{_body_start_kind(body)}"
+        return f"{kind}:{len(body)}_bytes:encoding_{encoding}"
     expected = stated_here if stated_here is not None else stated_before
     if expected is not None and expected >= page_number:
         return f"no_records_of_{expected}_pages"
