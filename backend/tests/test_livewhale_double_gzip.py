@@ -329,3 +329,41 @@ def test_prefix_reason_names_how_the_body_starts_and_its_encoding(body, headers,
     assert reason.startswith(f"{expected}:{len(body)}_bytes:encoding_")
     assert reason.endswith("encoding_br" if headers else "encoding_none")
     assert "oops" not in reason and "Warning" not in reason
+
+
+@pytest.mark.parametrize(
+    ("header", "label"),
+    [
+        (None, "none"),
+        ("gzip", "gzip"),
+        ("gzip, br", "gzip-br"),
+        ("X-GZIP", "x-gzip"),
+        ("secret-token-abc", "unknown"),
+        ("gzip, caf\u00e9", "gzip-unknown"),
+    ],
+)
+def test_encoding_label_uses_only_known_coding_names(header, label):
+    from app.services.extraction_runs import _encoding_label
+
+    assert _encoding_label({"Content-Encoding": header} if header else {}) == label
+
+
+def test_body_start_kind_checks_the_zlib_window_and_empty_bodies():
+    from app.services.extraction_runs import _body_start_kind
+
+    # CM 8 with a valid checksum but CINFO 8 (> 7) is not a zlib header.
+    assert (0x88 * 256 + 0x1C) % 31 == 0
+    assert _body_start_kind(b"\x88\x1c rest") != "zlib"
+    assert _body_start_kind(__import__("zlib").compress(b"{}")) == "zlib"
+    assert _body_start_kind(b"") == "empty"
+    assert _body_start_kind(b"  \n") == "empty"
+
+
+def test_still_gzip_reason_keeps_the_encoding_label():
+    from app.services.extraction_runs import _unread_page_reason
+
+    body = gzip.compress(b'{"data": []}')
+    response = make_response(body, final_url=FEED, content_type="application/json",
+                             headers={"Content-Encoding": "gzip"})
+    reason = _unread_page_reason(response, 2, stated_here=None, stated_before=3, json_feed=True)
+    assert reason == f"still_gzip:{len(body)}_bytes:encoding_gzip"
