@@ -1,0 +1,306 @@
+"""Event retention (60 days after the actual end) and provenance pruning."""
+
+import json
+from datetime import UTC, date, datetime, time, timedelta
+
+import pytest
+
+from app.models.ai_label_reuse import AiLabelReuse
+from app.models.audit_log import AuditLog
+from app.models.event import Event
+from app.models.event_provenance import EventProvenance
+from app.models.scheduler import SchedulerLeader
+from app.models.suggestion import Suggestion
+from app.models.user_engagement import AlertDelivery, SavedEvent
+from app.services import retention
+from app.services.retention import (
+    ELIGIBLE,
+    EXPIRED,
+    NO_RELIABLE_END,
+    RECENT,
+    UPCOMING,
+    EventDates,
+    PlanError,
+    effective_end,
+    execute_events,
+    execute_provenance,
+    load_approved_plan,
+    plan_event_retention,
+    read_plan_ids,
+    repeated_provenance_ids,
+    retention_class,
+    write_plan,
+)
+
+NOW = datetime(2027, 2, 19, 15, 0, tzinfo=UTC)
+TODAY = NOW.date()
+
+
+def _dates(start, end=None, start_time=None, tz="America/New_York"):
+    return EventDates(1, start, end, start_time, False, tz, None)
+
+
+# --- the policy's dates --------------------------------------------------------
+
+
+def test_exhibition_counts_from_its_last_day_not_its_first():
+    exhibit = _dates(date(2026, 10, 1), date(2026, 12, 20))
+    on_feb_18 = datetime(2027, 2, 18, 15, 0, tzinfo=UTC)
+    assert retention_class(exhibit, on_feb_18) == ELIGIBLE  # 60 days ended: kept
+    assert retention_class(exhibit, NOW) == EXPIRED  # Feb 19: deletable
+    assert retention_class(exhibit, datetime(2026, 12, 20, 15, tzinfo=UTC)) == UPCOMING
+
+
+def test_multi_day_festival_is_protected_until_its_final_day_ends():
+    festival = _dates(date(2026, 12, 1), date(2027, 2, 19))
+    assert retention_class(festival, NOW) == UPCOMING
+    assert retention_class(festival, NOW + timedelta(days=1)) == RECENT
+
+
+def test_days_are_counted_in_the_event_own_timezone():
+    # 03:00 UTC on Feb 19 is still Feb 18 in New York: 60 days, not 61.
+    early = datetime(2027, 2, 19, 3, 0, tzinfo=UTC)
+    exhibit = _dates(date(2026, 10, 1), date(2026, 12, 20))
+    assert retention_class(exhibit, early) == ELIGIBLE
+    utc_exhibit = _dates(date(2026, 10, 1), date(2026, 12, 20), tz="UTC")
+    assert retention_class(utc_exhibit, early) == EXPIRED
+
+
+@pytest.mark.parametrize(
+    ("start", "end", "start_time", "expected"),
+    [
+        (date(2026, 9, 1), None, None, None),  # no end, no time: not reliable
+        (date(2026, 9, 1), date(2026, 8, 1), None, None),  # end before start
+        (date(2026, 9, 1), None, time(19, 0), date(2026, 9, 1)),  # timed one-day
+        (None, None, None, None),
+    ],
+)
+def test_effective_end(start, end, start_time, expected):
+    assert effective_end(start, end, start_time) == expected
+
+
+def test_all_day_listing_without_an_end_date_is_never_assumed_finished():
+    row = EventDates(1, date(2026, 9, 1), None, None, True, "UTC", None)
+    assert retention_class(row, NOW) == NO_RELIABLE_END
+
+
+def test_thirty_to_sixty_days_is_eligible_but_not_deleted(db_session, make_city, make_event):
+    city = make_city()
+    make_event(city, start_date=TODAY - timedelta(days=45), start_time=time(10))
+    plan = plan_event_retention(db_session, now=NOW)
+    assert plan.classes[ELIGIBLE] == 1
+    assert plan.deletable_ids == []
+
+
+# --- protections ----------------------------------------------------------------
+
+
+def _old(make_event, city, **values):
+    values.setdefault("start_date", TODAY - timedelta(days=90))
+    values.setdefault("start_time", time(18))
+    values.setdefault("canonical_url", f"https://example.com/{len(values)}-{id(values)}")
+    return make_event(city, **values)
+
+
+def test_each_protection_keeps_an_expired_event(db_session, make_city, make_event, make_user,
+                                                make_category):
+    city = make_city()
+    user = make_user(email="saver@example.com")
+    category = make_category()
+    plain = _old(make_event, city)
+    saved = _old(make_event, city)
+    db_session.add(SavedEvent(user_id=user.id, event_id=saved.id))
+    override = _old(make_event, city, category_override_id=category.id)
+    corrected = _old(make_event, city, corrected_venue="Main Hall")
+    manual = _old(make_event, city, origin="manual")
+    review = _old(make_event, city, review_status="needs_review")
+    possible = _old(make_event, city, duplicate_status="possible_duplicate")
+    preferred = _old(make_event, city)
+    _old(make_event, city, duplicate_status="confirmed_duplicate",
+         duplicate_preferred_event_id=preferred.id)
+    reported = _old(make_event, city)
+    db_session.add(
+        Suggestion(kind="bug", title="t", status="new", page_url=f"/events/{reported.id}?x=1")
+    )
+    closed_report = _old(make_event, city)
+    db_session.add(
+        Suggestion(kind="bug", title="t", status="done", page_url=f"/events/{closed_report.id}")
+    )
+    audited = _old(make_event, city)
+    db_session.add(AuditLog(action="event.hide", entity_type="event", entity_id=audited.id))
+    reused = _old(make_event, city)
+    db_session.add(AiLabelReuse(
+        mode="shadow", kind="category", event_id=reused.id, city_id=city.id, website_id=0,
+        content_digest="d", input_hash="h", category_id=category.id, support_count=2,
+    ))
+    listed = _old(make_event, city, scraped_at=NOW - timedelta(days=3))
+    parent = _old(make_event, city, is_recurrence_parent=True)
+    past_occurrence = _old(make_event, city, recurrence_parent_id="series-1")
+    _old(make_event, city, recurrence_parent_id="series-1",
+         start_date=TODAY + timedelta(days=7))
+    finished_series = _old(make_event, city, recurrence_parent_id="series-2")
+    db_session.add(Suggestion(kind="bug", title="t", status="new", page_url=None))
+    db_session.commit()
+
+    plan = plan_event_retention(db_session, now=NOW)
+
+    assert set(plan.deletable_ids) == {plain.id, closed_report.id, finished_series.id}
+    kept = {saved, override, corrected, manual, review, possible, preferred, reported,
+            audited, reused, listed, parent, past_occurrence}
+    assert not {e.id for e in kept} & set(plan.deletable_ids)
+    assert plan.protected["series_still_active"] == 1
+    assert plan.protected["open_suggestion_or_bug_report"] == 1
+
+
+def test_a_null_in_any_protection_list_never_empties_the_result(db_session, make_city,
+                                                                 make_event):
+    # The Dec 18 read-only count printed 0 deletable because one NULL inside
+    # NOT (a OR b ...) dropped every row. Sets of ids cannot do that.
+    city = make_city()
+    old = _old(make_event, city)
+    db_session.add(AuditLog(action="x", entity_type="event", entity_id=None))
+    db_session.add(Suggestion(kind="bug", title="t", status="new", page_url=None))
+    db_session.commit()
+    assert plan_event_retention(db_session, now=NOW).deletable_ids == [old.id]
+
+
+# --- provenance pruning -------------------------------------------------------------
+
+
+def _prov(db, event, website_id, run_id, record="a", history=("x",), paths=None):
+    row = EventProvenance(
+        event_id=event.id,
+        extraction_run_id=None,
+        website_id=website_id,
+        source_page="https://example.com/feed",
+        extraction_pattern="json_ld_event",
+        pattern_version="1",
+        raw_record_hash=record,
+        source_response_hash=f"page-{run_id}",  # changes every run; not content
+        field_source_paths=paths or {"title": "$.name", "start": "$.startDate"},
+        transformation_history=list(history),
+    )
+    db.add(row)
+    db.commit()
+    return row
+
+
+def test_pruning_keeps_first_every_change_and_latest(db_session, make_city, make_event,
+                                                       make_website):
+    city = make_city()
+    site = make_website(city)
+    event = make_event(city, website=site, start_date=TODAY)
+    rows = [
+        _prov(db_session, event, site.id, 1, "a"),  # first: kept
+        _prov(db_session, event, site.id, 2, "a"),  # repeat
+        _prov(db_session, event, site.id, 3, "a"),  # repeat
+        _prov(db_session, event, site.id, 4, "b"),  # change: kept
+        _prov(db_session, event, site.id, 5, "a"),  # change back: kept
+        _prov(db_session, event, site.id, 6, "a", paths={"title": "$.title"}),  # lineage change
+        _prov(db_session, event, site.id, 7, "a", paths={"title": "$.title"}),  # latest: kept
+    ]
+    recheck = [
+        _prov(db_session, event, site.id, 8, "r", history=("recheck:confirmed",)),
+        _prov(db_session, event, site.id, 9, "r", history=("recheck:confirmed",)),
+    ]
+    assert list(repeated_provenance_ids(db_session)) == [rows[1].id, rows[2].id]
+
+    report = execute_provenance(db_session, [rows[1].id, rows[2].id, rows[3].id,
+                                             rows[6].id, recheck[1].id])
+
+    remaining = {r.id for r in db_session.query(EventProvenance)}
+    assert remaining == {rows[0].id, rows[3].id, rows[4].id, rows[5].id, rows[6].id,
+                         recheck[0].id, recheck[1].id}
+    assert report.provenance_deleted == 2
+    assert report.provenance_skipped == 3  # a change, the latest rows are refused
+
+
+def test_pruning_skips_events_that_are_deleted_whole(db_session, make_city, make_event,
+                                                      make_website):
+    city = make_city()
+    site = make_website(city)
+    event = make_event(city, website=site, start_date=TODAY)
+    for run in range(3):
+        _prov(db_session, event, site.id, run)
+    assert list(repeated_provenance_ids(db_session, exclude_event_ids={event.id})) == []
+
+
+# --- plans and execution ---------------------------------------------------------------
+
+
+@pytest.fixture
+def frozen_now(monkeypatch):
+    real = datetime
+
+    class Frozen(real):
+        @classmethod
+        def now(cls, tz=None):
+            return NOW if tz else NOW.replace(tzinfo=None)
+
+    monkeypatch.setattr(retention, "datetime", Frozen)
+
+
+def test_plan_files_and_approved_execution(tmp_path, db_session, make_city, make_event,
+                                           make_website, make_user, frozen_now):
+    city = make_city()
+    site = make_website(city)
+    user = make_user(email="alerts@example.com")
+    doomed = _old(make_event, city, website=site)
+    kept = _old(make_event, city, website=site, duplicate_status="possible_duplicate")
+    for run in range(3):
+        _prov(db_session, doomed, site.id, run)
+        _prov(db_session, kept, site.id, run)
+    db_session.add(AlertDelivery(user_id=user.id, alert_key="a1", channel="email",
+                                 event_id=doomed.id, title="t", body="b"))
+    db_session.commit()
+
+    summary = write_plan(db_session, tmp_path, now=NOW)
+    assert summary["events"]["count"] == 1
+    assert summary["events"]["their_provenance_rows"] == 3
+    assert summary["provenance"]["count"] == 1  # kept's middle repeat
+    assert json.loads((tmp_path / "summary.json").read_text())["ended_over_60_days"] == 2
+
+    with pytest.raises(PlanError):
+        load_approved_plan(tmp_path, "0" * 64)
+    approved = load_approved_plan(tmp_path, summary["plan_sha256"])
+
+    doomed_id, kept_id = doomed.id, kept.id
+    report = execute_events(db_session, read_plan_ids(tmp_path, approved, "events"), now=NOW)
+    assert (report.events_deleted, report.event_provenance_deleted,
+            report.alert_deliveries_detached) == (1, 3, 1)
+    db_session.expire_all()
+    assert db_session.get(Event, doomed_id) is None
+    delivery = db_session.query(AlertDelivery).one()
+    assert delivery.event_id is None  # alert history kept, detached
+
+    report = execute_provenance(db_session, read_plan_ids(tmp_path, approved, "provenance"))
+    assert report.provenance_deleted == 1
+    assert db_session.query(EventProvenance).filter_by(event_id=kept_id).count() == 2
+
+
+def test_a_changed_list_is_refused(tmp_path, db_session, make_city, make_event, frozen_now):
+    _old(make_event, make_city())
+    summary = write_plan(db_session, tmp_path, now=NOW, include_provenance=False)
+    (tmp_path / "events.txt").write_text("1\n2\n3\n")
+    with pytest.raises(PlanError):
+        load_approved_plan(tmp_path, summary["plan_sha256"])
+
+
+def test_execution_rechecks_each_batch(db_session, make_city, make_event, make_user):
+    city = make_city()
+    user = make_user(email="late-saver@example.com")
+    event = _old(make_event, city)
+    # Saved after the plan was approved: the batch re-check keeps it.
+    db_session.add(SavedEvent(user_id=user.id, event_id=event.id))
+    db_session.commit()
+    report = execute_events(db_session, [event.id], now=NOW)
+    assert report.events_deleted == 0 and report.events_skipped_now_protected == 1
+    assert db_session.get(Event, event.id) is not None
+
+
+def test_scheduler_must_be_idle(db_session):
+    assert retention.scheduler_is_idle(db_session, now=NOW)
+    db_session.add(SchedulerLeader(id=1, holder="h", heartbeat_at=NOW - timedelta(minutes=1)))
+    db_session.commit()
+    assert not retention.scheduler_is_idle(db_session, now=NOW)
+    assert retention.scheduler_is_idle(db_session, now=NOW + timedelta(minutes=10))

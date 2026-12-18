@@ -156,9 +156,9 @@ async def test_second_run_updates_event_and_preserves_admin_override(
     db_session.refresh(event)
     assert event.category_override_id == override_category.id  # preserved
     assert event.review_status == "reviewed"  # preserved
-    assert (
-        db_session.query(EventProvenance).filter_by(event_id=event.id).count() == 2
-    )  # append-only
+    # The same record again adds no history row (write only on change); the
+    # first row stays, and scraped_at records the second sighting.
+    assert db_session.query(EventProvenance).filter_by(event_id=event.id).count() == 1
 
 
 @pytest.mark.asyncio
@@ -229,3 +229,32 @@ async def test_repeated_failures_auto_transition_active_website_to_failing(
 
     db_session.refresh(website)
     assert website.onboarding_status == "failing"
+
+
+@pytest.mark.asyncio
+async def test_history_row_written_only_when_the_record_changes(
+    db_session, website_with_listing, make_user
+):
+    website = website_with_listing
+    admin = make_user(email="approver-history@example.com")
+    website.configuration = JSONLD_CONFIG.model_dump(mode="json")
+    db_session.commit()
+    await _approve_with_current_preview(db_session, website, approved_by_user_id=admin.id)
+
+    for _ in range(3):  # a daily import of an unchanged listing, and a retry
+        with patched_http_fetch(_html_handler("jsonld_single_event.html")):
+            result = await run_extraction(db_session, website, triggered_by_user_id=admin.id)
+        assert result.status == "success"
+    event = db_session.query(Event).one()
+    rows = db_session.query(EventProvenance).filter_by(event_id=event.id).all()
+    assert len(rows) == 1
+
+    # The source changes the record: a new row, linked to that run.
+    with patched_http_fetch(_html_handler("jsonld_multiple_events.html")):
+        result = await run_extraction(db_session, website, triggered_by_user_id=admin.id)
+    changed = (
+        db_session.query(EventProvenance)
+        .filter_by(extraction_run_id=result.run_id)
+        .all()
+    )
+    assert changed, "a changed or new record gets a provenance row"

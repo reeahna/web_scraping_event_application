@@ -100,7 +100,7 @@ from app.repositories.event import (
     update_event,
 )
 from app.repositories.event_page_checks import recent_no_venue_urls, record_no_venue_pages
-from app.repositories.event_provenance import create_event_provenance
+from app.repositories.event_provenance import record_import_provenance
 from app.repositories.extraction_run import create_extraction_run
 from app.repositories.unsupported_site_report import (
     create_unsupported_site_report,
@@ -1733,7 +1733,12 @@ async def run_extraction(
                 event.review_status = "needs_review"
 
             claimed.add(event.id)
-            create_event_provenance(
+            # Written only when the record differs from this event's previous
+            # import row: an unchanged daily re-import used to add a row per
+            # event per run (about 19,000 a day in Dec 2026, most of the
+            # database). Event.scraped_at, set on every update, still records
+            # that the source listed the event again.
+            record_import_provenance(
                 db,
                 event_id=event.id,
                 extraction_run_id=run.id,
@@ -1745,7 +1750,6 @@ async def run_extraction(
                 source_response_hash=outcome.response_hash_by_page.get(candidate.source_page, ""),
                 field_source_paths=candidate.field_source_paths,
                 transformation_history=list(candidate.transformation_history),
-                commit=False,
             )
             if position % IMPORT_COMMIT_BATCH_SIZE == 0:
                 db.commit()
