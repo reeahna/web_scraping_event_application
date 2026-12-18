@@ -51,7 +51,7 @@ def test_backup_of_a_busy_wal_database_is_consistent_and_restorable(tmp_path):
     thread.start()
     time.sleep(0.1)
     try:
-        result = db_backup.backup(live, backup_dir / "app-backup.db")
+        result = db_backup.backup(live, backup_dir / "app-backup.db", _allow_same_device=True)
     finally:
         stop.set()
         thread.join()
@@ -74,16 +74,21 @@ def test_backup_of_a_busy_wal_database_is_consistent_and_restorable(tmp_path):
     assert check["counts"]["events"] == 2000 + events
 
 
-def test_backup_refuses_the_same_disk_and_an_existing_file(tmp_path):
-    live = tmp_path / "app.db"
+def test_backup_refuses_the_same_filesystem_and_an_existing_file(tmp_path):
+    live = tmp_path / "data" / "app.db"
+    live.parent.mkdir()
     _make_db(live)
-    with pytest.raises(SystemExit):
-        db_backup.backup(live, tmp_path / "copy.db")
-    other = tmp_path / "other"
+    # A different folder on the same filesystem is still the same full disk.
+    other = tmp_path / "elsewhere"
     other.mkdir()
-    (other / "copy.db").write_bytes(b"")
-    with pytest.raises(SystemExit):
+    with pytest.raises(SystemExit, match="same device"):
         db_backup.backup(live, other / "copy.db")
+    with pytest.raises(SystemExit, match="same device"):
+        db_backup.backup(live, live.parent / "copy.db")
+    assert not (other / "copy.db").exists()
+    (other / "taken.db").write_bytes(b"")
+    with pytest.raises(SystemExit, match="exists"):
+        db_backup.backup(live, other / "taken.db", _allow_same_device=True)
 
 
 def test_verify_reports_a_damaged_copy(tmp_path):
@@ -91,7 +96,7 @@ def test_verify_reports_a_damaged_copy(tmp_path):
     other.mkdir()
     live = tmp_path / "app.db"
     _make_db(live)
-    result = db_backup.backup(live, other / "copy.db")
+    result = db_backup.backup(live, other / "copy.db", _allow_same_device=True)
     assert result["integrity_check"] == "ok"
     damaged = other / "damaged.db"
     data = bytearray((other / "copy.db").read_bytes())

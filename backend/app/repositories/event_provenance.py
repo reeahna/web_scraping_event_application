@@ -1,18 +1,19 @@
 import json
 from typing import Any
 
+from sqlalchemy import or_
 from sqlalchemy.orm import Session
 
 from app.models.event_provenance import EventProvenance
+from app.models.extraction_run import ExtractionRun
 
 # A recheck (app.services.event_recheck) marks its rows this way. Its rows are
 # a separate lineage: they record when a recheck confirmed an event, which
 # that service reads back, so they are never compared with import rows.
 RECHECK_MARK = "recheck:"
 
-# How far back to look for the event's previous import row. Recheck rows can
-# sit between two import rows; more than this many in a row is not expected.
-_LINEAGE_LOOKBACK = 20
+# Rows read per page while looking for the event's previous import row.
+_PAGE = 50
 
 
 def is_recheck_row(transformation_history: list[str] | None) -> bool:
@@ -63,15 +64,30 @@ def latest_import_provenance(
     db: Session, *, event_id: int, website_id: int
 ) -> EventProvenance | None:
     """The newest row an import (not a recheck) of this website wrote for
-    this event, or None."""
-    rows = (
+    this event, or None. Recheck runs are left out in the query itself, so
+    any number of rechecks since the last import cannot hide that import
+    row. Rows are read newest first in pages until one qualifies."""
+    query = (
         db.query(EventProvenance)
-        .filter(EventProvenance.event_id == event_id, EventProvenance.website_id == website_id)
+        .outerjoin(ExtractionRun, ExtractionRun.id == EventProvenance.extraction_run_id)
+        .filter(
+            EventProvenance.event_id == event_id,
+            EventProvenance.website_id == website_id,
+            or_(ExtractionRun.run_type.is_(None), ExtractionRun.run_type != "recheck"),
+        )
         .order_by(EventProvenance.id.desc())
-        .limit(_LINEAGE_LOOKBACK)
-        .all()
     )
-    return next((row for row in rows if not is_recheck_row(row.transformation_history)), None)
+    before: int | None = None
+    while True:
+        page = query.filter(EventProvenance.id < before) if before is not None else query
+        rows = page.limit(_PAGE).all()
+        for row in rows:
+            # A row whose run is gone keeps its recheck mark in its history.
+            if not is_recheck_row(row.transformation_history):
+                return row
+        if len(rows) < _PAGE:
+            return None
+        before = rows[-1].id
 
 
 def create_event_provenance(

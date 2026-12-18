@@ -304,3 +304,51 @@ def test_scheduler_must_be_idle(db_session):
     db_session.commit()
     assert not retention.scheduler_is_idle(db_session, now=NOW)
     assert retention.scheduler_is_idle(db_session, now=NOW + timedelta(minutes=10))
+
+
+# --- write only on change, past any number of rechecks ------------------------------
+
+
+def test_many_rechecks_never_hide_the_previous_import_row(db_session, make_city, make_event,
+                                                          make_website):
+    from app.models.extraction_run import ExtractionRun
+    from app.repositories.event_provenance import record_import_provenance
+
+    city = make_city()
+    site = make_website(city)
+    event = make_event(city, website=site, start_date=TODAY)
+
+    def run(kind):
+        r = ExtractionRun(website_id=site.id, run_type=kind, status="success",
+                          source_url="", started_at=NOW)
+        db_session.add(r)
+        db_session.commit()
+        return r
+
+    fields = dict(
+        website_id=site.id, source_page="https://example.com/feed",
+        extraction_pattern="json_ld_event", pattern_version="1", raw_record_hash="a",
+        source_response_hash="p", field_source_paths={"title": "$.name"},
+        transformation_history=["x"],
+    )
+    first = record_import_provenance(db_session, event_id=event.id,
+                                     extraction_run_id=run("manual").id, **fields)
+    db_session.commit()
+    assert first is not None
+    for _ in range(120):  # far more than one page of rechecks since that import
+        db_session.add(EventProvenance(
+            event_id=event.id, extraction_run_id=run("recheck").id, website_id=site.id,
+            source_page="https://example.com/e/1", extraction_pattern="json_ld_event",
+            pattern_version="1", raw_record_hash="r", source_response_hash="b",
+            field_source_paths={"venue": "$.v"}, transformation_history=["recheck:confirmed"],
+        ))
+    db_session.commit()
+
+    again = record_import_provenance(db_session, event_id=event.id,
+                                     extraction_run_id=run("manual").id, **fields)
+    assert again is None  # still a repeat of the import row 120 rechecks back
+    changed = record_import_provenance(
+        db_session, event_id=event.id, extraction_run_id=run("manual").id,
+        **{**fields, "raw_record_hash": "b"},
+    )
+    assert changed is not None

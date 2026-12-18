@@ -24,6 +24,7 @@ Off the server (from a computer with Render SSH set up), stream the copy:
 import argparse
 import hashlib
 import json
+import os
 import shutil
 import sqlite3
 from pathlib import Path
@@ -62,11 +63,18 @@ def verify(path: Path) -> dict:
     }
 
 
-def backup(source: Path, target: Path) -> dict:
+def backup(source: Path, target: Path, *, _allow_same_device: bool = False) -> dict:
+    """`_allow_same_device` exists for tests only (their temp folders share
+    one filesystem); the command line never sets it."""
     if target.exists():
         raise SystemExit(f"refused: {target} exists")
-    if source.resolve().parent == target.resolve().parent:
-        raise SystemExit("refused: write the backup to another disk than the database")
+    if not target.parent.is_dir():
+        raise SystemExit(f"refused: {target.parent} is not a folder")
+    if os.stat(source).st_dev == os.stat(target.parent).st_dev and not _allow_same_device:
+        raise SystemExit(
+            "refused: the backup must go to another filesystem than the database "
+            f"({target.parent} and {source} are on the same device)"
+        )
     need = source.stat().st_size
     free = shutil.disk_usage(target.parent).free
     if free < need * 1.1:
