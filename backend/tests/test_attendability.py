@@ -1267,6 +1267,35 @@ def test_dec17_lookalikes_are_kept(title):
     assert not_attendable_reason(title=title) is None
 
 
+@pytest.mark.parametrize(
+    ("title", "reason"),
+    [
+        ("Build smart financial habits for success (By TIAA)", INTERNAL),
+        ("TIAA Retirement Planning Seminar", INTERNAL),
+        ("Voice Studio Class - Andr\u00e9 Chiang", INTERNAL),
+        ("Piano Studio Class", INTERNAL),
+        ("Winter Holiday", DEADLINE),
+    ],
+)
+def test_dec18_titles_are_left_out(title, reason):
+    assert not_attendable_reason(title=title) == reason
+
+
+@pytest.mark.parametrize(
+    "title",
+    [
+        "Pottery Studio Class",
+        "Open Studio Class: Figure Drawing",
+        "Voice Studio Recital",
+        "Winter Holiday Market",
+        "Winter Holiday Concert",
+        "Money Smart: Budgeting for Students",
+    ],
+)
+def test_dec18_lookalikes_are_kept(title):
+    assert not_attendable_reason(title=title) is None
+
+
 def test_a_post_the_calendar_says_is_not_an_event_is_left_out():
     assert not_attendable_reason(
         title="WHAT IS THOMISTIC INSTITUTE", venue="INFORMATIONAL POST (NOT AN EVENT)"
