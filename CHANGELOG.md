@@ -72,6 +72,8 @@ lines. Lines may use `**bold**`, `` `code` `` and `[links](https://...)`.
 
 ## [Unreleased]
 
+## [1.16.0] - 2026-12-18
+
 ### For everyone
 - Every event page has an **Add to calendar** button that saves that one event to Google Calendar, Apple Calendar or Outlook, with its date, time and place. (#156)
 
