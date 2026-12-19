@@ -437,18 +437,21 @@ def _venue_key(event):
 
 
 def _overlapping_runs(other, event):
-    """Both events run over several days, their runs overlap, and they are at
-    the same venue (or either has none)."""
+    """Copies of one run: both events run over several days, their runs
+    overlap, and they come from the same source with the same start time
+    (or none on both) and the same venue (or none on both). Different sources,
+    times or venues, or a venue on only one side, keep both."""
     return and_(
+        other.website_id == event.website_id,
         other.end_date > other.start_date,
         event.end_date > event.start_date,
         other.start_date <= event.end_date,
         event.start_date <= other.end_date,
         or_(
-            _venue_key(other) == _venue_key(event),
-            _venue_key(other) == "",
-            _venue_key(event) == "",
+            other.start_time == event.start_time,
+            and_(other.start_time.is_(None), event.start_time.is_(None)),
         ),
+        _venue_key(other) == _venue_key(event),
     )
 
 
@@ -464,8 +467,8 @@ def _without_repeat_listings(query, *, today: DateBound, filters: dict | None = 
     exhibition once per open day, each copy with its own run ("Beyond Gray
     Walls", Dec 4 to Jan 29, Dec 7 to Feb 1, ...), and the site showed every
     copy. A multi-day event is also left out when an earlier-added multi-day
-    event with the same title, in the same city and at the same venue (or with
-    no venue on either), overlaps its dates.
+    event from the same source, with the same title, start time and venue (or
+    no venue on both), in the same city, overlaps its dates.
 
     `filters` are the visitor's filters (see _filter_conditions). Only a copy
     that passes them counts as "earlier": otherwise a filter that drops the

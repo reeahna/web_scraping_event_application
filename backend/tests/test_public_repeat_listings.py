@@ -195,3 +195,40 @@ def test_a_one_day_event_inside_a_run_stays(
            start_date=TOMORROW, start_time=time(19))
 
     assert len(_listed(db_session)) == 2
+
+
+def test_overlapping_runs_from_different_sources_times_or_venues_stay(
+    db_session, make_city, make_website, make_event
+):
+    # Review of #190: only copies of one run collapse.
+    city, gallery, bureau = _setup(make_city, make_website)
+    _run(make_event, city, gallery, "Winter Camp", "https://gallery/camp", 1, 5, venue="Hall")
+    # Another source's listing of a same-named run.
+    _run(make_event, city, bureau, "Winter Camp", "https://bureau/camp", 2, 5, venue="Hall")
+    # A morning session and an evening session of the same camp.
+    _event(make_event, city, gallery, "Winter Camp", "https://gallery/camp-am",
+           start_date=TODAY + timedelta(days=1), end_date=TODAY + timedelta(days=6),
+           start_time=time(9), venue="Hall")
+    # A copy with no venue does not hide a run at a known venue, or the reverse.
+    _run(make_event, city, gallery, "Winter Camp", "https://gallery/camp-tbd", 3, 5)
+
+    assert len(_listed(db_session)) == 4
+
+
+def test_a_chain_of_overlapping_copies_still_covers_every_date(
+    db_session, make_city, make_website, make_event
+):
+    # A overlaps B and B overlaps C, but A does not overlap C. The site shows A;
+    # a visitor looking at dates after A ends sees B, and after B ends, C.
+    city, gallery, _ = _setup(make_city, make_website)
+    _run(make_event, city, gallery, "Salon", "https://soag/a", 0, 10, venue="SOAG")
+    _run(make_event, city, gallery, "Salon", "https://soag/b", 5, 10, venue="SOAG")
+    _run(make_event, city, gallery, "Salon", "https://soag/c", 12, 10, venue="SOAG")
+
+    def shown(**filters):
+        events, _, _ = list_public_events(db_session, today=TODAY, **filters)
+        return [e.canonical_url for e in events]
+
+    assert shown() == ["https://soag/a"]
+    assert shown(date_from=TODAY + timedelta(days=11)) == ["https://soag/b"]
+    assert shown(date_from=TODAY + timedelta(days=16)) == ["https://soag/c"]
