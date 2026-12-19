@@ -20,8 +20,11 @@ rows, and every import stopped. So no town goes ahead until all of these hold:
    24 hours of scheduled runs succeeded.
 2. The provenance fix (PR #187, write import history only on change) is merged
    and deployed, and its retention cleanup is done, as the owner approved.
-3. The data disk has at least 30% free after that cleanup, measured the same way
-   the recovery thread measures it.
+3. The data disk has at least 30% free after that cleanup. This means real
+   filesystem headroom on the disk (for example `df` on the mount, about 300 MB
+   free on the 1 GB disk), not free pages inside the SQLite file (the freelist),
+   which the filesystem cannot use until the file is compacted. If the cleanup
+   cannot safely give space back to the filesystem, no town is onboarded.
 4. The existing deployment gate in the runbook passes: memory headroom, no recent
    restarts, one healthy scheduler leader, startup sweeps done, no other deploy
    underway.
