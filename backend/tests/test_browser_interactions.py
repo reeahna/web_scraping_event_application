@@ -674,3 +674,173 @@ def test_admin_times_show_in_the_viewers_time_zone(open_page, site):
     # Rewritten into Pacific time, with the server's wording kept as a tooltip.
     expect(stamp).to_have_text(re.compile(r"at \d{1,2}:\d{2} [AP]M P[SD]T$"))
     assert stamp.get_attribute("title")
+
+
+# A 1x1 PNG, served for the picture that does load.
+_PIXEL_PNG = bytes.fromhex(
+    "89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c489"
+    "0000000d4944415478da63f8ffff3f0005fe02fea7d6a9f40000000049454e44ae426082"
+)
+
+
+def test_broken_event_pictures_are_hidden(
+    browser, screen, live_server, site, make_event, db_session
+):
+    """A picture the source has since deleted leaves no broken-image box: the
+    card and the event page look like an event that never had one. A picture
+    that loads stays. The page's own open_page watcher is not used here, since
+    a browser always logs a console error for a picture that fails to load;
+    script errors still fail the test."""
+    town = site["town"]
+    source_id = site["events"][0].website_id
+    from app.models.website import Website
+
+    source = db_session.get(Website, source_id)
+    today = datetime.now(UTC).date()
+    broken = make_event(
+        town, title="Event With A Missing Picture", website=source,
+        canonical_url="https://events.example.edu/e/broken",
+        start_date=today + timedelta(days=1),
+        image_url="https://images.example.test/gone.jpg",
+    )
+    make_event(
+        town, title="Event With A Picture", website=source,
+        canonical_url="https://events.example.edu/e/fine",
+        start_date=today + timedelta(days=1),
+        image_url="https://images.example.test/fine.png",
+    )
+
+    width, height = VIEWPORTS[screen]
+    context = browser.new_context(viewport={"width": width, "height": height},
+                                  base_url=live_server)
+    errors: list[str] = []
+    try:
+        context.route("https://images.example.test/gone.jpg",
+                      lambda route: route.fulfill(status=404, body=""))
+        context.route("https://images.example.test/fine.png",
+                      lambda route: route.fulfill(status=200, body=_PIXEL_PNG,
+                                                  content_type="image/png"))
+        page = context.new_page()
+        page.on("pageerror", lambda exc: errors.append(str(exc)))
+
+        page.goto("/city/ann-arbor")
+        broken_card = page.locator(".event-card", has_text="Missing Picture")
+        fine_card = page.locator(".event-card", has_text="Event With A Picture")
+        expect(broken_card).to_have_count(1)
+        expect(broken_card.locator(".event-card-image")).to_have_count(0)
+        expect(fine_card.locator(".event-card-image img")).to_have_count(1)
+
+        page.goto(f"/events/{broken.id}")
+        expect(page.locator(".event-detail-image")).to_have_count(0)
+        expect(page.locator("article.event-feature")).to_have_class(
+            re.compile(r"\bevent-feature-noimage\b")
+        )
+    finally:
+        context.close()
+    assert not errors, "\n".join(errors)
+
+
+# A stand-in for Leaflet, installed before any page script. The real library
+# comes from unpkg.com, which these tests block so they never depend on an
+# outside host; the stand-in records what the map script asks it to draw.
+_FAKE_LEAFLET = """
+window.__pins = [];
+(function () {
+  function chain() { return this; }
+  var mapObj = { setView: chain, fitBounds: chain, addLayer: chain };
+  window.L = {
+    map: function () { return mapObj; },
+    tileLayer: function () { return { addTo: chain }; },
+    marker: function (latlng, opts) {
+      window.__pins.push(opts.title);
+      return { bindPopup: chain };
+    },
+    markerClusterGroup: function () { return { addLayer: chain }; },
+    layerGroup: function () { return { addLayer: chain }; },
+  };
+})();
+"""
+
+_MAP_READY = "Showing events with a known location"
+_MAP_FAILED = "The map could not load right now"
+_MAP_NO_PINS = "None of these events has a location yet"
+
+
+@pytest.mark.parametrize(
+    "answer, note, pins",
+    [
+        pytest.param(
+            {"status": 200, "json": {"points": [
+                {"title": "Pinned Event", "latitude": 42.28, "longitude": -83.74,
+                 "url": "/events/1", "start_date": "2026-01-01", "venue": "Hill"},
+            ]}},
+            _MAP_READY, ["Pinned Event"], id="pins",
+        ),
+        pytest.param({"status": 200, "json": {"points": []}}, _MAP_NO_PINS, [],
+                     id="no-pins"),
+        pytest.param({"status": 500, "body": "Internal Server Error"}, _MAP_FAILED, [],
+                     id="server-error"),
+        pytest.param({"status": 200, "body": "<html>not json</html>",
+                      "content_type": "text/html"}, _MAP_FAILED, [], id="not-json"),
+        pytest.param({"status": 200, "json": {"events": []}}, _MAP_FAILED, [],
+                     id="no-points-list"),
+        pytest.param({"status": 200, "json": {"points": "none"}}, _MAP_FAILED, [],
+                     id="points-not-a-list"),
+        pytest.param({"abort": True}, _MAP_FAILED, [], id="network-error"),
+    ],
+)
+def test_map_reports_loading_pins_and_failures(
+    browser, screen, live_server, site, answer, note, pins
+):
+    """The map note says the pins are loading, then either goes back to the
+    usual note (pins drawn), says there is nothing to pin, or says the map
+    could not load. A server error, a network error or an answer without a
+    points list is a failure, never "no locations". The map's own data request
+    is intercepted; script errors fail the test (console errors cannot, since
+    the blocked Leaflet files log one)."""
+    import json as _json
+
+    width, height = VIEWPORTS[screen]
+    context = browser.new_context(viewport={"width": width, "height": height},
+                                  base_url=live_server)
+    errors: list[str] = []
+    released: list = []
+    try:
+        context.add_init_script(_FAKE_LEAFLET)
+        context.route("https://unpkg.com/**", lambda route: route.abort())
+
+        def answer_map(route):
+            # Held until the test has seen the loading message.
+            released.append(route)
+
+        context.route("**/events/map?*", answer_map)
+        page = context.new_page()
+        page.on("pageerror", lambda exc: errors.append(str(exc)))
+        page.goto("/city/ann-arbor?view=map")
+
+        map_note = page.locator("#event-map-note")
+        expect(map_note).to_have_attribute("role", "status")
+        expect(map_note).to_have_text("Loading the map pins\u2026")
+        # The request is held in answer_map until it is answered below.
+        for _ in range(100):
+            if released:
+                break
+            page.wait_for_timeout(50)
+        assert len(released) == 1, "the map asked for its pins once"
+        route = released[0]
+        if answer.get("abort"):
+            route.abort()
+        elif "json" in answer:
+            route.fulfill(status=answer["status"], body=_json.dumps(answer["json"]),
+                          content_type="application/json")
+        else:
+            route.fulfill(status=answer["status"], body=answer["body"],
+                          content_type=answer.get("content_type", "text/plain"))
+
+        expect(map_note).to_contain_text(note)
+        assert page.evaluate("window.__pins") == pins
+        # The list stays the full answer whatever the map did.
+        assert _results_count(page) == 3
+    finally:
+        context.close()
+    assert not errors, "\n".join(errors)
