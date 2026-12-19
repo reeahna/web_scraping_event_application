@@ -639,6 +639,8 @@ def wal_bytes(db: Session) -> int | None:
 
 
 def page_size(db: Session) -> int:
+    if db.get_bind().dialect.name != "sqlite":
+        return 4096  # only used to size SQLite WAL budgets
     return int(db.execute(text("PRAGMA page_size")).scalar() or 4096)
 
 
