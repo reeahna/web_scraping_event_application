@@ -118,6 +118,11 @@ class Settings(BaseSettings):
     # on exit). Imports stay paused while it exists, like the pause file, so
     # removing the pause file mid-cleanup cannot restart the scheduler.
     maintenance_lock_file: str = "/tmp/bulletin-maintenance.lock"
+    # Database offline mode (app.core.maintenance): while this file exists the
+    # site shows a maintenance page, closes its database connections and the
+    # scheduler stays paused, so scripts/db_swap.py can replace the database
+    # file without a restart. Empty turns it off.
+    db_offline_file: str = "/tmp/bulletin-db-offline"
     # The web worker restarts itself once it is over `web_recycle_rss_mb`
     # after at least `web_recycle_min_uptime_seconds`. 0 (the default) turns
     # that off; start.sh turns it on, because only there does a gunicorn

@@ -15,27 +15,30 @@ alembic upgrade head
 # started (and a running one stops itself at its next heartbeat). In Render
 # Shell: `touch /tmp/bulletin-scheduler.pause` pauses imports, `rm` resumes
 # them. No restart or setting change is needed; see docs/disk-recovery.md.
-# A running cleanup holds $MAINTENANCE_LOCK_FILE, which pauses imports too.
+# A running cleanup holds $MAINTENANCE_LOCK_FILE, and database offline mode
+# ($DB_OFFLINE_FILE, see app/core/maintenance.py) pauses imports too.
 SCHEDULER_PAUSE_FILE="${SCHEDULER_PAUSE_FILE-/tmp/bulletin-scheduler.pause}"
 MAINTENANCE_LOCK_FILE="${MAINTENANCE_LOCK_FILE-/tmp/bulletin-maintenance.lock}"
-export SCHEDULER_PAUSE_FILE MAINTENANCE_LOCK_FILE
+DB_OFFLINE_FILE="${DB_OFFLINE_FILE-/tmp/bulletin-db-offline}"
+export SCHEDULER_PAUSE_FILE MAINTENANCE_LOCK_FILE DB_OFFLINE_FILE
 scheduler_paused() {
   { [ -n "$SCHEDULER_PAUSE_FILE" ] && [ -e "$SCHEDULER_PAUSE_FILE" ]; } ||
-    { [ -n "$MAINTENANCE_LOCK_FILE" ] && [ -e "$MAINTENANCE_LOCK_FILE" ]; }
+    { [ -n "$MAINTENANCE_LOCK_FILE" ] && [ -e "$MAINTENANCE_LOCK_FILE" ]; } ||
+    { [ -n "$DB_OFFLINE_FILE" ] && [ -e "$DB_OFFLINE_FILE" ]; }
 }
 (
   paused=0
   while true; do
     if scheduler_paused; then
       if [ "$paused" -eq 0 ]; then
-        echo "[start.sh] scheduler paused: pause file or maintenance lock exists"
+        echo "[start.sh] scheduler paused: pause file, maintenance lock or offline file exists"
         paused=1
       fi
       sleep 5
       continue
     fi
     if [ "$paused" -eq 1 ]; then
-      echo "[start.sh] scheduler resuming: pause file and maintenance lock removed"
+      echo "[start.sh] scheduler resuming: pause, lock and offline files removed"
       paused=0
     fi
     python -m app.scheduler || echo "[start.sh] scheduler exited (code $?); restarting in 5s"

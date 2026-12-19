@@ -142,62 +142,98 @@ resumes imports within seconds, and a container restart clears `/tmp`, so
 imports never stay paused by accident. `SCHEDULER_PAUSE_FILE` moves the file;
 empty turns the switch off.
 
-### 5. Free space first (go/no-go: at least 16 MiB free on /data)
+### 5. Clean and compact a copy in /tmp (go/no-go: plan sha256 approved, copy verified)
 
-`execute` writes no batch unless the database's filesystem has at least
-16 MiB free, checked before the run, before every batch and after every
-commit; free space it cannot read counts as none. On a full disk, reusing the
-existing WAL is not relied on: a delete fails unless it fits in that file,
-and even a finished checkpoint does not guarantee the next transaction reuses
-it (a new reader can pin it, a batch can outgrow it). Tested Dec 19: with 0
-bytes free and no reusable WAL the first delete failed. So space comes from
-outside the cleanup, and growing the disk is the dependable way ($0.25 per GB
-per month, no downtime, cannot shrink; a paid change that needs the owner's
-approval).
-
-`python scripts/wal_check.py /data/app.db` (read-only) still reports whether a
-checkpoint could finish without growing the file. That is information only,
-never permission to run.
-
-A batch that runs out of space anyway is rolled back whole by SQLite; the run
-stops and prints what earlier batches committed (they stay deleted). A stop
-after a commit (the checkpoint, or free space falling below the minimum) is
-reported the same way, with that batch counted as committed.
-
-### 6. Delete (go/no-go per part)
+With 0 bytes free on `/data` nothing can be deleted there, and the owner
+ruled out growing the disk (Dec 19, 2026: no added hosting cost). So the
+cleanup runs on a copy in `/tmp`, which has plenty of room, and nothing on
+`/data` changes in this step. A full disk refuses every write, so the step 2
+backup is already current; the fingerprint below proves it stayed that way.
 
 ```bash
-python scripts/retention.py execute --out /tmp/retention-plan --confirm <sha> \
-    --part events --limit 200       # one trial batch first
+python scripts/db_swap.py fingerprint --db /data/app.db --out /tmp/fp.json
+cp /tmp/app-backup.db /tmp/work.db
+export DATABASE_URL=sqlite:////tmp/work.db
+python scripts/retention.py plan --out /tmp/retention-plan      # same sha as approved; if not, re-approve
 python scripts/retention.py execute --out /tmp/retention-plan --confirm <sha> --part events
 python scripts/retention.py execute --out /tmp/retention-plan --confirm <sha> --part provenance
+python -c "import sqlite3; sqlite3.connect('/tmp/work.db').execute(\"VACUUM INTO '/tmp/compact.db'\")"
+unset DATABASE_URL
+python scripts/db_backup.py verify --path /tmp/compact.db       # integrity ok, prints sha256
 ```
 
-Each prints rows deleted, rows skipped because they are now protected, and
-batches. A count mismatch rolls the batch back and stops.
+`execute` still requires imports paused (step 4) and at least 16 MiB free on
+the database's filesystem, here `/tmp`. Each part prints rows deleted, rows
+skipped because they are now protected, and batches; a count mismatch rolls
+the batch back and stops. The owner approves the compacted file's sha256 and
+size before step 6. Measured Dec 18: about 954 MiB before, about 395 MiB
+after (estimate 350 to 450) with both parts.
 
-### 7. Verify, then resume imports
+`python scripts/wal_check.py /data/app.db` (read-only) reports whether a
+checkpoint could finish without growing the file. Information only.
 
-- `PRAGMA quick_check` is `ok`; `PRAGMA freelist_count` shows the freed
-  pages; counts before and after match the plan.
-- Resume the scheduler; `/health/ready` shows a fresh leader; one import
-  succeeds; public pages load; memory steady; no errors in the logs.
+### 6. Swap in the compacted copy (offline window, a few minutes; go/no-go: owner approves the sha256)
+
+A restart clears `/tmp`, so the swap happens without one, in database
+offline mode (`app/core/maintenance.py`):
+
+```bash
+touch /tmp/bulletin-db-offline         # site shows "back in a few minutes" (503)
+curl -s -o /dev/null https://<site>/   # each offline request closes the web worker's connections
+python scripts/db_swap.py swap --source /tmp/compact.db --sha <approved sha256> \
+    --target /data/app.db --fingerprint /tmp/fp.json
+rm /tmp/bulletin-db-offline            # site back on the new file
+```
+
+While the offline file exists every request except `/health/live` (Render's
+health check) and static files gets the maintenance page, no route or other
+middleware runs, visit counts are not written, and the scheduler stays paused.
+`swap` refuses, changing nothing, unless:
+
+- the offline file and the pause file both exist;
+- no process has `app.db`, `app.db-wal`, `app.db-shm` or `app.db-journal` open
+  (it reads every process's open files under `/proc` and fails closed if it
+  cannot; if the web worker still holds one, send another request and retry);
+- the copy is outside `/data`, matches the approved sha256 and passes
+  `integrity_check`;
+- `/data/app.db` still has the fingerprint taken in step 5 (row count and
+  highest rowid of every table), so nothing written since the backup is lost;
+- the space freed by removing the old files covers the copy plus 16 MiB.
+
+Then it removes the old database, WAL and shared-memory files, copies the
+file in as `app.db.swap`, syncs it, checks the sha256 again, renames it into
+place, syncs the directory and runs `integrity_check` (exit 0 when `ok`).
+
+### 7. Verify, then resume imports (owner approval)
+
+- `df -B1 /data` shows the freed space; `PRAGMA quick_check` is `ok`; counts
+  match the plan.
+- Public pages and `/admin` load; `/health/ready` is ready; no errors in the
+  logs; memory steady.
 - Spot-check that protected events (saved, corrected, duplicates) still exist.
+- On the owner's approval, `rm /tmp/bulletin-scheduler.pause`; then a fresh
+  leader appears and one import succeeds.
 
 ### Rollback
 
-Before step 6 nothing has changed. After it, restore from the step 2 copy:
-stop every writer, replace `/data/app.db` with the verified copy, remove
-`app.db-wal` and `app.db-shm`, start the app and run `verify`. Stopping
-writers on Render restarts the container and clears `/tmp`, so the copy must
-come back from the off-server download; how to upload it safely is an open
-item to settle before step 6.
+- Before step 6 nothing on `/data` has changed: remove the offline and pause
+  files.
+- If `swap` refuses, nothing was changed (every check runs before the first
+  delete).
+- If it fails after removing the old files, or the result looks wrong, keep
+  the site offline and put the original back from `/tmp` with the same tool:
+  `python scripts/db_swap.py swap --source /tmp/app-backup.db --sha <backup
+  sha256> --target /data/app.db --rollback`. The original is smaller than the
+  space the copy freed, so it fits.
+- If `/tmp` was lost (a restart), the off-server download from step 2 and
+  Render's daily snapshot remain. Uploading over SSH needs the site offline
+  and the same checks; settle that path before step 6 if it might be needed.
 
 ## Freed space and the file size
 
-Deleting rows does not shrink `app.db`. SQLite puts fully emptied pages on
-its free list and reuses them, which is enough for imports. A plain `VACUUM`
-needs about the database's size free on `/data` and must not be run on a full
-disk. `VACUUM INTO` a file in `/tmp` and swapping it in needs every writer
-stopped and a tested swap; it is a separate, later decision, as is growing
-the disk (paid; Render disks cannot shrink).
+Deleting rows does not shrink a database file: SQLite puts emptied pages on
+its free list. `VACUUM` writes a new, smaller file, and in place it needs
+about the database's size free on the same disk, which `/data` does not
+have. That is why the copy is vacuumed in `/tmp` (`VACUUM INTO`) and swapped
+in. Write-on-change provenance (step 1) keeps the file from refilling: with
+it, unchanged events add no rows.

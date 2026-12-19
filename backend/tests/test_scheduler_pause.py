@@ -170,7 +170,9 @@ def test_start_sh_waits_while_paused_and_resumes(tmp_path):
     runs = tmp_path / "runs"
     script = _supervisor_script(tmp_path)
     lock = tmp_path / "maintenance.lock"
-    env = {**os.environ, "SCHEDULER_PAUSE_FILE": str(pause), "MAINTENANCE_LOCK_FILE": str(lock)}
+    offline = tmp_path / "db-offline"
+    env = {**os.environ, "SCHEDULER_PAUSE_FILE": str(pause), "MAINTENANCE_LOCK_FILE": str(lock),
+           "DB_OFFLINE_FILE": str(offline)}
     proc = subprocess.Popen(
         ["bash", str(script)],
         env=env,
@@ -185,8 +187,12 @@ def test_start_sh_waits_while_paused_and_resumes(tmp_path):
         lock.write_text("123\n")
         pause.unlink()
         assert not _wait_for(runs.exists, timeout=1.0), "started while a cleanup holds the lock"
+        # Database offline mode (a file swap in progress) keeps it paused too.
+        offline.touch()
         lock.unlink()
-        assert _wait_for(runs.exists), "did not resume after both files were removed"
+        assert not _wait_for(runs.exists, timeout=1.0), "started while the database is offline"
+        offline.unlink()
+        assert _wait_for(runs.exists), "did not resume after every file was removed"
     finally:
         # The loop runs in a subshell: stop the whole group, not just bash.
         os.killpg(proc.pid, signal.SIGKILL)
@@ -241,3 +247,15 @@ async def test_heartbeat_stays_fresh_through_a_long_drain(tmp_path, db_session):
     await drain
     db_session.expire_all()
     assert db_session.get(SchedulerLeader, LEADER_ROW_ID) is None
+
+
+def test_database_offline_mode_pauses_the_scheduler(tmp_path, monkeypatch):
+    from app.core import maintenance
+
+    offline = tmp_path / "db-offline"
+    monkeypatch.setattr(maintenance, "offline_file", lambda: str(offline))
+    runtime = SchedulerRuntime(holder="h", pause_file=str(tmp_path / "pause"),
+                               maintenance_lock_file=str(tmp_path / "lock"))
+    assert runtime.pause_switch_on() is False
+    offline.touch()
+    assert runtime.pause_switch_on() is True
