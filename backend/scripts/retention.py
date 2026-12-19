@@ -6,9 +6,14 @@ summary.json) and prints the plan's sha256. Nothing is deleted.
 `execute` deletes exactly an approved plan, and only when:
   * --confirm is the sha256 printed by `plan` for that folder (the plan
     someone reviewed), and no list in it changed since;
-  * the pause switch is on (settings.scheduler_pause_file exists, so
-    start.sh cannot start the scheduler again mid-cleanup) and the scheduler
-    has not sent a heartbeat for 5 minutes (imports paused);
+  * imports are stopped: the pause switch is on (settings.scheduler_pause_file
+    exists, so start.sh cannot start the scheduler again), no scheduler
+    process is running (a draining one still writes) and no scheduler
+    heartbeat arrived for 5 minutes. This is checked again before every
+    batch, and the run stops the moment it no longer holds;
+  * the disk has room: a checkpoint runs first and its actual result is
+    printed; with under 16 MiB free the run refuses (and later stops) unless
+    the checkpoint finished, so the WAL can be reused;
   * --part names what was approved: events (cleanup A) or provenance (B).
 Every batch is re-checked against the whole policy before it is deleted.
 
@@ -21,7 +26,6 @@ Usage (from backend/, production: in the Render Shell):
 
 import argparse
 import json
-import os
 import sys
 from pathlib import Path
 
@@ -31,11 +35,15 @@ from app.config import get_settings
 from app.database import SessionLocal
 from app.services.retention import (
     PlanError,
+    checkpoint,
     execute_events,
     execute_provenance,
+    free_bytes,
     load_approved_plan,
+    quiescence_guard,
+    quiescence_problems,
     read_plan_ids,
-    scheduler_is_idle,
+    require_room_to_write,
     write_plan,
 )
 
@@ -69,25 +77,36 @@ def main() -> int:
             print(f"refused: the plan has no {args.part} list")
             return 2
         pause_file = get_settings().scheduler_pause_file
-        if not pause_file or not os.path.exists(pause_file):
-            print(
-                f"refused: imports are not paused; run `touch {pause_file or '<pause file>'}`"
-                " and wait for the scheduler to stop"
-            )
+        problems = quiescence_problems(db, pause_file=pause_file)
+        if problems:
+            print("refused: imports are not paused: " + "; ".join(problems))
+            print(f"pause with `touch {pause_file}` and wait until the scheduler has exited")
             return 2
-        if not scheduler_is_idle(db):
-            print("refused: the scheduler sent a heartbeat in the last 5 minutes; pause it first")
+        result = checkpoint(db)
+        if result is not None:
+            print(
+                f"checkpoint: busy={result.busy} log={result.log_frames} "
+                f"checkpointed={result.checkpointed_frames} free_bytes={free_bytes(db)}"
+            )
+        try:
+            require_room_to_write(db, result)
+        except PlanError as exc:
+            print(f"refused: {exc}")
             return 2
         ids = read_plan_ids(args.out, summary, args.part)
         if args.limit:
             ids = ids[: args.limit]
+        guard = quiescence_guard(db, pause_file=pause_file)
         try:
             if args.part == "events":
-                report = execute_events(db, ids, batch_size=args.batch or 200)
+                report = execute_events(db, ids, batch_size=args.batch or 200, guard=guard)
             else:
-                report = execute_provenance(db, ids, batch_size=args.batch or 2000)
+                report = execute_provenance(
+                    db, ids, batch_size=args.batch or 2000, guard=guard
+                )
         except PlanError as exc:
-            print(f"stopped, batch rolled back: {exc}")
+            print(f"stopped: {exc}")
+            print("the batch in progress was rolled back or not started; earlier batches stay")
             return 3
         print(json.dumps(report.__dict__, indent=2))
     return 0

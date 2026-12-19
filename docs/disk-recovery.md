@@ -115,7 +115,7 @@ and per protection, list sizes, each list's sha256) and prints the plan's
 sha256. The owner approves that exact hash and which parts (events,
 provenance).
 
-### 4. Pause imports (go/no-go: pause file present, no scheduler heartbeat for 5 minutes)
+### 4. Pause imports (go/no-go: pause file present, no scheduler process, no heartbeat for 5 minutes)
 
 In the Render Shell, with no restart and no setting change:
 
@@ -126,8 +126,12 @@ touch /tmp/bulletin-scheduler.pause
 At its next heartbeat (within 30 seconds) the scheduler stops taking new
 work, lets in-flight imports finish, releases the leader row and exits;
 `start.sh` does not start it again while the file exists (the logs say
-`scheduler paused`). `execute` refuses unless the file exists and no
-heartbeat arrived in the last 5 minutes. `rm /tmp/bulletin-scheduler.pause`
+`scheduler paused`). A draining scheduler keeps renewing its heartbeat until
+its last import ends, however long that takes. `execute` refuses unless the
+file exists, no `python -m app.scheduler` process is running in the container
+and no heartbeat arrived in the last 5 minutes, and it checks all three again
+before every batch: if someone removes the file or a scheduler starts, the run
+stops before writing the next batch. `rm /tmp/bulletin-scheduler.pause`
 resumes imports within seconds, and a container restart clears `/tmp`, so
 imports never stay paused by accident. `SCHEDULER_PAUSE_FILE` moves the file;
 empty turns the switch off.
@@ -144,8 +148,11 @@ without it the first delete failed). Check, reading only:
 python scripts/wal_check.py /data/app.db
 ```
 
-Exit 0 means a checkpoint needs no new space, so small batches can run in the
-existing WAL (4.3 MB on Dec 18). Exit 1 means the checkpoint needs the file to
+Exit 0 is an estimate that a checkpoint needs no new space, so small batches
+could run in the existing WAL (4.3 MB on Dec 18). It is not an authorization:
+`execute` runs the real checkpoint first, prints its result (busy, log and
+checkpointed frames) and the free bytes, and with under 16 MiB free it refuses,
+or stops after a batch, unless that checkpoint finished. Exit 1 means the checkpoint needs the file to
 grow (it prints how much), so space must come from elsewhere first. Growing the
 disk ($0.25 per GB per month, no downtime, cannot shrink) is the dependable
 option; it is a paid change and needs the owner's approval.

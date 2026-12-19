@@ -34,7 +34,9 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Iterable, Iterator
+import os
+import shutil
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
@@ -447,20 +449,134 @@ def _still_deletable(db: Session, ids: list[int], now: datetime) -> set[int]:
     return (expired - kept) & plan_ids
 
 
+# Below this much free space on the database's filesystem, a batch may only
+# start when the last checkpoint copied every WAL frame back (so the next
+# transaction reuses the WAL file instead of growing it).
+MIN_FREE_BYTES = 16 * 1024 * 1024
+
+
+@dataclass(frozen=True)
+class CheckpointResult:
+    busy: int
+    log_frames: int
+    checkpointed_frames: int
+
+    @property
+    def complete(self) -> bool:
+        # -1/-1 means the database is not in WAL mode: nothing to reuse or grow.
+        return self.busy == 0 and self.log_frames == self.checkpointed_frames
+
+
+def checkpoint(db: Session) -> CheckpointResult | None:
+    """PRAGMA wal_checkpoint(PASSIVE) and its actual result (SQLite only)."""
+    if db.get_bind().dialect.name != "sqlite":
+        return None
+    busy, log, done = db.execute(text("PRAGMA wal_checkpoint(PASSIVE)")).one()
+    return CheckpointResult(int(busy), int(log), int(done))
+
+
+def database_path(db: Session) -> str | None:
+    if db.get_bind().dialect.name != "sqlite":
+        return None
+    for _seq, name, path in db.execute(text("PRAGMA database_list")).all():
+        if name == "main" and path:
+            return path
+    return None
+
+
+def free_bytes(db: Session) -> int | None:
+    path = database_path(db)
+    if path is None:
+        return None
+    return shutil.disk_usage(os.path.dirname(path) or ".").free
+
+
+def require_room_to_write(db: Session, result: CheckpointResult | None,
+                          *, min_free: int = MIN_FREE_BYTES,
+                          free: int | None = None) -> None:
+    """Fail closed when the disk is nearly full and the WAL cannot be reused."""
+    if result is None:
+        return
+    free = free_bytes(db) if free is None else free
+    if free is not None and free < min_free and not result.complete:
+        raise PlanError(
+            f"only {free} bytes free and the checkpoint did not finish "
+            f"(busy={result.busy}, log={result.log_frames}, "
+            f"checkpointed={result.checkpointed_frames}); the next batch could not be written"
+        )
+
+
 def _checkpoint(db: Session) -> None:
-    if db.get_bind().dialect.name == "sqlite":
-        db.execute(text("PRAGMA wal_checkpoint(PASSIVE)"))
+    require_room_to_write(db, checkpoint(db))
+
+
+def scheduler_process_ids(proc_root: str = "/proc") -> list[int]:
+    """Process ids of running `python -m app.scheduler` processes in this
+    container (Linux /proc). The cleanup runs in the same container."""
+    found: list[int] = []
+    try:
+        entries = os.listdir(proc_root)
+    except OSError:
+        return found
+    for entry in entries:
+        if not entry.isdigit() or int(entry) == os.getpid():
+            continue
+        try:
+            with open(os.path.join(proc_root, entry, "cmdline"), "rb") as fh:
+                argv = fh.read().split(b"\0")
+        except OSError:
+            continue
+        if b"app.scheduler" in argv and b"-m" in argv:
+            found.append(int(entry))
+    return sorted(found)
+
+
+def quiescence_problems(db: Session, *, pause_file: str, proc_root: str = "/proc",
+                        now: datetime | None = None) -> list[str]:
+    """Why imports are not known to be stopped (empty when they are): the pause
+    switch must be on, so start.sh cannot start the scheduler again; no
+    scheduler process may be running (a draining one still writes); and no
+    scheduler heartbeat in the last few minutes."""
+    problems: list[str] = []
+    if not pause_file or not os.path.exists(pause_file):
+        problems.append(f"the pause file {pause_file or '(unset)'} does not exist")
+    pids = scheduler_process_ids(proc_root)
+    if pids:
+        problems.append(f"scheduler process still running: {pids}")
+    db.expire_all()
+    if not scheduler_is_idle(db, now=now):
+        problems.append(
+            f"a scheduler heartbeat arrived in the last {SCHEDULER_IDLE_MINUTES} minutes"
+        )
+    return problems
+
+
+def quiescence_guard(db: Session, *, pause_file: str,
+                     proc_root: str = "/proc") -> Callable[[], None]:
+    """Checked before every batch: stops the run (nothing of that batch
+    written) the moment imports could be running again."""
+
+    def guard() -> None:
+        problems = quiescence_problems(db, pause_file=pause_file, proc_root=proc_root)
+        if problems:
+            raise PlanError("imports are no longer paused: " + "; ".join(problems))
+
+    return guard
 
 
 def execute_events(db: Session, ids: list[int], *, batch_size: int = 200,
-                   now: datetime | None = None) -> ExecutionReport:
+                   now: datetime | None = None,
+                   guard: Callable[[], None] | None = None) -> ExecutionReport:
     """Delete the approved events, batch by batch. Each batch: re-check the
     policy, refuse if any must-keep row points at them, detach alert
     deliveries, delete their provenance rows, delete the events, check the
-    counts, commit, checkpoint."""
+    counts, commit, checkpoint. `guard` runs before each batch writes
+    anything; when it raises, the run stops there."""
     now = now or datetime.now(UTC)
     report = ExecutionReport()
     for chunk in _chunks(ids, batch_size):
+        if guard is not None:
+            guard()
         ok = sorted(_still_deletable(db, chunk, now))
         report.events_skipped_now_protected += len(chunk) - len(ok)
         if not ok:
@@ -502,13 +618,16 @@ def execute_events(db: Session, ids: list[int], *, batch_size: int = 200,
     return report
 
 
-def execute_provenance(db: Session, ids: list[int], *, batch_size: int = 2000) -> ExecutionReport:
+def execute_provenance(db: Session, ids: list[int], *, batch_size: int = 2000,
+                       guard: Callable[[], None] | None = None) -> ExecutionReport:
     """Delete the approved repeated provenance rows. Each row is re-checked:
     an earlier row of the same event with the same content must still exist,
     and a newer row of the same event must exist, so the first, every change
     and the latest row are never touched."""
     report = ExecutionReport()
     for chunk in _chunks(ids, batch_size):
+        if guard is not None:
+            guard()
         rows = db.execute(
             select(EventProvenance).where(EventProvenance.id.in_(chunk))
         ).scalars().all()

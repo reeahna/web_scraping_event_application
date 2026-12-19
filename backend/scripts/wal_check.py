@@ -10,6 +10,11 @@ whether that holds.
 
     python scripts/wal_check.py /data/app.db
 
+This is an estimate from the file, not an authorization: readers can keep a
+checkpoint from finishing, and the WAL can change after the read.
+`retention.py execute` runs the actual checkpoint, prints its result and
+refuses on a nearly full disk unless it finished.
+
 Exit code 0: the checkpoint needs no growth. 1: it needs the database file to
 grow (the number of bytes is printed), so freeing space by checkpoint alone
 will not work. 2: no WAL, or it could not be read.
@@ -114,12 +119,12 @@ def main(argv: list[str] | None = None) -> int:
     print(f"database pages (WAL)   {report.committed_db_pages}")
     print(f"database pages (file)  {report.db_file_pages}")
     if report.committed_frames == 0:
-        print("RESULT no committed frames: the WAL can be reused as it is")
+        print("ESTIMATE no committed frames: the WAL can be reused as it is")
         return 0
     if report.checkpoint_needs_growth:
-        print(f"RESULT checkpoint needs the database to grow by {report.growth_bytes} bytes")
+        print(f"ESTIMATE checkpoint needs the database to grow by {report.growth_bytes} bytes")
         return 1
-    print("RESULT checkpoint needs no growth: once it finishes, deletes can reuse the WAL")
+    print("ESTIMATE checkpoint needs no growth; execute still checks the real checkpoint")
     return 0
 
 

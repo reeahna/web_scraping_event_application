@@ -175,3 +175,50 @@ def test_start_sh_waits_while_paused_and_resumes(tmp_path):
         out, _ = proc.communicate(timeout=10)
     assert "scheduler paused" in out
     assert "scheduler resuming" in out
+
+
+@pytest.mark.asyncio
+async def test_heartbeat_stays_fresh_through_a_long_drain(tmp_path, db_session):
+    """A paused scheduler that is still finishing an import keeps renewing its
+    heartbeat until the import ends, so a long drain (minutes, in production)
+    never looks idle to the cleanup's heartbeat check."""
+    import asyncio
+
+    from app.services.retention import scheduler_is_idle
+
+    start = datetime(2026, 1, 1, tzinfo=UTC)
+    db_session.add(SchedulerLeader(id=LEADER_ROW_ID, holder="test-holder", heartbeat_at=start))
+    db_session.commit()
+    calls: list[str] = []
+    pause = tmp_path / "pause"
+    runtime = SchedulerRuntime(
+        holder="test-holder", on_pause=lambda: calls.append("pause"),
+        pause_file=str(pause), heartbeat_interval_seconds=1,
+    )
+    runtime._is_leader = True
+    runtime._scheduler.start(paused=True)
+    release = asyncio.Event()
+
+    async def long_import():
+        await release.wait()
+
+    task = asyncio.create_task(long_import())
+    runtime._active_tasks.add(task)
+    task.add_done_callback(runtime._active_tasks.discard)
+
+    pause.touch()
+    await runtime._heartbeat_tick()
+    assert calls == ["pause"]
+    drain = asyncio.create_task(runtime.shutdown())
+    await asyncio.sleep(2.5)
+
+    db_session.expire_all()
+    beat = db_session.get(SchedulerLeader, LEADER_ROW_ID).heartbeat_at.replace(tzinfo=UTC)
+    assert beat > start
+    assert not scheduler_is_idle(db_session, now=beat)
+    assert not drain.done()
+
+    release.set()
+    await drain
+    db_session.expire_all()
+    assert db_session.get(SchedulerLeader, LEADER_ROW_ID) is None

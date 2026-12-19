@@ -387,3 +387,142 @@ def test_execute_refused_unless_imports_are_paused(
     pause.touch()
     assert cli.main() == 0
     assert "refused" not in capsys.readouterr().out
+
+
+# --- imports must stay stopped for the whole run (review of 217b0c4) -------------------
+
+
+def _fake_proc(root, processes):
+    root.mkdir(parents=True, exist_ok=True)
+    for pid, argv in processes.items():
+        (root / str(pid)).mkdir(parents=True)
+        (root / str(pid) / "cmdline").write_bytes(b"\0".join(a.encode() for a in argv) + b"\0")
+    (root / "self").mkdir(exist_ok=True)
+    return str(root)
+
+
+def test_scheduler_processes_are_found_in_proc(tmp_path):
+    proc = _fake_proc(tmp_path / "proc", {
+        101: ["python", "-m", "app.scheduler"],
+        102: ["gunicorn", "app.main:app"],
+        103: ["bash", "-c", "grep app.scheduler log"],
+    })
+    assert retention.scheduler_process_ids(proc) == [101]
+    assert retention.scheduler_process_ids(str(tmp_path / "missing")) == []
+
+
+def test_quiescence_needs_switch_no_process_and_no_heartbeat(tmp_path, db_session):
+    pause = tmp_path / "pause"
+    empty_proc = _fake_proc(tmp_path / "proc", {})
+    busy_proc = _fake_proc(tmp_path / "proc2", {7: ["python", "-m", "app.scheduler"]})
+
+    problems = retention.quiescence_problems(db_session, pause_file=str(pause),
+                                             proc_root=empty_proc, now=NOW)
+    assert len(problems) == 1 and "pause file" in problems[0]
+
+    pause.touch()
+    assert retention.quiescence_problems(db_session, pause_file=str(pause),
+                                         proc_root=empty_proc, now=NOW) == []
+    # A draining scheduler is still a writer, whatever its heartbeat says.
+    problems = retention.quiescence_problems(db_session, pause_file=str(pause),
+                                             proc_root=busy_proc, now=NOW)
+    assert problems == ["scheduler process still running: [7]"]
+
+    db_session.add(SchedulerLeader(id=1, holder="h", heartbeat_at=NOW - timedelta(minutes=2)))
+    db_session.commit()
+    problems = retention.quiescence_problems(db_session, pause_file=str(pause),
+                                             proc_root=empty_proc, now=NOW)
+    assert problems and "heartbeat" in problems[0]
+    assert retention.quiescence_problems(db_session, pause_file="", proc_root=empty_proc,
+                                         now=NOW + timedelta(minutes=10))
+
+
+def _three_old_events(make_event, make_city):
+    city = make_city()
+    return [_old(make_event, city, canonical_url=f"https://example.com/q{i}").id
+            for i in range(3)]
+
+
+def test_removing_the_pause_file_stops_the_run_before_the_next_batch(
+    tmp_path, db_session, make_city, make_event, frozen_now
+):
+    ids = _three_old_events(make_event, make_city)
+    pause = tmp_path / "pause"
+    pause.touch()
+    guard = retention.quiescence_guard(
+        db_session, pause_file=str(pause), proc_root=_fake_proc(tmp_path / "proc", {})
+    )
+    calls = 0
+
+    def guard_then_remove_marker():
+        nonlocal calls
+        guard()
+        calls += 1
+        if calls == 1:
+            pause.unlink()  # someone resumes imports during the cleanup
+
+    with pytest.raises(PlanError, match="no longer paused"):
+        execute_events(db_session, ids, batch_size=1, now=NOW, guard=guard_then_remove_marker)
+    db_session.expire_all()
+    remaining = [i for i in ids if db_session.get(Event, i) is not None]
+    assert remaining == ids[1:]
+
+
+def test_a_scheduler_restart_mid_run_stops_it(tmp_path, db_session, make_city, make_event,
+                                             frozen_now):
+    ids = _three_old_events(make_event, make_city)
+    pause = tmp_path / "pause"
+    pause.touch()
+    proc_root = tmp_path / "proc"
+    guard = retention.quiescence_guard(db_session, pause_file=str(pause),
+                                       proc_root=_fake_proc(proc_root, {}))
+    calls = 0
+
+    def guard_then_restart():
+        nonlocal calls
+        guard()
+        calls += 1
+        if calls == 1:
+            # start.sh started a scheduler again: a process and a fresh heartbeat.
+            _fake_proc(proc_root, {55: ["python", "-m", "app.scheduler"]})
+            db_session.add(SchedulerLeader(id=1, holder="new", heartbeat_at=NOW))
+            db_session.commit()
+
+    with pytest.raises(PlanError, match="scheduler process still running"):
+        execute_events(db_session, ids, batch_size=1, now=NOW, guard=guard_then_restart)
+    db_session.expire_all()
+    assert [i for i in ids if db_session.get(Event, i) is not None] == ids[1:]
+
+
+def test_provenance_run_checks_the_guard_before_every_batch(db_session):
+    seen = []
+
+    def guard():
+        seen.append(len(seen))
+        if len(seen) == 2:
+            raise PlanError("imports are no longer paused: test")
+
+    with pytest.raises(PlanError):
+        execute_provenance(db_session, [1, 2, 3], batch_size=1, guard=guard)
+    assert seen == [0, 1]
+
+
+def test_room_to_write_uses_the_actual_checkpoint_result(db_session):
+    done = retention.CheckpointResult(busy=0, log_frames=40, checkpointed_frames=40)
+    stuck = retention.CheckpointResult(busy=1, log_frames=40, checkpointed_frames=12)
+    partial = retention.CheckpointResult(busy=0, log_frames=40, checkpointed_frames=12)
+    small, large = 1024, 1024 ** 3
+    retention.require_room_to_write(db_session, done, free=small)
+    retention.require_room_to_write(db_session, stuck, free=large)
+    retention.require_room_to_write(db_session, None, free=small)
+    for result in (stuck, partial):
+        with pytest.raises(PlanError, match="checkpoint did not finish"):
+            retention.require_room_to_write(db_session, result, free=small)
+
+
+def test_checkpoint_reports_sqlite_result(db_session):
+    result = retention.checkpoint(db_session)
+    if db_session.get_bind().dialect.name == "sqlite":
+        assert result is not None and result.busy == 0
+    else:
+        assert result is None
