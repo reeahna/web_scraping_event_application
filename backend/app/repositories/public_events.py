@@ -432,6 +432,26 @@ def _time_unknown(column):
     return or_(column.is_(None), column == time(0, 0))
 
 
+def _venue_key(event):
+    return func.lower(func.trim(func.coalesce(event.corrected_venue, event.venue, "")))
+
+
+def _overlapping_runs(other, event):
+    """Both events run over several days, their runs overlap, and they are at
+    the same venue (or either has none)."""
+    return and_(
+        other.end_date > other.start_date,
+        event.end_date > event.start_date,
+        other.start_date <= event.end_date,
+        event.start_date <= other.end_date,
+        or_(
+            _venue_key(other) == _venue_key(event),
+            _venue_key(other) == "",
+            _venue_key(event) == "",
+        ),
+    )
+
+
 def _without_repeat_listings(query, *, today: DateBound, filters: dict | None = None):
     """Leave out an event when an earlier-added public event has the same title
     (by Event.normalized_title, which ignores case and punctuation) on the same
@@ -439,6 +459,13 @@ def _without_repeat_listings(query, *, today: DateBound, filters: dict | None = 
 
     Two showings of a play on one day at different times both stay; the same
     showing on two sources becomes one card.
+
+    Multi-day listings repeat in another way: some calendars publish an
+    exhibition once per open day, each copy with its own run ("Beyond Gray
+    Walls", Dec 4 to Jan 29, Dec 7 to Feb 1, ...), and the site showed every
+    copy. A multi-day event is also left out when an earlier-added multi-day
+    event with the same title, in the same city and at the same venue (or with
+    no venue on either), overlaps its dates.
 
     `filters` are the visitor's filters (see _filter_conditions). Only a copy
     that passes them counts as "earlier": otherwise a filter that drops the
@@ -452,12 +479,17 @@ def _without_repeat_listings(query, *, today: DateBound, filters: dict | None = 
             other.id < Event.id,
             other.normalized_title == Event.normalized_title,
             other.normalized_title != "",
-            other.start_date == Event.start_date,
             other.city_id == Event.city_id,
             or_(
-                _time_unknown(other.start_time),
-                _time_unknown(Event.start_time),
-                other.start_time == Event.start_time,
+                and_(
+                    other.start_date == Event.start_date,
+                    or_(
+                        _time_unknown(other.start_time),
+                        _time_unknown(Event.start_time),
+                        other.start_time == Event.start_time,
+                    ),
+                ),
+                _overlapping_runs(other, Event),
             ),
             *_visible(other, other_website, today=today),
             *(_filter_conditions(other, today=today, **filters) if filters else ()),
