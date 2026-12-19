@@ -456,9 +456,8 @@ def _still_deletable(db: Session, ids: list[int], now: datetime) -> set[int]:
     return (expired - kept) & plan_ids
 
 
-# Below this much free space on the database's filesystem, a batch may only
-# start when the last checkpoint copied every WAL frame back (so the next
-# transaction reuses the WAL file instead of growing it).
+# No batch is written with less free space than this on the database's
+# filesystem (fail closed; reusing the WAL on a full disk is not relied on).
 MIN_FREE_BYTES = 16 * 1024 * 1024
 
 
@@ -492,24 +491,37 @@ def database_path(db: Session) -> str | None:
 
 
 def free_bytes(db: Session) -> int | None:
+    """Free bytes on the SQLite database file's filesystem; None for other
+    databases. Fails closed: an SQLite database whose file or filesystem
+    cannot be found raises PlanError rather than reading as "enough room"."""
+    if db.get_bind().dialect.name != "sqlite":
+        return None
     path = database_path(db)
     if path is None:
-        return None
-    return shutil.disk_usage(os.path.dirname(path) or ".").free
+        raise PlanError("cannot tell free disk space: the SQLite database has no file path")
+    try:
+        return shutil.disk_usage(os.path.dirname(path) or ".").free
+    except OSError as exc:
+        raise PlanError(f"cannot tell free disk space for {path}: {exc}") from exc
 
 
-def require_room_to_write(db: Session, result: CheckpointResult | None,
-                          *, min_free: int = MIN_FREE_BYTES,
-                          free: int | None = None) -> None:
-    """Fail closed when the disk is nearly full and the WAL cannot be reused."""
-    if result is None:
+def require_headroom(db: Session, *, min_free: int = MIN_FREE_BYTES,
+                     free: int | None = None) -> None:
+    """Fail closed unless the SQLite database's disk has real free space.
+
+    Checked before the run and before every batch. Reusing the existing WAL
+    on a full disk is never relied on: a finished checkpoint does not
+    guarantee the next transaction reuses it (a new reader can pin it, a
+    batch can outgrow it). Free space must come first (see
+    docs/disk-recovery.md).
+    """
+    if db.get_bind().dialect.name != "sqlite":
         return
     free = free_bytes(db) if free is None else free
-    if free is not None and free < min_free and not result.complete:
+    if free is None or free < min_free:
         raise PlanError(
-            f"only {free} bytes free and the checkpoint did not finish "
-            f"(busy={result.busy}, log={result.log_frames}, "
-            f"checkpointed={result.checkpointed_frames}); the next batch could not be written"
+            f"only {free} bytes free on the database disk; at least {min_free} are "
+            "required before any batch is written"
         )
 
 
@@ -628,78 +640,23 @@ def quiescence_guard(db: Session, *, pause_file: str,
     return guard
 
 
-def wal_bytes(db: Session) -> int | None:
-    path = database_path(db)
-    if path is None:
-        return None
-    try:
-        return os.path.getsize(path + "-wal")
-    except FileNotFoundError:
-        return 0
-
-
-def page_size(db: Session) -> int:
-    if db.get_bind().dialect.name != "sqlite":
-        return 4096  # only used to size SQLite WAL budgets
-    return int(db.execute(text("PRAGMA page_size")).scalar() or 4096)
-
-
-@dataclass
-class _Budget:
-    """How many ids the next batch may hold.
-
-    With room on the disk (MIN_FREE_BYTES or more) every batch has the
-    requested size. Below that, a batch must fit in half of the WAL file that
-    already exists, measured: the first low-space batch holds one id, each
-    committed batch's WAL frames (read from the checkpoint result just after
-    its commit) give the bytes one id costs, and the next batch is sized so
-    its expected frames take at most half of the current WAL file. A batch
-    that still runs out of space is rolled back whole by SQLite; the run
-    stops and reports what was committed before it."""
-
-    requested: int
-    bytes_per_id: float | None = None
-
-    def next_size(self, db: Session) -> int:
-        free = free_bytes(db)
-        if free is None or free >= MIN_FREE_BYTES:
-            return self.requested
-        if self.bytes_per_id is None:
-            return 1
-        room = (wal_bytes(db) or 0) // 2
-        fits = int(room // max(self.bytes_per_id, 1.0))
-        if fits < 1:
-            raise PlanError(
-                f"only {free} bytes free and one more id needs about "
-                f"{int(self.bytes_per_id)} WAL bytes, more than half the "
-                f"{wal_bytes(db)}-byte WAL; stopping before the disk fills"
-            )
-        return min(self.requested, fits)
-
-    def observe(self, db: Session, ids_in_batch: int,
-                result: CheckpointResult | None) -> None:
-        if result is None or result.log_frames <= 0 or ids_in_batch <= 0:
-            return
-        cost = result.log_frames * (page_size(db) + 24) / ids_in_batch
-        self.bytes_per_id = max(cost, self.bytes_per_id or 0.0)
-
-
 def _run_batches(db: Session, ids: list[int], *, batch_size: int,
                  guard: Callable[[], None] | None, report: ExecutionReport,
                  delete_batch: Callable[[list[int]], Callable[[], None] | None],
                  ) -> ExecutionReport:
-    """Shared batch loop. Each batch: take the write lock, run the guard under
-    it, let `delete_batch` re-check and delete, commit, checkpoint and check
-    the result. `delete_batch` returns None when nothing in the batch may go,
-    else a function that adds its counts to the report, called only once the
-    commit succeeded. Any error rolls the batch back and raises PlanError
-    carrying the report of what was committed."""
-    budget = _Budget(max(batch_size, 1))
+    """Shared batch loop. Each batch: require real free disk space, take the
+    write lock, run the guard under it, let `delete_batch` re-check and
+    delete, commit, checkpoint, and require free space again. `delete_batch`
+    returns None when nothing in the batch may go, else a function that adds
+    its counts to the report, called only once the commit succeeded. Any
+    error rolls the batch back and raises PlanError carrying the report of
+    what was committed."""
+    size = max(batch_size, 1)
     position = 0
     while position < len(ids):
+        chunk = ids[position:position + size]
         try:
-            size = budget.next_size(db)
-            chunk = ids[position:position + size]
+            require_headroom(db)
             lock_for_writing(db)
             if guard is not None:
                 guard()
@@ -719,9 +676,8 @@ def _run_batches(db: Session, ids: list[int], *, batch_size: int,
             raise PlanError(_stop_message(exc), report) from exc
         count()
         try:
-            result = checkpoint(db)
-            budget.observe(db, len(chunk), result)
-            require_room_to_write(db, result)
+            checkpoint(db)
+            require_headroom(db)
         except (PlanError, OperationalError) as exc:
             raise PlanError(
                 f"batch committed, then stopped: {_stop_message(exc)}", report

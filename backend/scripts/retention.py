@@ -14,12 +14,11 @@ summary.json) and prints the plan's sha256. Nothing is deleted.
     all of this again under that lock, and the run stops the moment it no
     longer holds. The run holds an exclusive maintenance lock file, which
     keeps the scheduler paused even if the pause file is removed;
-  * the disk has room: a checkpoint runs first and its actual result is
-    printed; with under 16 MiB free the run refuses (and later stops) unless
-    the checkpoint finished, and each batch is sized to fit in half of the
-    existing WAL file, measured from the batches before it (the first holds
-    one id). A batch that still runs out of space is rolled back whole; the
-    run stops and prints what was committed before it;
+  * the disk has real free space: at least 16 MiB on the database's
+    filesystem before the run and before every batch (unknown free space
+    counts as none). A checkpoint runs first and its result is printed. A
+    batch that runs out of space anyway is rolled back whole; the run stops
+    and prints what was committed before it;
   * --part names what was approved: events (cleanup A) or provenance (B).
 Every batch is re-checked against the whole policy before it is deleted.
 
@@ -50,7 +49,7 @@ from app.services.retention import (
     quiescence_guard,
     quiescence_problems,
     read_plan_ids,
-    require_room_to_write,
+    require_headroom,
     write_plan,
 )
 
@@ -89,14 +88,14 @@ def main() -> int:
             print("refused: imports are not paused: " + "; ".join(problems))
             print(f"pause with `touch {pause_file}` and wait until the scheduler has exited")
             return 2
-        result = checkpoint(db)
-        if result is not None:
-            print(
-                f"checkpoint: busy={result.busy} log={result.log_frames} "
-                f"checkpointed={result.checkpointed_frames} free_bytes={free_bytes(db)}"
-            )
         try:
-            require_room_to_write(db, result)
+            result = checkpoint(db)
+            if result is not None:
+                print(
+                    f"checkpoint: busy={result.busy} log={result.log_frames} "
+                    f"checkpointed={result.checkpointed_frames} free_bytes={free_bytes(db)}"
+                )
+            require_headroom(db)
         except PlanError as exc:
             print(f"refused: {exc}")
             return 2

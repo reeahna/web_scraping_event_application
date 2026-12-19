@@ -544,19 +544,6 @@ def test_provenance_run_checks_the_guard_before_every_batch(db_session):
     assert seen == [0, 1]
 
 
-def test_room_to_write_uses_the_actual_checkpoint_result(db_session):
-    done = retention.CheckpointResult(busy=0, log_frames=40, checkpointed_frames=40)
-    stuck = retention.CheckpointResult(busy=1, log_frames=40, checkpointed_frames=12)
-    partial = retention.CheckpointResult(busy=0, log_frames=40, checkpointed_frames=12)
-    small, large = 1024, 1024 ** 3
-    retention.require_room_to_write(db_session, done, free=small)
-    retention.require_room_to_write(db_session, stuck, free=large)
-    retention.require_room_to_write(db_session, None, free=small)
-    for result in (stuck, partial):
-        with pytest.raises(PlanError, match="checkpoint did not finish"):
-            retention.require_room_to_write(db_session, result, free=small)
-
-
 def test_checkpoint_reports_sqlite_result(db_session):
     result = retention.checkpoint(db_session)
     if db_session.get_bind().dialect.name == "sqlite":
@@ -636,55 +623,7 @@ def test_maintenance_lock_is_exclusive_and_removed_on_exit(tmp_path):
         pass
 
 
-# --- low disk space: measured batch budget, interruption, partial reports -------------
-
-
-def test_budget_is_unlimited_with_room_and_measured_without(db_session, monkeypatch):
-    free = {"bytes": 1024 ** 3}
-    monkeypatch.setattr(retention, "free_bytes", lambda db: free["bytes"])
-    monkeypatch.setattr(retention, "wal_bytes", lambda db: 4_000_000)
-    monkeypatch.setattr(retention, "page_size", lambda db: 4096)
-    budget = retention._Budget(200)
-    assert budget.next_size(db_session) == 200
-
-    free["bytes"] = 1024
-    assert budget.next_size(db_session) == 1  # nothing measured yet: one id
-    # That id wrote 25 frames: about 103 KB. Half of a 4 MB WAL fits 19 more.
-    budget.observe(db_session, 1, retention.CheckpointResult(0, 25, 25))
-    assert budget.next_size(db_session) == 19
-    # A costlier batch later raises the estimate (never lowers it).
-    budget.observe(db_session, 19, retention.CheckpointResult(0, 19 * 50, 19 * 50))
-    assert budget.next_size(db_session) == 9
-    budget.observe(db_session, 9, retention.CheckpointResult(0, 9, 9))
-    assert budget.next_size(db_session) == 9
-
-    monkeypatch.setattr(retention, "wal_bytes", lambda db: 100_000)
-    with pytest.raises(PlanError, match="stopping before the disk fills"):
-        budget.next_size(db_session)
-
-
-def test_low_space_run_starts_with_one_id_and_grows_from_measurements(
-    db_session, make_city, make_event, frozen_now, monkeypatch
-):
-    ids = _three_old_events(make_event, make_city)
-    monkeypatch.setattr(retention, "free_bytes", lambda db: 1024)
-    monkeypatch.setattr(retention, "wal_bytes", lambda db: 10_000_000)
-    monkeypatch.setattr(retention, "checkpoint",
-                        lambda db: retention.CheckpointResult(0, 10, 10))
-    sizes = []
-    real = retention._Budget.next_size
-
-    def spy(self, db):
-        size = real(self, db)
-        sizes.append(size)
-        return size
-
-    monkeypatch.setattr(retention._Budget, "next_size", spy)
-    report = execute_events(db_session, ids, batch_size=200, now=NOW)
-    assert report.events_deleted == 3
-    # One id first; then 10 frames (about 41 KB) per id against half of a
-    # 10 MB WAL allows 121, capped to the 2 ids left by the list itself.
-    assert sizes == [1, 121]
+# --- low disk space: real headroom required, interruption, partial reports -----------
 
 
 def test_disk_full_mid_batch_rolls_it_back_and_reports_what_was_committed(
@@ -723,17 +662,47 @@ def test_disk_full_mid_batch_rolls_it_back_and_reports_what_was_committed(
         assert db_session.query(EventProvenance).filter_by(event_id=event_id).count() == 1
 
 
-def test_a_failed_checkpoint_after_commit_reports_the_committed_batch(
+def test_free_space_running_out_after_a_commit_reports_the_committed_batch(
     db_session, make_city, make_event, frozen_now, monkeypatch
 ):
+    if db_session.get_bind().dialect.name != "sqlite":
+        pytest.skip("SQLite free-space check")
     ids = _three_old_events(make_event, make_city)
-    monkeypatch.setattr(retention, "free_bytes", lambda db: 1024)
-    monkeypatch.setattr(retention, "wal_bytes", lambda db: 10_000_000)
-    monkeypatch.setattr(retention, "checkpoint",
-                        lambda db: retention.CheckpointResult(1, 10, 3))
+    readings = iter([1024 ** 3, 1024])  # room for batch 1, then almost none
+
+    monkeypatch.setattr(retention, "free_bytes", lambda db: next(readings))
     with pytest.raises(PlanError, match="batch committed, then stopped") as stopped:
-        execute_events(db_session, ids, batch_size=200, now=NOW)
+        execute_events(db_session, ids, batch_size=1, now=NOW)
     assert stopped.value.report.events_deleted == 1
     db_session.expire_all()
     assert db_session.get(Event, ids[0]) is None
     assert db_session.get(Event, ids[1]) is not None
+
+
+def test_no_batch_without_real_headroom(db_session, make_city, make_event, frozen_now,
+                                        monkeypatch):
+    if db_session.get_bind().dialect.name != "sqlite":
+        pytest.skip("SQLite free-space check")
+    ids = _three_old_events(make_event, make_city)
+    monkeypatch.setattr(retention, "free_bytes", lambda db: retention.MIN_FREE_BYTES - 1)
+    with pytest.raises(PlanError, match="bytes free on the database disk") as stopped:
+        execute_events(db_session, ids, batch_size=200, now=NOW)
+    assert stopped.value.report.events_deleted == 0
+    db_session.expire_all()
+    assert all(db_session.get(Event, i) is not None for i in ids)
+
+
+def test_unknown_free_space_fails_closed(db_session, monkeypatch):
+    if db_session.get_bind().dialect.name != "sqlite":
+        assert retention.free_bytes(db_session) is None
+        retention.require_headroom(db_session)  # other databases: not applicable
+        return
+    monkeypatch.setattr(retention, "database_path", lambda db: None)
+    with pytest.raises(PlanError, match="cannot tell free disk space"):
+        retention.require_headroom(db_session)
+    monkeypatch.setattr(retention, "database_path", lambda db: "/nonexistent/dir/app.db")
+    with pytest.raises(PlanError, match="cannot tell free disk space"):
+        retention.free_bytes(db_session)
+    with pytest.raises(PlanError):
+        retention.require_headroom(db_session, free=retention.MIN_FREE_BYTES - 1)
+    retention.require_headroom(db_session, free=retention.MIN_FREE_BYTES)

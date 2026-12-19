@@ -142,36 +142,27 @@ resumes imports within seconds, and a container restart clears `/tmp`, so
 imports never stay paused by accident. `SCHEDULER_PAUSE_FILE` moves the file;
 empty turns the switch off.
 
-### 5. Room for the first deletes (go/no-go: some free space, or a reusable WAL)
+### 5. Free space first (go/no-go: at least 16 MiB free on /data)
 
-On a disk with 0 bytes free a delete fails unless it fits in the existing WAL
-file, and SQLite reuses that file only after a checkpoint has copied every
-committed frame back into the database (tested Dec 19: with a reusable WAL,
-batches of 200 deletes each followed by a passive checkpoint ran to the end;
-without it the first delete failed). Check, reading only:
+`execute` writes no batch unless the database's filesystem has at least
+16 MiB free, checked before the run, before every batch and after every
+commit; free space it cannot read counts as none. On a full disk, reusing the
+existing WAL is not relied on: a delete fails unless it fits in that file,
+and even a finished checkpoint does not guarantee the next transaction reuses
+it (a new reader can pin it, a batch can outgrow it). Tested Dec 19: with 0
+bytes free and no reusable WAL the first delete failed. So space comes from
+outside the cleanup, and growing the disk is the dependable way ($0.25 per GB
+per month, no downtime, cannot shrink; a paid change that needs the owner's
+approval).
 
-```bash
-python scripts/wal_check.py /data/app.db
-```
+`python scripts/wal_check.py /data/app.db` (read-only) still reports whether a
+checkpoint could finish without growing the file. That is information only,
+never permission to run.
 
-Exit 0 is an estimate that a checkpoint needs no new space, so small batches
-could run in the existing WAL (4.3 MB on Dec 18). It is not an authorization:
-`execute` runs the real checkpoint first, prints its result (busy, log and
-checkpointed frames) and the free bytes, and with under 16 MiB free it refuses,
-or stops after a batch, unless that checkpoint finished.
-
-A finished checkpoint still does not guarantee the next batch reuses the WAL
-(a new reader can pin it, and a batch can outgrow it). So below 16 MiB free,
-batches are budgeted from measurements: the first holds one id, each committed
-batch's WAL frames give the cost of one id, and the next batch is sized to use
-at most half of the existing WAL file. If no single id fits, the run stops. A
-batch that runs out of space anyway is rolled back whole by SQLite; the run
-stops and prints what earlier batches committed (they stay deleted). A
-checkpoint that fails after a commit is reported the same way, with that
-batch counted as committed. Exit 1 means the checkpoint needs the file to
-grow (it prints how much), so space must come from elsewhere first. Growing the
-disk ($0.25 per GB per month, no downtime, cannot shrink) is the dependable
-option; it is a paid change and needs the owner's approval.
+A batch that runs out of space anyway is rolled back whole by SQLite; the run
+stops and prints what earlier batches committed (they stay deleted). A stop
+after a commit (the checkpoint, or free space falling below the minimum) is
+reported the same way, with that batch counted as committed.
 
 ### 6. Delete (go/no-go per part)
 
