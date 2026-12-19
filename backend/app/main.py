@@ -20,6 +20,7 @@ from app.core.exceptions import (
     unhandled_exception_handler,
 )
 from app.core.logging import configure_logging, get_logger
+from app.core.maintenance import DatabaseOfflineMiddleware
 from app.core.middleware import (
     CorrelationIdMiddleware,
     HeadAsGetMiddleware,
@@ -132,6 +133,9 @@ app.add_middleware(HeadAsGetMiddleware)
 app.add_middleware(site_visits.VisitTrackingMiddleware)
 # Outermost, so the memory watch sees every request still being handled.
 app.add_middleware(InFlightRequests)
+# Outside everything else: in database offline mode (app.core.maintenance)
+# no inner middleware or route runs, so nothing opens the database.
+app.add_middleware(DatabaseOfflineMiddleware)
 
 app.add_exception_handler(AppError, app_error_handler)
 app.add_exception_handler(NotAuthenticatedError, not_authenticated_handler)

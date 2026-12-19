@@ -26,7 +26,8 @@ async def _run() -> None:
     stop = asyncio.Event()
     # A memory recycle stops the process the same way a signal does; start.sh
     # then starts a fresh one.
-    runtime = SchedulerRuntime(on_recycle=stop.set)
+    # The pause switch (settings.scheduler_pause_file) stops it the same way.
+    runtime = SchedulerRuntime(on_recycle=stop.set, on_pause=stop.set)
 
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGINT, signal.SIGTERM):
@@ -35,6 +36,13 @@ async def _run() -> None:
         with contextlib.suppress(NotImplementedError):
             loop.add_signal_handler(sig, stop.set)
 
+    if runtime.pause_switch_on():
+        # start.sh checks first, but the file can appear in between.
+        logger.info(
+            "scheduler paused (%s or %s exists); not starting",
+            runtime.pause_file(), runtime.maintenance_lock_file(),
+        )
+        return
     runtime.start()
     logger.info("scheduler process running; waiting for shutdown signal")
     try:

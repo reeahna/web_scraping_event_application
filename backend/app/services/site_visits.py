@@ -278,6 +278,10 @@ def flush() -> None:
     """Write everything buffered to the database. Never raises: a failed
     write is logged and those counts are dropped rather than breaking a page."""
     global _visitors, _pages, _last_flush
+    from app.core.maintenance import database_offline
+
+    if database_offline():
+        return  # the database may be mid-swap; keep the counts for later
     with _flush_lock:
         with _buffer_lock:
             visitors, pages = _visitors, _pages

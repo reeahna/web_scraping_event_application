@@ -108,6 +108,21 @@ class Settings(BaseSettings):
     memory_log_seconds: int = 3600
     scheduler_recycle_rss_mb: int = 250
     scheduler_recycle_min_uptime_seconds: int = 3600
+    # Pausing imports without a restart (docs/disk-recovery.md): while this file
+    # exists the scheduler stops itself gracefully at its next heartbeat and
+    # start.sh does not start it again. Removing the file resumes imports
+    # within seconds. It lives in /tmp, so a container restart also resumes.
+    # Empty turns the switch off. start.sh reads SCHEDULER_PAUSE_FILE too.
+    scheduler_pause_file: str = "/tmp/bulletin-scheduler.pause"
+    # Held by scripts/retention.py execute for its whole run (O_EXCL, removed
+    # on exit). Imports stay paused while it exists, like the pause file, so
+    # removing the pause file mid-cleanup cannot restart the scheduler.
+    maintenance_lock_file: str = "/tmp/bulletin-maintenance.lock"
+    # Database offline mode (app.core.maintenance): while this file exists the
+    # site shows a maintenance page, closes its database connections and the
+    # scheduler stays paused, so scripts/db_swap.py can replace the database
+    # file without a restart. Empty turns it off.
+    db_offline_file: str = "/tmp/bulletin-db-offline"
     # The web worker restarts itself once it is over `web_recycle_rss_mb`
     # after at least `web_recycle_min_uptime_seconds`. 0 (the default) turns
     # that off; start.sh turns it on, because only there does a gunicorn
