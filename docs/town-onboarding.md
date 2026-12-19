@@ -561,3 +561,4 @@ Waiting on you: <only exceptions, one line each with the decision needed, or "no
 - `docs/scheduler.md`: schedules, the daily check baseline and freshness.
 - `docs/extraction-patterns.md`: what each detected pattern reads.
 - `backend/data/college_towns/README.md`: the file format the push uses.
+- `docs/town-expansion-plan.md`: proposed order and gates for the waiting town packages.
