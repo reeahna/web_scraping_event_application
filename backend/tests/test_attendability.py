@@ -1274,7 +1274,6 @@ def test_dec17_lookalikes_are_kept(title):
         ("TIAA Retirement Planning Seminar", INTERNAL),
         ("Meet with a TIAA consultant: faculty and staff", INTERNAL),
         ("Retirement Planning Seminar with TIAA", INTERNAL),
-        ("Smart Investing for Beginners (By TIAA)", INTERNAL),
         ("Voice Studio Class - Andr\u00e9 Chiang", INTERNAL),
         ("Piano Studio Class", INTERNAL),
         ("Winter Holiday", DEADLINE),
@@ -1300,6 +1299,10 @@ def test_dec18_titles_are_left_out(title, reason):
         "TIAA Bank Field Tailgate",
         "Community Concert (By TIAA)",
         "Holiday Gala (by TIAA)",
+        # Second review of #186: a money workshop by TIAA with no employee
+        # wording may be open to students.
+        "Money Habits for College Students (By TIAA)",
+        "Budgeting Basics for Students (By TIAA)",
     ],
 )
 def test_dec18_lookalikes_are_kept(title):
