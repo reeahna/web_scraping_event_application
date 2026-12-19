@@ -325,9 +325,11 @@ _SERVICE_TITLE = _rx(
     # A library bookmobile's stop: "Dottie Stop: Hy-Vee".
     r"^\s*dottie stop\b|"
     # A retirement plan provider's session for employees: "Build smart financial
-    # habits for success (By TIAA)". A music school's weekly studio class for one
-    # teacher's students: "Voice Studio Class - Andre Chiang".
-    r"\b(by|with|from) tiaa\b|^\s*tiaa\b|"
+    # habits for success (By TIAA)", or a TIAA title naming retirement or staff.
+    # A music school's weekly studio class for one teacher's students: "Voice
+    # Studio Class - Andre Chiang".
+    r"\(\s*by tiaa\s*\)\s*$|"
+    r"\btiaa\b(?=.*(\b(retirement|benefits?|employees?|faculty|staff)\b|\b403\(?b))|"
     r"^\s*(voice|piano|violin|viola|cello|bass|guitar|flute|oboe|clarinet|bassoon|saxophone|"
     r"trumpet|horn|trombone|tuba|percussion|organ|harp|jazz) studio class\b|"
     r"\b(career coaching|study tables?|tutoring hours|writing (center|tutor)|advising hours)\b|"
