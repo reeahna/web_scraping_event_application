@@ -1,5 +1,7 @@
 from datetime import UTC, datetime, time, timedelta
 
+import pytest
+
 TODAY = datetime.now(UTC).date()
 TOMORROW = TODAY + timedelta(days=1)
 
@@ -200,13 +202,43 @@ class TestEmptyState:
         assert "1 upcoming event in" in resp.text
         assert "See everything coming up in" in resp.text
 
+    @pytest.mark.parametrize("view", ["", "map"])
     def test_page_past_the_end_links_back_to_page_one(
-        self, client, make_city, make_website, make_event
+        self, client, make_city, make_website, make_event, make_category, view
     ):
-        city, _, _ = _visible_event(make_city, make_website, make_event, title="Present Event")
-        resp = client.get(f"{_listing(city)}?page=50")
+        """The link goes to page one of the same list: the search, the other
+        filters and the map view all survive, and the page it opens lists the
+        events."""
+        import html as _html
+        import re as _re
+        from urllib.parse import parse_qs, urlparse
+
+        category = make_category(name="Kept Category", slug="kept-category")
+        city, _, _ = _visible_event(
+            make_city, make_website, make_event, title="Present Event", category=category
+        )
+        query = f"q=Present&category_id={category.id}&page=50"
+        if view:
+            query += f"&view={view}"
+        resp = client.get(f"{_listing(city)}?{query}")
         assert "This page is past the end of the list" in resp.text
-        assert "Back to the first page" in resp.text
+        href = _html.unescape(
+            _re.search(r'<a href="([^"]+)" class="filter-clear-link">Back to the first page',
+                       resp.text).group(1)
+        )
+        target = urlparse(href)
+        params = parse_qs(target.query)
+        assert target.path == _listing(city)
+        assert params["q"] == ["Present"]
+        assert params["category_id"] == [str(category.id)]
+        assert "page" not in params
+        assert params.get("view") == (["map"] if view else None)
+
+        first = client.get(href)
+        assert first.status_code == 200
+        assert "past the end of the list" not in first.text
+        assert "Present Event" in first.text
+        assert ('id="event-map"' in first.text) == bool(view)
 
     def test_events_present_hides_empty_state(self, client, make_city, make_website, make_event):
         city, _, _ = _visible_event(make_city, make_website, make_event, title="Present Event")

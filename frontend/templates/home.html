@@ -282,7 +282,7 @@
     {% elif total %}
     <h3>This page is past the end of the list</h3>
     <p>There {{ "is" if total == 1 else "are" }} {{ total }} matching event{{ "s" if total != 1 }}, on fewer pages than this.</p>
-    <p class="empty-state-actions"><a href="{{ base_path }}?{{ query_string }}" class="filter-clear-link">Back to the first page</a></p>
+    <p class="empty-state-actions"><a href="{{ base_path }}?{{ query_string }}{% if filters.view == 'map' %}{{ sep }}view=map{% endif %}" class="filter-clear-link">Back to the first page</a></p>
     {% elif filters.q and active_filters == 1 and not town.window %}
     <h3>No events match “{{ filters.q }}”</h3>
     <p>Search looks at event titles and venues. Try a shorter word, or check the spelling.</p>

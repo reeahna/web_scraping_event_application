@@ -128,7 +128,13 @@
       return r.json();
     })
     .then(function (data) {
-      var points = (data && data.points) || [];
+      // Only a {"points": [...]} answer is a map. Anything else (an error
+      // page, a proxy's HTML, a changed shape) is a failure to load, never
+      // "no events have a location".
+      if (!data || typeof data !== "object" || !Array.isArray(data.points)) {
+        throw new Error("map response has no points list");
+      }
+      var points = data.points;
       if (note) {
         note.textContent = readyText;
       }
