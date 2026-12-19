@@ -1273,6 +1273,8 @@ def test_dec17_lookalikes_are_kept(title):
         ("Build smart financial habits for success (By TIAA)", INTERNAL),
         ("TIAA Retirement Planning Seminar", INTERNAL),
         ("Meet with a TIAA consultant: faculty and staff", INTERNAL),
+        ("Retirement Planning Seminar with TIAA", INTERNAL),
+        ("Smart Investing for Beginners (By TIAA)", INTERNAL),
         ("Voice Studio Class - Andr\u00e9 Chiang", INTERNAL),
         ("Piano Studio Class", INTERNAL),
         ("Winter Holiday", DEADLINE),
@@ -1296,6 +1298,8 @@ def test_dec18_titles_are_left_out(title, reason):
         "Holiday Market with TIAA",
         "Community Art Walk sponsored by TIAA",
         "TIAA Bank Field Tailgate",
+        "Community Concert (By TIAA)",
+        "Holiday Gala (by TIAA)",
     ],
 )
 def test_dec18_lookalikes_are_kept(title):
