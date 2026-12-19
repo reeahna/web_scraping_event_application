@@ -150,7 +150,7 @@ def test_an_exhibition_published_once_per_open_day_is_listed_once(
                  venue="MAXWELL HALL")
     _run(make_event, city, museum, "Beyond Gray Walls", "https://iu/2", -12, 56,
          venue="Maxwell Hall")
-    _run(make_event, city, museum, "Beyond Gray Walls", "https://iu/3", -1, 56,
+    _run(make_event, city, museum, "Beyond Gray Walls", "https://iu/3", -9, 56,
          venue="MAXWELL HALL")
 
     assert _listed(db_session) == [("Beyond Gray Walls", museum.id)]
@@ -163,7 +163,7 @@ def test_a_later_copy_shows_once_the_earlier_run_has_ended(
 ):
     city, gallery, _ = _setup(make_city, make_website)
     _run(make_event, city, gallery, "Ozolins and Nelson", "https://soag/1", -31, 30)
-    _run(make_event, city, gallery, "Ozolins and Nelson", "https://soag/2", -20, 30)
+    _run(make_event, city, gallery, "Ozolins and Nelson", "https://soag/2", -28, 30)
 
     assert _listed(db_session) == [("Ozolins and Nelson", gallery.id)]
     [shown] = list_public_events(db_session, today=TODAY)[0]
@@ -218,20 +218,50 @@ def test_overlapping_runs_from_different_sources_times_or_venues_stay(
 def test_a_chain_of_overlapping_copies_still_covers_every_date(
     db_session, make_city, make_website, make_event
 ):
-    # A overlaps B and B overlaps C, but A does not overlap C. The site shows A;
-    # a visitor looking at dates after A ends sees B, and after B ends, C.
+    # Copies every four days: the first does not overlap the last. The site
+    # shows the first; a visitor looking at dates after it ends sees the next
+    # copy still running.
     city, gallery, _ = _setup(make_city, make_website)
-    _run(make_event, city, gallery, "Salon", "https://soag/a", 0, 20, venue="SOAG")
-    _run(make_event, city, gallery, "Salon", "https://soag/b", 10, 20, venue="SOAG")
-    _run(make_event, city, gallery, "Salon", "https://soag/c", 25, 20, venue="SOAG")
+    for start in range(0, 28, 4):
+        _run(make_event, city, gallery, "Salon", f"https://soag/{start}", start, 20,
+             venue="SOAG")
 
     def shown(**filters):
         events, _, _ = list_public_events(db_session, today=TODAY, **filters)
         return [e.canonical_url for e in events]
 
-    assert shown() == ["https://soag/a"]
-    assert shown(date_from=TODAY + timedelta(days=21)) == ["https://soag/b"]
-    assert shown(date_from=TODAY + timedelta(days=31)) == ["https://soag/c"]
+    assert shown() == ["https://soag/0"]
+    assert shown(date_from=TODAY + timedelta(days=21)) == ["https://soag/4"]
+    assert shown(date_from=TODAY + timedelta(days=41)) == ["https://soag/24"]
+
+
+def test_a_weekly_club_listed_through_one_end_date_is_listed_once(
+    db_session, make_city, make_website, make_event
+):
+    # Purdue BoilerLink lists "ES@P Open Circuit" from each meeting through
+    # Apr 24, weeks apart.
+    city, club, _ = _setup(make_city, make_website)
+    _run(make_event, city, club, "ES@P Open Circuit", "https://bl/1", -60, 160, venue="MSEE")
+    _run(make_event, city, club, "ES@P Open Circuit", "https://bl/2", -46, 146, venue="MSEE")
+    _run(make_event, city, club, "ES@P Open Circuit", "https://bl/3", -18, 118, venue="MSEE")
+
+    assert _listed(db_session) == [("ES@P Open Circuit", club.id)]
+
+
+def test_back_to_back_long_sessions_stay(db_session, make_city, make_website, make_event):
+    # Second review of #190: three-week camp or course sessions from one source,
+    # same title, time and venue, that overlap but are not one run republished.
+    city, gallery, _ = _setup(make_city, make_website)
+    # Same length, starting a week apart.
+    _run(make_event, city, gallery, "Summer Camp", "https://camp/a", 1, 21, venue="Studio")
+    _run(make_event, city, gallery, "Summer Camp", "https://camp/b", 8, 21, venue="Studio")
+    # Different length and a different end date, starting days apart.
+    _run(make_event, city, gallery, "Drawing Course", "https://course/a", 1, 21,
+         venue="Studio")
+    _run(make_event, city, gallery, "Drawing Course", "https://course/b", 3, 28,
+         venue="Studio")
+
+    assert len(_listed(db_session)) == 4
 
 
 def test_overlapping_short_sessions_from_one_source_stay(

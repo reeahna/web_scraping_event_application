@@ -468,13 +468,40 @@ def _days_between_sqlite(element, compiler, **kw):
 LONG_RUN_DAYS = 14
 
 
+# Copies of a run published once per open day start a few days apart: a
+# gallery closed Monday to Wednesday leaves a four-day gap.
+REPUBLISHED_START_GAP_DAYS = 4
+
+
 def _overlapping_runs(other, event):
     """Copies of one long run: both events run for LONG_RUN_DAYS or more,
     their runs overlap, and they come from the same source with the same start
     time (or none on both) and the same venue (or none on both). Shorter runs,
     different sources, times or venues, or a venue on only one side, keep
-    both."""
+    both.
+
+    The two runs must also match one of the two shapes seen on live
+    calendars, since a camp or course can run its sessions back to back:
+
+    - the same end date (a weekly club listed "through Apr 24" from each
+      meeting: Purdue's "ES@P Open Circuit"), or
+    - the same length, starting at most REPUBLISHED_START_GAP_DAYS apart (one
+      exhibition published once per open day: "Beyond Gray Walls", Dec 4 to
+      Jan 29, Dec 7 to Feb 1, ...).
+
+    Same-length sessions a week apart, or runs that differ in both length
+    and end date, keep both."""
+    start_gap = _days_between(other.start_date, event.start_date)
     return and_(
+        or_(
+            other.end_date == event.end_date,
+            and_(
+                _days_between(other.start_date, other.end_date)
+                == _days_between(event.start_date, event.end_date),
+                start_gap <= REPUBLISHED_START_GAP_DAYS,
+                start_gap >= -REPUBLISHED_START_GAP_DAYS,
+            ),
+        ),
         other.website_id == event.website_id,
         _days_between(other.start_date, other.end_date) >= LONG_RUN_DAYS,
         _days_between(event.start_date, event.end_date) >= LONG_RUN_DAYS,
