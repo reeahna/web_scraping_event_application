@@ -131,3 +131,149 @@ def test_a_filter_that_drops_the_kept_copy_shows_the_other_one(
         {"search": "Night!"},
     ):
         assert _listed(db_session, **filters) == [("Jazz Night!", bureau.id)], filters
+
+
+def _run(make_event, city, site, title, url, start, days, **values):
+    return _event(
+        make_event, city, site, title, url, start_date=TODAY + timedelta(days=start),
+        end_date=TODAY + timedelta(days=start + days), start_time=time(17), **values,
+    )
+
+
+def test_an_exhibition_published_once_per_open_day_is_listed_once(
+    db_session, make_city, make_website, make_event
+):
+    # events.iu.edu lists "Beyond Gray Walls" once per open day, each copy with
+    # its own eight-week run.
+    city, museum, _ = _setup(make_city, make_website)
+    first = _run(make_event, city, museum, "Beyond Gray Walls", "https://iu/1", -15, 56,
+                 venue="MAXWELL HALL")
+    _run(make_event, city, museum, "Beyond Gray Walls", "https://iu/2", -12, 56,
+         venue="Maxwell Hall")
+    _run(make_event, city, museum, "Beyond Gray Walls", "https://iu/3", -9, 56,
+         venue="MAXWELL HALL")
+
+    assert _listed(db_session) == [("Beyond Gray Walls", museum.id)]
+    assert upcoming_counts_by_city(db_session, today=TODAY) == {city.id: 1}
+    assert public_event_ids(db_session, today=TODAY, limit=10) == [first.id]
+
+
+def test_a_later_copy_shows_once_the_earlier_run_has_ended(
+    db_session, make_city, make_website, make_event
+):
+    city, gallery, _ = _setup(make_city, make_website)
+    _run(make_event, city, gallery, "Ozolins and Nelson", "https://soag/1", -31, 30)
+    _run(make_event, city, gallery, "Ozolins and Nelson", "https://soag/2", -28, 30)
+
+    assert _listed(db_session) == [("Ozolins and Nelson", gallery.id)]
+    [shown] = list_public_events(db_session, today=TODAY)[0]
+    assert shown.canonical_url == "https://soag/2"
+
+
+def test_separate_runs_and_other_venues_both_stay(
+    db_session, make_city, make_website, make_event
+):
+    city, gallery, bureau = _setup(make_city, make_website)
+    # Two camps of the same name a week apart: the runs do not overlap.
+    _run(make_event, city, gallery, "Winter Camp", "https://camp/1", 1, 4)
+    _run(make_event, city, gallery, "Winter Camp", "https://camp/2", 8, 4)
+    # The same title at two venues at once.
+    _run(make_event, city, bureau, "Holiday Lights", "https://lights/park", 1, 20,
+         venue="Bryan Park")
+    _run(make_event, city, bureau, "Holiday Lights", "https://lights/zoo", 2, 20,
+         venue="City Zoo")
+
+    assert len(_listed(db_session)) == 4
+
+
+def test_a_one_day_event_inside_a_run_stays(
+    db_session, make_city, make_website, make_event
+):
+    city, gallery, _ = _setup(make_city, make_website)
+    _run(make_event, city, gallery, "Open Studio", "https://studio/run", -2, 30)
+    _event(make_event, city, gallery, "Open Studio", "https://studio/day",
+           start_date=TOMORROW, start_time=time(19))
+
+    assert len(_listed(db_session)) == 2
+
+
+def test_overlapping_runs_from_different_sources_times_or_venues_stay(
+    db_session, make_city, make_website, make_event
+):
+    # Review of #190: only copies of one long run collapse.
+    city, gallery, bureau = _setup(make_city, make_website)
+    _run(make_event, city, gallery, "Winter Camp", "https://gallery/camp", 1, 20, venue="Hall")
+    # Another source's listing of a same-named run.
+    _run(make_event, city, bureau, "Winter Camp", "https://bureau/camp", 2, 20, venue="Hall")
+    # A morning session and an evening session of the same camp.
+    _event(make_event, city, gallery, "Winter Camp", "https://gallery/camp-am",
+           start_date=TODAY + timedelta(days=1), end_date=TODAY + timedelta(days=21),
+           start_time=time(9), venue="Hall")
+    # A copy with no venue does not hide a run at a known venue, or the reverse.
+    _run(make_event, city, gallery, "Winter Camp", "https://gallery/camp-tbd", 3, 20)
+
+    assert len(_listed(db_session)) == 4
+
+
+def test_a_chain_of_overlapping_copies_still_covers_every_date(
+    db_session, make_city, make_website, make_event
+):
+    # Copies every four days: the first does not overlap the last. The site
+    # shows the first; a visitor looking at dates after it ends sees the next
+    # copy still running.
+    city, gallery, _ = _setup(make_city, make_website)
+    for start in range(0, 28, 4):
+        _run(make_event, city, gallery, "Salon", f"https://soag/{start}", start, 20,
+             venue="SOAG")
+
+    def shown(**filters):
+        events, _, _ = list_public_events(db_session, today=TODAY, **filters)
+        return [e.canonical_url for e in events]
+
+    assert shown() == ["https://soag/0"]
+    assert shown(date_from=TODAY + timedelta(days=21)) == ["https://soag/4"]
+    assert shown(date_from=TODAY + timedelta(days=41)) == ["https://soag/24"]
+
+
+def test_a_weekly_club_listed_through_one_end_date_is_listed_once(
+    db_session, make_city, make_website, make_event
+):
+    # Purdue BoilerLink lists "ES@P Open Circuit" from each meeting through
+    # Apr 24, weeks apart.
+    city, club, _ = _setup(make_city, make_website)
+    _run(make_event, city, club, "ES@P Open Circuit", "https://bl/1", -60, 160, venue="MSEE")
+    _run(make_event, city, club, "ES@P Open Circuit", "https://bl/2", -46, 146, venue="MSEE")
+    _run(make_event, city, club, "ES@P Open Circuit", "https://bl/3", -18, 118, venue="MSEE")
+
+    assert _listed(db_session) == [("ES@P Open Circuit", club.id)]
+
+
+def test_back_to_back_long_sessions_stay(db_session, make_city, make_website, make_event):
+    # Second review of #190: three-week camp or course sessions from one source,
+    # same title, time and venue, that overlap but are not one run republished.
+    city, gallery, _ = _setup(make_city, make_website)
+    # Same length, starting a week apart.
+    _run(make_event, city, gallery, "Summer Camp", "https://camp/a", 1, 21, venue="Studio")
+    _run(make_event, city, gallery, "Summer Camp", "https://camp/b", 8, 21, venue="Studio")
+    # Different length and a different end date, starting days apart.
+    _run(make_event, city, gallery, "Drawing Course", "https://course/a", 1, 21,
+         venue="Studio")
+    _run(make_event, city, gallery, "Drawing Course", "https://course/b", 3, 28,
+         venue="Studio")
+
+    assert len(_listed(db_session)) == 4
+
+
+def test_overlapping_short_sessions_from_one_source_stay(
+    db_session, make_city, make_website, make_event
+):
+    # Review of #190: two week-long camp sessions from one source, same title,
+    # time and venue, a few days apart, are distinct sessions.
+    city, gallery, _ = _setup(make_city, make_website)
+    _run(make_event, city, gallery, "Art Camp", "https://camp/week-1", 1, 6, venue="Studio")
+    _run(make_event, city, gallery, "Art Camp", "https://camp/week-2", 4, 6, venue="Studio")
+    # A 13-day run is still short.
+    _run(make_event, city, gallery, "Workshop Series", "https://ws/1", 1, 13, venue="Studio")
+    _run(make_event, city, gallery, "Workshop Series", "https://ws/2", 3, 13, venue="Studio")
+
+    assert len(_listed(db_session)) == 4

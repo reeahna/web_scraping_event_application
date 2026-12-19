@@ -200,3 +200,22 @@ def test_a_transformation_that_cannot_run_is_skipped_with_a_warning():
     result = normalize_candidate(_raw_candidate(title="A Title"), config)
     assert result.title == "A Title"
     assert any(w.startswith("transformation_skipped:title:") for w in result.warnings)
+
+
+def test_line_break_tags_in_a_venue_or_address_become_commas():
+    # UC Berkeley's calendar joins a place's lines with "<br/>", which the
+    # event card showed as literal text.
+    normalized = normalize_candidate(
+        _raw_candidate(
+            venue="RSF Fieldhouse Court A<br/> RSF Fieldhouse Court B",
+            address="2301 Bancroft Way&lt;br /&gt;Berkeley, CA<BR>",
+        ),
+        CONFIG,
+    )
+    assert normalized.venue == "RSF Fieldhouse Court A, RSF Fieldhouse Court B"
+    assert normalized.address == "2301 Bancroft Way, Berkeley, CA"
+
+
+def test_a_venue_without_line_breaks_is_unchanged():
+    normalized = normalize_candidate(_raw_candidate(venue="Bar <Brew> & Co"), CONFIG)
+    assert normalized.venue == "Bar <Brew> & Co"
