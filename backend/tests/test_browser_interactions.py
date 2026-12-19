@@ -674,3 +674,67 @@ def test_admin_times_show_in_the_viewers_time_zone(open_page, site):
     # Rewritten into Pacific time, with the server's wording kept as a tooltip.
     expect(stamp).to_have_text(re.compile(r"at \d{1,2}:\d{2} [AP]M P[SD]T$"))
     assert stamp.get_attribute("title")
+
+
+# A 1x1 PNG, served for the picture that does load.
+_PIXEL_PNG = bytes.fromhex(
+    "89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c489"
+    "0000000d4944415478da63f8ffff3f0005fe02fea7d6a9f40000000049454e44ae426082"
+)
+
+
+def test_broken_event_pictures_are_hidden(
+    browser, screen, live_server, site, make_event, db_session
+):
+    """A picture the source has since deleted leaves no broken-image box: the
+    card and the event page look like an event that never had one. A picture
+    that loads stays. The page's own open_page watcher is not used here, since
+    a browser always logs a console error for a picture that fails to load;
+    script errors still fail the test."""
+    town = site["town"]
+    source_id = site["events"][0].website_id
+    from app.models.website import Website
+
+    source = db_session.get(Website, source_id)
+    today = datetime.now(UTC).date()
+    broken = make_event(
+        town, title="Event With A Missing Picture", website=source,
+        canonical_url="https://events.example.edu/e/broken",
+        start_date=today + timedelta(days=1),
+        image_url="https://images.example.test/gone.jpg",
+    )
+    make_event(
+        town, title="Event With A Picture", website=source,
+        canonical_url="https://events.example.edu/e/fine",
+        start_date=today + timedelta(days=1),
+        image_url="https://images.example.test/fine.png",
+    )
+
+    width, height = VIEWPORTS[screen]
+    context = browser.new_context(viewport={"width": width, "height": height},
+                                  base_url=live_server)
+    errors: list[str] = []
+    try:
+        context.route("https://images.example.test/gone.jpg",
+                      lambda route: route.fulfill(status=404, body=""))
+        context.route("https://images.example.test/fine.png",
+                      lambda route: route.fulfill(status=200, body=_PIXEL_PNG,
+                                                  content_type="image/png"))
+        page = context.new_page()
+        page.on("pageerror", lambda exc: errors.append(str(exc)))
+
+        page.goto("/city/ann-arbor")
+        broken_card = page.locator(".event-card", has_text="Missing Picture")
+        fine_card = page.locator(".event-card", has_text="Event With A Picture")
+        expect(broken_card).to_have_count(1)
+        expect(broken_card.locator(".event-card-image")).to_have_count(0)
+        expect(fine_card.locator(".event-card-image img")).to_have_count(1)
+
+        page.goto(f"/events/{broken.id}")
+        expect(page.locator(".event-detail-image")).to_have_count(0)
+        expect(page.locator("article.event-feature")).to_have_class(
+            re.compile(r"\bevent-feature-noimage\b")
+        )
+    finally:
+        context.close()
+    assert not errors, "\n".join(errors)

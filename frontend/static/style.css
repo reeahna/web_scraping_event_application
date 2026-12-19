@@ -2456,6 +2456,13 @@ a.metric-tile-link:hover .metric-label {
   font-size: var(--text-section);
 }
 
+/* What was searched for, quieter than the count so the number still leads.
+   A long search wraps instead of pushing the page sideways. */
+.results-query {
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+
 /* "Listings checked ...": small metadata under the count, never a badge. */
 .listings-checked {
   margin-top: var(--space-2);
@@ -2731,6 +2738,13 @@ a.metric-tile-link:hover .metric-label {
 
 .empty-state p {
   max-width: 52ch;
+}
+
+/* One or two ways out of an empty list, side by side, wrapping on phones. */
+.empty-state .empty-state-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2) var(--space-5);
 }
 
 /* ==========================================================================

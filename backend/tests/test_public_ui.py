@@ -143,18 +143,97 @@ class TestFilterValuesPreserved:
 
 
 class TestEmptyState:
-    def test_empty_state_shown_when_no_events_match(self, client, make_city):
+    def test_town_with_nothing_listed_says_so_without_clear_filters(self, client, make_city):
         city = make_city(name="Empty City", slug="empty-city")
         resp = client.get(_listing(city))
         assert resp.status_code == 200
+        assert "Nothing listed in Empty City yet" in resp.text
+        # Nothing is filtered, so there is nothing to clear.
+        assert "No events match these filters" not in resp.text
+        empty = resp.text.split('class="empty-state"', 1)[1].split("</div>", 1)[0]
+        assert "Clear filters" not in empty
+        assert 'href="/" class="filter-clear-link">Browse all towns' in resp.text
+        assert 'role="status"' in resp.text
+
+    def test_town_with_nothing_listed_points_to_nearby_towns(self, client, make_city):
+        city = make_city(name="Empty City", slug="empty-city",
+                         default_latitude=40.0, default_longitude=-86.0)
+        make_city(name="Next Door", slug="next-door",
+                  default_latitude=40.05, default_longitude=-86.0)
+        resp = client.get(_listing(city))
+        assert 'href="#nearby-towns-heading" class="filter-clear-link"' in resp.text
+
+    def test_search_with_no_match_names_the_search(
+        self, client, make_city, make_website, make_event
+    ):
+        city, _, _ = _visible_event(make_city, make_website, make_event, title="Present Event")
+        resp = client.get(f"{_listing(city)}?q=zzzz")
+        assert "No events match “zzzz”" in resp.text
+        assert f'href="{_listing(city)}" class="filter-clear-link">Clear the search' in resp.text
+        assert "No events match these filters" not in resp.text
+
+    def test_search_text_is_escaped(self, client, make_city, make_website, make_event):
+        city, _, _ = _visible_event(make_city, make_website, make_event, title="Present Event")
+        resp = client.get(f"{_listing(city)}?q=%3Cb%3Ex%3C/b%3E")
+        assert "<b>x</b>" not in resp.text
+        assert "&lt;b&gt;x&lt;/b&gt;" in resp.text
+
+    def test_filters_with_no_match_offer_clear_filters(
+        self, client, make_city, make_website, make_event, make_category
+    ):
+        city, _, _ = _visible_event(make_city, make_website, make_event, title="Present Event")
+        category = make_category(name="Unused", slug="unused")
+        resp = client.get(f"{_listing(city)}?category_id={category.id}")
         assert "No events match these filters" in resp.text
         # Clearing returns to this town unfiltered, not to the chooser.
         assert f'href="{_listing(city)}" class="filter-clear-link"' in resp.text
+
+    def test_empty_date_window_points_to_the_other_days(
+        self, client, make_city, make_website, make_event
+    ):
+        city, _, _ = _visible_event(
+            make_city, make_website, make_event, title="Later Event",
+            start_date=TODAY + timedelta(days=20),
+        )
+        resp = client.get(f"{_listing(city)}/today")
+        assert "Nothing listed for today yet" in resp.text
+        assert "1 upcoming event in" in resp.text
+        assert "See everything coming up in" in resp.text
+
+    def test_page_past_the_end_links_back_to_page_one(
+        self, client, make_city, make_website, make_event
+    ):
+        city, _, _ = _visible_event(make_city, make_website, make_event, title="Present Event")
+        resp = client.get(f"{_listing(city)}?page=50")
+        assert "This page is past the end of the list" in resp.text
+        assert "Back to the first page" in resp.text
 
     def test_events_present_hides_empty_state(self, client, make_city, make_website, make_event):
         city, _, _ = _visible_event(make_city, make_website, make_event, title="Present Event")
         resp = client.get(_listing(city))
         assert "No events match these filters" not in resp.text
+        assert "Nothing listed in" not in resp.text
+
+
+class TestResultsHeadingNamesTheSearch:
+    def test_heading_names_the_search(self, client, make_city, make_website, make_event):
+        city, _, _ = _visible_event(make_city, make_website, make_event, title="Jazz Night")
+        resp = client.get(f"{_listing(city)}?q=jazz")
+        assert '1 event <span class="results-query">for “jazz”</span>' in resp.text
+
+    def test_heading_without_search_is_just_the_count(
+        self, client, make_city, make_website, make_event
+    ):
+        city, _, _ = _visible_event(make_city, make_website, make_event, title="Jazz Night")
+        resp = client.get(_listing(city))
+        assert 'class="results-query"' not in resp.text
+
+
+class TestBrokenPictureFallback:
+    def test_public_pages_load_the_picture_fallback(self, client):
+        resp = client.get("/")
+        assert '<script src="/static/js/image-fallback.js" defer></script>' in resp.text
+        assert client.get("/static/js/image-fallback.js").status_code == 200
 
 
 class TestTimeZoneShown:

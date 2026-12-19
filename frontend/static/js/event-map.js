@@ -19,6 +19,22 @@
   var attribution = el.getAttribute("data-attribution") || "";
 
   var note = document.getElementById("event-map-note");
+  // The server-rendered note describes a loaded map. Say the pins are on their
+  // way until they arrive, and put the note back once they do.
+  var readyText = note ? note.textContent : "";
+  if (note) {
+    note.textContent = "Loading the map pins\u2026";
+  }
+
+  function failed() {
+    // A server error or a dropped connection is not "no locations": say the
+    // map could not load, so an empty map is not mistaken for no events.
+    if (note) {
+      note.textContent =
+        "The map could not load right now. The list below has every " +
+        "matching event.";
+    }
+  }
   var centerLat = parseFloat(el.getAttribute("data-center-lat"));
   var centerLng = parseFloat(el.getAttribute("data-center-lng"));
   var hasCenter = isFinite(centerLat) && isFinite(centerLng);
@@ -106,10 +122,16 @@
 
   fetch(mapUrl, { headers: { Accept: "application/json" } })
     .then(function (r) {
-      return r.ok ? r.json() : { points: [] };
+      if (!r.ok) {
+        throw new Error("map request failed: " + r.status);
+      }
+      return r.json();
     })
     .then(function (data) {
       var points = (data && data.points) || [];
+      if (note) {
+        note.textContent = readyText;
+      }
       if (!points.length) {
         // Say so rather than leave an empty map that looks broken.
         if (note) {
@@ -142,5 +164,6 @@
     })
     .catch(function () {
       /* The list remains the authoritative, accessible view. */
+      failed();
     });
 })();
