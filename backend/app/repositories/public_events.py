@@ -44,7 +44,10 @@ from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, time, timedelta
 
 from sqlalchemy import Date, Time, and_, case, exists, func, literal, not_, or_, select, true
+from sqlalchemy.ext.compiler import compiles
 from sqlalchemy.orm import Session, aliased
+from sqlalchemy.sql.expression import FunctionElement
+from sqlalchemy.types import Integer
 
 from app.config import get_settings
 from app.core.onboarding import FAILING
@@ -436,15 +439,45 @@ def _venue_key(event):
     return func.lower(func.trim(func.coalesce(event.corrected_venue, event.venue, "")))
 
 
+class _days_between(FunctionElement):
+    """Whole days from the first date column to the second, on SQLite and
+    PostgreSQL alike."""
+
+    type = Integer()
+    inherit_cache = True
+
+
+@compiles(_days_between)
+def _days_between_default(element, compiler, **kw):
+    start, end = list(element.clauses)
+    return f"({compiler.process(end, **kw)} - {compiler.process(start, **kw)})"
+
+
+@compiles(_days_between, "sqlite")
+def _days_between_sqlite(element, compiler, **kw):
+    start, end = list(element.clauses)
+    return (
+        f"CAST(julianday({compiler.process(end, **kw)}) - "
+        f"julianday({compiler.process(start, **kw)}) AS INTEGER)"
+    )
+
+
+# A run this long is an exhibition, an installation or a semester-long series;
+# camps, festivals and workshop weeks are shorter, and two of their sessions
+# can overlap at one venue.
+LONG_RUN_DAYS = 14
+
+
 def _overlapping_runs(other, event):
-    """Copies of one run: both events run over several days, their runs
-    overlap, and they come from the same source with the same start time
-    (or none on both) and the same venue (or none on both). Different sources,
-    times or venues, or a venue on only one side, keep both."""
+    """Copies of one long run: both events run for LONG_RUN_DAYS or more,
+    their runs overlap, and they come from the same source with the same start
+    time (or none on both) and the same venue (or none on both). Shorter runs,
+    different sources, times or venues, or a venue on only one side, keep
+    both."""
     return and_(
         other.website_id == event.website_id,
-        other.end_date > other.start_date,
-        event.end_date > event.start_date,
+        _days_between(other.start_date, other.end_date) >= LONG_RUN_DAYS,
+        _days_between(event.start_date, event.end_date) >= LONG_RUN_DAYS,
         other.start_date <= event.end_date,
         event.start_date <= other.end_date,
         or_(
@@ -466,9 +499,11 @@ def _without_repeat_listings(query, *, today: DateBound, filters: dict | None = 
     Multi-day listings repeat in another way: some calendars publish an
     exhibition once per open day, each copy with its own run ("Beyond Gray
     Walls", Dec 4 to Jan 29, Dec 7 to Feb 1, ...), and the site showed every
-    copy. A multi-day event is also left out when an earlier-added multi-day
-    event from the same source, with the same title, start time and venue (or
-    no venue on both), in the same city, overlaps its dates.
+    copy. An event that runs two weeks or more is also left out when an
+    earlier-added run of two weeks or more from the same source, with the same
+    title, start time and venue (or no venue on both), in the same city,
+    overlaps its dates. Shorter runs (camp sessions, festival weeks) are never
+    collapsed this way.
 
     `filters` are the visitor's filters (see _filter_conditions). Only a copy
     that passes them counts as "earlier": otherwise a filter that drops the

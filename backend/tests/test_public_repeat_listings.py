@@ -200,17 +200,17 @@ def test_a_one_day_event_inside_a_run_stays(
 def test_overlapping_runs_from_different_sources_times_or_venues_stay(
     db_session, make_city, make_website, make_event
 ):
-    # Review of #190: only copies of one run collapse.
+    # Review of #190: only copies of one long run collapse.
     city, gallery, bureau = _setup(make_city, make_website)
-    _run(make_event, city, gallery, "Winter Camp", "https://gallery/camp", 1, 5, venue="Hall")
+    _run(make_event, city, gallery, "Winter Camp", "https://gallery/camp", 1, 20, venue="Hall")
     # Another source's listing of a same-named run.
-    _run(make_event, city, bureau, "Winter Camp", "https://bureau/camp", 2, 5, venue="Hall")
+    _run(make_event, city, bureau, "Winter Camp", "https://bureau/camp", 2, 20, venue="Hall")
     # A morning session and an evening session of the same camp.
     _event(make_event, city, gallery, "Winter Camp", "https://gallery/camp-am",
-           start_date=TODAY + timedelta(days=1), end_date=TODAY + timedelta(days=6),
+           start_date=TODAY + timedelta(days=1), end_date=TODAY + timedelta(days=21),
            start_time=time(9), venue="Hall")
     # A copy with no venue does not hide a run at a known venue, or the reverse.
-    _run(make_event, city, gallery, "Winter Camp", "https://gallery/camp-tbd", 3, 5)
+    _run(make_event, city, gallery, "Winter Camp", "https://gallery/camp-tbd", 3, 20)
 
     assert len(_listed(db_session)) == 4
 
@@ -221,14 +221,29 @@ def test_a_chain_of_overlapping_copies_still_covers_every_date(
     # A overlaps B and B overlaps C, but A does not overlap C. The site shows A;
     # a visitor looking at dates after A ends sees B, and after B ends, C.
     city, gallery, _ = _setup(make_city, make_website)
-    _run(make_event, city, gallery, "Salon", "https://soag/a", 0, 10, venue="SOAG")
-    _run(make_event, city, gallery, "Salon", "https://soag/b", 5, 10, venue="SOAG")
-    _run(make_event, city, gallery, "Salon", "https://soag/c", 12, 10, venue="SOAG")
+    _run(make_event, city, gallery, "Salon", "https://soag/a", 0, 20, venue="SOAG")
+    _run(make_event, city, gallery, "Salon", "https://soag/b", 10, 20, venue="SOAG")
+    _run(make_event, city, gallery, "Salon", "https://soag/c", 25, 20, venue="SOAG")
 
     def shown(**filters):
         events, _, _ = list_public_events(db_session, today=TODAY, **filters)
         return [e.canonical_url for e in events]
 
     assert shown() == ["https://soag/a"]
-    assert shown(date_from=TODAY + timedelta(days=11)) == ["https://soag/b"]
-    assert shown(date_from=TODAY + timedelta(days=16)) == ["https://soag/c"]
+    assert shown(date_from=TODAY + timedelta(days=21)) == ["https://soag/b"]
+    assert shown(date_from=TODAY + timedelta(days=31)) == ["https://soag/c"]
+
+
+def test_overlapping_short_sessions_from_one_source_stay(
+    db_session, make_city, make_website, make_event
+):
+    # Review of #190: two week-long camp sessions from one source, same title,
+    # time and venue, a few days apart, are distinct sessions.
+    city, gallery, _ = _setup(make_city, make_website)
+    _run(make_event, city, gallery, "Art Camp", "https://camp/week-1", 1, 6, venue="Studio")
+    _run(make_event, city, gallery, "Art Camp", "https://camp/week-2", 4, 6, venue="Studio")
+    # A 13-day run is still short.
+    _run(make_event, city, gallery, "Workshop Series", "https://ws/1", 1, 13, venue="Studio")
+    _run(make_event, city, gallery, "Workshop Series", "https://ws/2", 3, 13, venue="Studio")
+
+    assert len(_listed(db_session)) == 4
