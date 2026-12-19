@@ -16,7 +16,10 @@ summary.json) and prints the plan's sha256. Nothing is deleted.
     keeps the scheduler paused even if the pause file is removed;
   * the disk has room: a checkpoint runs first and its actual result is
     printed; with under 16 MiB free the run refuses (and later stops) unless
-    the checkpoint finished, so the WAL can be reused;
+    the checkpoint finished, and each batch is sized to fit in half of the
+    existing WAL file, measured from the batches before it (the first holds
+    one id). A batch that still runs out of space is rolled back whole; the
+    run stops and prints what was committed before it;
   * --part names what was approved: events (cleanup A) or provenance (B).
 Every batch is re-checked against the whole policy before it is deleted.
 
@@ -111,7 +114,9 @@ def main() -> int:
                     )
         except PlanError as exc:
             print(f"stopped: {exc}")
-            print("the batch in progress was rolled back or not started; earlier batches stay")
+            if exc.report is not None:
+                print("committed before the stop (these stay deleted):")
+                print(json.dumps(exc.report.__dict__, indent=2))
             return 3
         print(json.dumps(report.__dict__, indent=2))
     return 0

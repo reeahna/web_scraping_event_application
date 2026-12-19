@@ -43,6 +43,7 @@ from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 
 from sqlalchemy import func, select, text
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
 from app.core.timezones import local_date
@@ -375,7 +376,12 @@ def _read_ids(path: Path) -> list[int]:
 
 
 class PlanError(RuntimeError):
-    pass
+    """Refused or stopped. `report` holds what was already committed (earlier
+    batches stay deleted) when a run stops part way."""
+
+    def __init__(self, message: str, report: ExecutionReport | None = None) -> None:
+        super().__init__(message)
+        self.report = report
 
 
 def load_approved_plan(out_dir: Path, confirm_sha256: str) -> dict:
@@ -507,10 +513,6 @@ def require_room_to_write(db: Session, result: CheckpointResult | None,
         )
 
 
-def _checkpoint(db: Session) -> None:
-    require_room_to_write(db, checkpoint(db))
-
-
 class ProcessCheckError(PlanError):
     """The running processes could not be inspected, so imports cannot be
     shown to be stopped."""
@@ -626,29 +628,127 @@ def quiescence_guard(db: Session, *, pause_file: str,
     return guard
 
 
+def wal_bytes(db: Session) -> int | None:
+    path = database_path(db)
+    if path is None:
+        return None
+    try:
+        return os.path.getsize(path + "-wal")
+    except FileNotFoundError:
+        return 0
+
+
+def page_size(db: Session) -> int:
+    return int(db.execute(text("PRAGMA page_size")).scalar() or 4096)
+
+
+@dataclass
+class _Budget:
+    """How many ids the next batch may hold.
+
+    With room on the disk (MIN_FREE_BYTES or more) every batch has the
+    requested size. Below that, a batch must fit in half of the WAL file that
+    already exists, measured: the first low-space batch holds one id, each
+    committed batch's WAL frames (read from the checkpoint result just after
+    its commit) give the bytes one id costs, and the next batch is sized so
+    its expected frames take at most half of the current WAL file. A batch
+    that still runs out of space is rolled back whole by SQLite; the run
+    stops and reports what was committed before it."""
+
+    requested: int
+    bytes_per_id: float | None = None
+
+    def next_size(self, db: Session) -> int:
+        free = free_bytes(db)
+        if free is None or free >= MIN_FREE_BYTES:
+            return self.requested
+        if self.bytes_per_id is None:
+            return 1
+        room = (wal_bytes(db) or 0) // 2
+        fits = int(room // max(self.bytes_per_id, 1.0))
+        if fits < 1:
+            raise PlanError(
+                f"only {free} bytes free and one more id needs about "
+                f"{int(self.bytes_per_id)} WAL bytes, more than half the "
+                f"{wal_bytes(db)}-byte WAL; stopping before the disk fills"
+            )
+        return min(self.requested, fits)
+
+    def observe(self, db: Session, ids_in_batch: int,
+                result: CheckpointResult | None) -> None:
+        if result is None or result.log_frames <= 0 or ids_in_batch <= 0:
+            return
+        cost = result.log_frames * (page_size(db) + 24) / ids_in_batch
+        self.bytes_per_id = max(cost, self.bytes_per_id or 0.0)
+
+
+def _run_batches(db: Session, ids: list[int], *, batch_size: int,
+                 guard: Callable[[], None] | None, report: ExecutionReport,
+                 delete_batch: Callable[[list[int]], Callable[[], None] | None],
+                 ) -> ExecutionReport:
+    """Shared batch loop. Each batch: take the write lock, run the guard under
+    it, let `delete_batch` re-check and delete, commit, checkpoint and check
+    the result. `delete_batch` returns None when nothing in the batch may go,
+    else a function that adds its counts to the report, called only once the
+    commit succeeded. Any error rolls the batch back and raises PlanError
+    carrying the report of what was committed."""
+    budget = _Budget(max(batch_size, 1))
+    position = 0
+    while position < len(ids):
+        try:
+            size = budget.next_size(db)
+            chunk = ids[position:position + size]
+            lock_for_writing(db)
+            if guard is not None:
+                guard()
+            count = delete_batch(chunk)
+        except (PlanError, OperationalError) as exc:
+            db.rollback()
+            raise PlanError(_stop_message(exc), report) from exc
+        position += len(chunk)
+        report.batches += 1
+        if count is None:
+            db.rollback()  # releases the write lock
+            continue
+        try:
+            db.commit()
+        except OperationalError as exc:
+            db.rollback()
+            raise PlanError(_stop_message(exc), report) from exc
+        count()
+        try:
+            result = checkpoint(db)
+            budget.observe(db, len(chunk), result)
+            require_room_to_write(db, result)
+        except (PlanError, OperationalError) as exc:
+            raise PlanError(
+                f"batch committed, then stopped: {_stop_message(exc)}", report
+            ) from exc
+    return report
+
+
+def _stop_message(exc: Exception) -> str:
+    if isinstance(exc, OperationalError):
+        return f"database error, batch rolled back: {exc.orig}"
+    return str(exc)
+
+
 def execute_events(db: Session, ids: list[int], *, batch_size: int = 200,
                    now: datetime | None = None,
                    guard: Callable[[], None] | None = None) -> ExecutionReport:
     """Delete the approved events, batch by batch. Each batch: re-check the
     policy, refuse if any must-keep row points at them, detach alert
     deliveries, delete their provenance rows, delete the events, check the
-    counts, commit, checkpoint. `guard` runs before each batch writes
-    anything; when it raises, the run stops there."""
+    counts, commit, checkpoint. `guard` runs under the write lock before each
+    batch writes anything; when it raises, the run stops there."""
     now = now or datetime.now(UTC)
     report = ExecutionReport()
-    for chunk in _chunks(ids, batch_size):
-        lock_for_writing(db)
-        if guard is not None:
-            try:
-                guard()
-            except PlanError:
-                db.rollback()
-                raise
+
+    def delete_batch(chunk: list[int]) -> Callable[[], None] | None:
         ok = sorted(_still_deletable(db, chunk, now))
         report.events_skipped_now_protected += len(chunk) - len(ok)
         if not ok:
-            db.rollback()  # releases the write lock
-            continue
+            return None
         for model, column in (
             (SavedEvent, SavedEvent.event_id),
             (AiLabelReuse, AiLabelReuse.event_id),
@@ -657,7 +757,6 @@ def execute_events(db: Session, ids: list[int], *, batch_size: int = 200,
         ):
             hits = db.scalar(select(func.count()).select_from(model).where(column.in_(ok)))
             if hits:
-                db.rollback()
                 raise PlanError(f"{hits} {model.__tablename__} rows point at batch events")
         detached = db.execute(
             AlertDelivery.__table__.update()
@@ -673,17 +772,19 @@ def execute_events(db: Session, ids: list[int], *, batch_size: int = 200,
         ).rowcount
         deleted = db.execute(Event.__table__.delete().where(Event.id.in_(ok))).rowcount
         if prov != expected_prov or deleted != len(ok):
-            db.rollback()
             raise PlanError(
                 f"count mismatch: provenance {prov}/{expected_prov}, events {deleted}/{len(ok)}"
             )
-        db.commit()
-        _checkpoint(db)
-        report.alert_deliveries_detached += detached
-        report.event_provenance_deleted += prov
-        report.events_deleted += deleted
-        report.batches += 1
-    return report
+
+        def count() -> None:
+            report.alert_deliveries_detached += detached
+            report.event_provenance_deleted += prov
+            report.events_deleted += deleted
+
+        return count
+
+    return _run_batches(db, ids, batch_size=batch_size, guard=guard, report=report,
+                        delete_batch=delete_batch)
 
 
 def execute_provenance(db: Session, ids: list[int], *, batch_size: int = 2000,
@@ -693,14 +794,8 @@ def execute_provenance(db: Session, ids: list[int], *, batch_size: int = 2000,
     and a newer row of the same event must exist, so the first, every change
     and the latest row are never touched."""
     report = ExecutionReport()
-    for chunk in _chunks(ids, batch_size):
-        lock_for_writing(db)
-        if guard is not None:
-            try:
-                guard()
-            except PlanError:
-                db.rollback()
-                raise
+
+    def delete_batch(chunk: list[int]) -> Callable[[], None] | None:
         rows = db.execute(
             select(EventProvenance).where(EventProvenance.id.in_(chunk))
         ).scalars().all()
@@ -726,20 +821,21 @@ def execute_provenance(db: Session, ids: list[int], *, batch_size: int = 2000,
                     else:
                         previous_kept = sig
         report.provenance_skipped += len(chunk) - len(safe)
-        if safe:
-            deleted = db.execute(
-                EventProvenance.__table__.delete().where(EventProvenance.id.in_(safe))
-            ).rowcount
-            if deleted != len(safe):
-                db.rollback()
-                raise PlanError(f"count mismatch: provenance {deleted}/{len(safe)}")
-            db.commit()
-            _checkpoint(db)
+        if not safe:
+            return None
+        deleted = db.execute(
+            EventProvenance.__table__.delete().where(EventProvenance.id.in_(safe))
+        ).rowcount
+        if deleted != len(safe):
+            raise PlanError(f"count mismatch: provenance {deleted}/{len(safe)}")
+
+        def count() -> None:
             report.provenance_deleted += deleted
-        else:
-            db.rollback()  # releases the write lock
-        report.batches += 1
-    return report
+
+        return count
+
+    return _run_batches(db, ids, batch_size=batch_size, guard=guard, report=report,
+                        delete_batch=delete_batch)
 
 
 def _by_lineage(rows: list[EventProvenance]) -> dict[tuple, list[EventProvenance]]:

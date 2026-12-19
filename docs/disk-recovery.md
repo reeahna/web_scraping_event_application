@@ -158,7 +158,17 @@ Exit 0 is an estimate that a checkpoint needs no new space, so small batches
 could run in the existing WAL (4.3 MB on Dec 18). It is not an authorization:
 `execute` runs the real checkpoint first, prints its result (busy, log and
 checkpointed frames) and the free bytes, and with under 16 MiB free it refuses,
-or stops after a batch, unless that checkpoint finished. Exit 1 means the checkpoint needs the file to
+or stops after a batch, unless that checkpoint finished.
+
+A finished checkpoint still does not guarantee the next batch reuses the WAL
+(a new reader can pin it, and a batch can outgrow it). So below 16 MiB free,
+batches are budgeted from measurements: the first holds one id, each committed
+batch's WAL frames give the cost of one id, and the next batch is sized to use
+at most half of the existing WAL file. If no single id fits, the run stops. A
+batch that runs out of space anyway is rolled back whole by SQLite; the run
+stops and prints what earlier batches committed (they stay deleted). A
+checkpoint that fails after a commit is reported the same way, with that
+batch counted as committed. Exit 1 means the checkpoint needs the file to
 grow (it prints how much), so space must come from elsewhere first. Growing the
 disk ($0.25 per GB per month, no downtime, cannot shrink) is the dependable
 option; it is a paid change and needs the owner's approval.

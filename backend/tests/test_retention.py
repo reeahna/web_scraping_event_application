@@ -634,3 +634,106 @@ def test_maintenance_lock_is_exclusive_and_removed_on_exit(tmp_path):
     assert not os.path.exists(path)
     with pytest.raises(PlanError), retention.MaintenanceLock(""):
         pass
+
+
+# --- low disk space: measured batch budget, interruption, partial reports -------------
+
+
+def test_budget_is_unlimited_with_room_and_measured_without(db_session, monkeypatch):
+    free = {"bytes": 1024 ** 3}
+    monkeypatch.setattr(retention, "free_bytes", lambda db: free["bytes"])
+    monkeypatch.setattr(retention, "wal_bytes", lambda db: 4_000_000)
+    monkeypatch.setattr(retention, "page_size", lambda db: 4096)
+    budget = retention._Budget(200)
+    assert budget.next_size(db_session) == 200
+
+    free["bytes"] = 1024
+    assert budget.next_size(db_session) == 1  # nothing measured yet: one id
+    # That id wrote 25 frames: about 103 KB. Half of a 4 MB WAL fits 19 more.
+    budget.observe(db_session, 1, retention.CheckpointResult(0, 25, 25))
+    assert budget.next_size(db_session) == 19
+    # A costlier batch later raises the estimate (never lowers it).
+    budget.observe(db_session, 19, retention.CheckpointResult(0, 19 * 50, 19 * 50))
+    assert budget.next_size(db_session) == 9
+    budget.observe(db_session, 9, retention.CheckpointResult(0, 9, 9))
+    assert budget.next_size(db_session) == 9
+
+    monkeypatch.setattr(retention, "wal_bytes", lambda db: 100_000)
+    with pytest.raises(PlanError, match="stopping before the disk fills"):
+        budget.next_size(db_session)
+
+
+def test_low_space_run_starts_with_one_id_and_grows_from_measurements(
+    db_session, make_city, make_event, frozen_now, monkeypatch
+):
+    ids = _three_old_events(make_event, make_city)
+    monkeypatch.setattr(retention, "free_bytes", lambda db: 1024)
+    monkeypatch.setattr(retention, "wal_bytes", lambda db: 10_000_000)
+    monkeypatch.setattr(retention, "checkpoint",
+                        lambda db: retention.CheckpointResult(0, 10, 10))
+    sizes = []
+    real = retention._Budget.next_size
+
+    def spy(self, db):
+        size = real(self, db)
+        sizes.append(size)
+        return size
+
+    monkeypatch.setattr(retention._Budget, "next_size", spy)
+    report = execute_events(db_session, ids, batch_size=200, now=NOW)
+    assert report.events_deleted == 3
+    # One id first; then 10 frames (about 41 KB) per id against half of a
+    # 10 MB WAL allows 121, capped to the 2 ids left by the list itself.
+    assert sizes == [1, 121]
+
+
+def test_disk_full_mid_batch_rolls_it_back_and_reports_what_was_committed(
+    db_session, make_city, make_event, make_website, frozen_now, monkeypatch
+):
+    from sqlalchemy.exc import OperationalError
+
+    city = make_city()
+    site = make_website(city)
+    ids = [_old(make_event, city, canonical_url=f"https://example.com/f{i}").id
+           for i in range(3)]
+    for event_id in ids:
+        _prov(db_session, db_session.get(Event, event_id), site.id, 1)
+    real_execute = db_session.execute
+    deletes = {"n": 0}
+
+    def execute(statement, *args, **kwargs):
+        if getattr(statement, "is_delete", False) and statement.table.name == "events":
+            deletes["n"] += 1
+            if deletes["n"] == 2:
+                raise OperationalError("DELETE", {}, Exception("database or disk is full"))
+        return real_execute(statement, *args, **kwargs)
+
+    monkeypatch.setattr(db_session, "execute", execute)
+    with pytest.raises(PlanError, match="disk is full") as stopped:
+        execute_events(db_session, ids, batch_size=1, now=NOW)
+    monkeypatch.undo()
+
+    assert stopped.value.report.events_deleted == 1
+    assert stopped.value.report.event_provenance_deleted == 1
+    db_session.expire_all()
+    # The failed batch left no half-deleted event: event 2 and its history stay.
+    assert db_session.get(Event, ids[0]) is None
+    for event_id in ids[1:]:
+        assert db_session.get(Event, event_id) is not None
+        assert db_session.query(EventProvenance).filter_by(event_id=event_id).count() == 1
+
+
+def test_a_failed_checkpoint_after_commit_reports_the_committed_batch(
+    db_session, make_city, make_event, frozen_now, monkeypatch
+):
+    ids = _three_old_events(make_event, make_city)
+    monkeypatch.setattr(retention, "free_bytes", lambda db: 1024)
+    monkeypatch.setattr(retention, "wal_bytes", lambda db: 10_000_000)
+    monkeypatch.setattr(retention, "checkpoint",
+                        lambda db: retention.CheckpointResult(1, 10, 3))
+    with pytest.raises(PlanError, match="batch committed, then stopped") as stopped:
+        execute_events(db_session, ids, batch_size=200, now=NOW)
+    assert stopped.value.report.events_deleted == 1
+    db_session.expire_all()
+    assert db_session.get(Event, ids[0]) is None
+    assert db_session.get(Event, ids[1]) is not None
