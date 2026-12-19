@@ -32,6 +32,7 @@ from the row before it, and the latest row. Only exact repeats go.
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
@@ -510,22 +511,35 @@ def _checkpoint(db: Session) -> None:
     require_room_to_write(db, checkpoint(db))
 
 
+class ProcessCheckError(PlanError):
+    """The running processes could not be inspected, so imports cannot be
+    shown to be stopped."""
+
+
 def scheduler_process_ids(proc_root: str = "/proc") -> list[int]:
     """Process ids of running `python -m app.scheduler` processes in this
-    container (Linux /proc). The cleanup runs in the same container."""
-    found: list[int] = []
+    container (Linux /proc). The cleanup runs in the same container.
+
+    Fails closed: an unreadable /proc, or a process whose command line cannot
+    be read for any reason but having just exited, raises ProcessCheckError.
+    """
     try:
         entries = os.listdir(proc_root)
-    except OSError:
-        return found
+    except OSError as exc:
+        raise ProcessCheckError(f"cannot list processes in {proc_root}: {exc}") from exc
+    if not any(entry.isdigit() for entry in entries):
+        raise ProcessCheckError(f"no processes visible in {proc_root}")
+    found: list[int] = []
     for entry in entries:
         if not entry.isdigit() or int(entry) == os.getpid():
             continue
         try:
             with open(os.path.join(proc_root, entry, "cmdline"), "rb") as fh:
                 argv = fh.read().split(b"\0")
-        except OSError:
-            continue
+        except (FileNotFoundError, ProcessLookupError):
+            continue  # exited between the listing and the read
+        except OSError as exc:
+            raise ProcessCheckError(f"cannot read process {entry}: {exc}") from exc
         if b"app.scheduler" in argv and b"-m" in argv:
             found.append(int(entry))
     return sorted(found)
@@ -540,15 +554,63 @@ def quiescence_problems(db: Session, *, pause_file: str, proc_root: str = "/proc
     problems: list[str] = []
     if not pause_file or not os.path.exists(pause_file):
         problems.append(f"the pause file {pause_file or '(unset)'} does not exist")
-    pids = scheduler_process_ids(proc_root)
-    if pids:
-        problems.append(f"scheduler process still running: {pids}")
+    try:
+        pids = scheduler_process_ids(proc_root)
+    except ProcessCheckError as exc:
+        problems.append(str(exc))
+    else:
+        if pids:
+            problems.append(f"scheduler process still running: {pids}")
     db.expire_all()
     if not scheduler_is_idle(db, now=now):
         problems.append(
             f"a scheduler heartbeat arrived in the last {SCHEDULER_IDLE_MINUTES} minutes"
         )
     return problems
+
+
+def lock_for_writing(db: Session) -> None:
+    """Take the database's write lock now, for the rest of this transaction.
+
+    On SQLite an UPDATE that matches nothing still opens a write transaction,
+    so from here until commit or rollback no other connection (a scheduler
+    that started anyway, the web app, a shell) can write. The quiescence
+    check and the policy re-check then run under that lock, so nothing can
+    change between the check and the batch's deletes."""
+    if db.get_bind().dialect.name == "sqlite":
+        db.execute(text("UPDATE scheduler_leader SET id = id WHERE 0"))
+
+
+class MaintenanceLock:
+    """An exclusive marker file for the whole run. While it exists start.sh
+    and the scheduler treat imports as paused, even if someone removes the
+    pause file; a second cleanup refuses to start. Removed on exit; /tmp is
+    cleared by a container restart if the run is killed."""
+
+    def __init__(self, path: str) -> None:
+        self.path = path
+        self._held = False
+
+    def __enter__(self) -> MaintenanceLock:
+        if not self.path:
+            raise PlanError("no maintenance lock file is configured")
+        try:
+            fd = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+        except FileExistsError as exc:
+            raise PlanError(
+                f"{self.path} exists: another cleanup is running, or one was killed "
+                "(remove the file only after checking no cleanup process is running)"
+            ) from exc
+        with os.fdopen(fd, "w") as fh:
+            fh.write(f"{os.getpid()}\n")
+        self._held = True
+        return self
+
+    def __exit__(self, *exc_info) -> None:
+        if self._held:
+            with contextlib.suppress(FileNotFoundError):
+                os.remove(self.path)
+            self._held = False
 
 
 def quiescence_guard(db: Session, *, pause_file: str,
@@ -575,11 +637,17 @@ def execute_events(db: Session, ids: list[int], *, batch_size: int = 200,
     now = now or datetime.now(UTC)
     report = ExecutionReport()
     for chunk in _chunks(ids, batch_size):
+        lock_for_writing(db)
         if guard is not None:
-            guard()
+            try:
+                guard()
+            except PlanError:
+                db.rollback()
+                raise
         ok = sorted(_still_deletable(db, chunk, now))
         report.events_skipped_now_protected += len(chunk) - len(ok)
         if not ok:
+            db.rollback()  # releases the write lock
             continue
         for model, column in (
             (SavedEvent, SavedEvent.event_id),
@@ -626,8 +694,13 @@ def execute_provenance(db: Session, ids: list[int], *, batch_size: int = 2000,
     and the latest row are never touched."""
     report = ExecutionReport()
     for chunk in _chunks(ids, batch_size):
+        lock_for_writing(db)
         if guard is not None:
-            guard()
+            try:
+                guard()
+            except PlanError:
+                db.rollback()
+                raise
         rows = db.execute(
             select(EventProvenance).where(EventProvenance.id.in_(chunk))
         ).scalars().all()
@@ -663,6 +736,8 @@ def execute_provenance(db: Session, ids: list[int], *, batch_size: int = 2000,
             db.commit()
             _checkpoint(db)
             report.provenance_deleted += deleted
+        else:
+            db.rollback()  # releases the write lock
         report.batches += 1
     return report
 

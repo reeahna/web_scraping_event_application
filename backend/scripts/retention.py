@@ -9,8 +9,11 @@ summary.json) and prints the plan's sha256. Nothing is deleted.
   * imports are stopped: the pause switch is on (settings.scheduler_pause_file
     exists, so start.sh cannot start the scheduler again), no scheduler
     process is running (a draining one still writes) and no scheduler
-    heartbeat arrived for 5 minutes. This is checked again before every
-    batch, and the run stops the moment it no longer holds;
+    heartbeat arrived for 5 minutes. Each batch first takes the database's
+    write lock (no other connection can write until it commits), then checks
+    all of this again under that lock, and the run stops the moment it no
+    longer holds. The run holds an exclusive maintenance lock file, which
+    keeps the scheduler paused even if the pause file is removed;
   * the disk has room: a checkpoint runs first and its actual result is
     printed; with under 16 MiB free the run refuses (and later stops) unless
     the checkpoint finished, so the WAL can be reused;
@@ -34,6 +37,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from app.config import get_settings
 from app.database import SessionLocal
 from app.services.retention import (
+    MaintenanceLock,
     PlanError,
     checkpoint,
     execute_events,
@@ -98,12 +102,13 @@ def main() -> int:
             ids = ids[: args.limit]
         guard = quiescence_guard(db, pause_file=pause_file)
         try:
-            if args.part == "events":
-                report = execute_events(db, ids, batch_size=args.batch or 200, guard=guard)
-            else:
-                report = execute_provenance(
-                    db, ids, batch_size=args.batch or 2000, guard=guard
-                )
+            with MaintenanceLock(get_settings().maintenance_lock_file):
+                if args.part == "events":
+                    report = execute_events(db, ids, batch_size=args.batch or 200, guard=guard)
+                else:
+                    report = execute_provenance(
+                        db, ids, batch_size=args.batch or 2000, guard=guard
+                    )
         except PlanError as exc:
             print(f"stopped: {exc}")
             print("the batch in progress was rolled back or not started; earlier batches stay")

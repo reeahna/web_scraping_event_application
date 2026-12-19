@@ -129,9 +129,15 @@ work, lets in-flight imports finish, releases the leader row and exits;
 `scheduler paused`). A draining scheduler keeps renewing its heartbeat until
 its last import ends, however long that takes. `execute` refuses unless the
 file exists, no `python -m app.scheduler` process is running in the container
-and no heartbeat arrived in the last 5 minutes, and it checks all three again
-before every batch: if someone removes the file or a scheduler starts, the run
-stops before writing the next batch. `rm /tmp/bulletin-scheduler.pause`
+and no heartbeat arrived in the last 5 minutes (it fails closed if it cannot
+read the process list). For its whole run it holds an exclusive lock file,
+`/tmp/bulletin-maintenance.lock`, which keeps the scheduler paused even if the
+pause file is removed and stops a second cleanup from starting. Each batch
+first takes the database's write lock, so no other connection (a scheduler,
+the web app, a shell) can write until that batch commits, then checks all of
+the above again under the lock and stops before writing if any no longer
+holds. If a run is killed, its lock file stays until a container restart or
+until you remove it after checking no cleanup is still running. `rm /tmp/bulletin-scheduler.pause`
 resumes imports within seconds, and a container restart clears `/tmp`, so
 imports never stay paused by accident. `SCHEDULER_PAUSE_FILE` moves the file;
 empty turns the switch off.

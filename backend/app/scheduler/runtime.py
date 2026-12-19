@@ -67,6 +67,7 @@ class SchedulerRuntime:
         rss_reader: Callable[[], float | None] = current_rss_mb,
         on_pause: Callable[[], None] | None = None,
         pause_file: str | None = None,
+        maintenance_lock_file: str | None = None,
     ) -> None:
         self.holder = holder or default_holder()
         self._session_factory = session_factory
@@ -114,6 +115,7 @@ class SchedulerRuntime:
         # file to go away before starting a new one.
         self._on_pause = on_pause
         self._pause_file = pause_file
+        self._maintenance_lock_file = maintenance_lock_file
         self._pause_requested = False
         # Scheduler jobs (ticks) running right now, including any thread work
         # they await. Recycling waits for none, and a stopping process starts
@@ -266,9 +268,19 @@ class SchedulerRuntime:
 
         return get_settings().scheduler_pause_file
 
+    def maintenance_lock_file(self) -> str:
+        if self._maintenance_lock_file is not None:
+            return self._maintenance_lock_file
+        from app.config import get_settings
+
+        return get_settings().maintenance_lock_file
+
     def pause_switch_on(self) -> bool:
-        path = self.pause_file()
-        return bool(path) and os.path.exists(path)
+        """The pause file, or a running cleanup's maintenance lock."""
+        return any(
+            path and os.path.exists(path)
+            for path in (self.pause_file(), self.maintenance_lock_file())
+        )
 
     def _stop_if_paused(self) -> bool:
         """Ask the process to stop when the pause file exists. Returns True
@@ -279,9 +291,9 @@ class SchedulerRuntime:
             return False
         self._pause_requested = True
         logger.info(
-            "scheduler %s pausing: %s exists; finishing in-flight work, then "
-            "stopping until the file is removed",
-            self.holder, self.pause_file(),
+            "scheduler %s pausing: %s or %s exists; finishing in-flight work, then "
+            "stopping until both are gone",
+            self.holder, self.pause_file(), self.maintenance_lock_file(),
         )
         self._on_pause()
         return True

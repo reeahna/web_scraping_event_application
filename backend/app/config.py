@@ -114,6 +114,10 @@ class Settings(BaseSettings):
     # within seconds. It lives in /tmp, so a container restart also resumes.
     # Empty turns the switch off. start.sh reads SCHEDULER_PAUSE_FILE too.
     scheduler_pause_file: str = "/tmp/bulletin-scheduler.pause"
+    # Held by scripts/retention.py execute for its whole run (O_EXCL, removed
+    # on exit). Imports stay paused while it exists, like the pause file, so
+    # removing the pause file mid-cleanup cannot restart the scheduler.
+    maintenance_lock_file: str = "/tmp/bulletin-maintenance.lock"
     # The web worker restarts itself once it is over `web_recycle_rss_mb`
     # after at least `web_recycle_min_uptime_seconds`. 0 (the default) turns
     # that off; start.sh turns it on, because only there does a gunicorn

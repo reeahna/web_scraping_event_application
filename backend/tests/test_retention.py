@@ -1,6 +1,7 @@
 """Event retention (60 days after the actual end) and provenance pruning."""
 
 import json
+import os
 from datetime import UTC, date, datetime, time, timedelta
 
 import pytest
@@ -376,6 +377,8 @@ def test_execute_refused_unless_imports_are_paused(
     summary = write_plan(db_session, plan_dir, now=NOW, include_provenance=False)
     pause = tmp_path / "bulletin-scheduler.pause"
     monkeypatch.setattr(get_settings(), "scheduler_pause_file", str(pause))
+    lock = tmp_path / "maintenance.lock"
+    monkeypatch.setattr(get_settings(), "maintenance_lock_file", str(lock))
     argv = ["retention.py", "execute", "--out", str(plan_dir),
             "--confirm", summary["plan_sha256"], "--part", "events"]
     monkeypatch.setattr("sys.argv", argv)
@@ -385,8 +388,17 @@ def test_execute_refused_unless_imports_are_paused(
     assert "imports are not paused" in capsys.readouterr().out
 
     pause.touch()
+    lock.write_text("1\n")  # another cleanup is running
+    assert cli.main() == 3
+    assert "another cleanup" in capsys.readouterr().out
+    lock.unlink()
+
     assert cli.main() == 0
-    assert "refused" not in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert "refused" not in out
+    if db_session.get_bind().dialect.name == "sqlite":
+        assert "checkpoint:" in out
+    assert not lock.exists()
 
 
 # --- imports must stay stopped for the whole run (review of 217b0c4) -------------------
@@ -394,7 +406,10 @@ def test_execute_refused_unless_imports_are_paused(
 
 def _fake_proc(root, processes):
     root.mkdir(parents=True, exist_ok=True)
+    processes = {1: ["/sbin/init"], **processes}
     for pid, argv in processes.items():
+        if (root / str(pid)).exists():
+            continue
         (root / str(pid)).mkdir(parents=True)
         (root / str(pid) / "cmdline").write_bytes(b"\0".join(a.encode() for a in argv) + b"\0")
     (root / "self").mkdir(exist_ok=True)
@@ -408,7 +423,29 @@ def test_scheduler_processes_are_found_in_proc(tmp_path):
         103: ["bash", "-c", "grep app.scheduler log"],
     })
     assert retention.scheduler_process_ids(proc) == [101]
-    assert retention.scheduler_process_ids(str(tmp_path / "missing")) == []
+
+
+def test_process_inspection_fails_closed(tmp_path, db_session):
+    with pytest.raises(retention.ProcessCheckError):
+        retention.scheduler_process_ids(str(tmp_path / "missing"))
+    (tmp_path / "empty").mkdir()
+    with pytest.raises(retention.ProcessCheckError):
+        retention.scheduler_process_ids(str(tmp_path / "empty"))
+    # A process whose command line cannot be read is not assumed harmless.
+    proc = _fake_proc(tmp_path / "proc", {})
+    (tmp_path / "proc" / "202").mkdir()
+    (tmp_path / "proc" / "202" / "cmdline").mkdir()
+    with pytest.raises(retention.ProcessCheckError, match="202"):
+        retention.scheduler_process_ids(proc)
+    # One that exited between the listing and the read is skipped.
+    (tmp_path / "proc" / "202" / "cmdline").rmdir()
+    assert retention.scheduler_process_ids(proc) == []
+    pause = tmp_path / "pause"
+    pause.touch()
+    problems = retention.quiescence_problems(
+        db_session, pause_file=str(pause), proc_root=str(tmp_path / "missing"), now=NOW
+    )
+    assert problems and "cannot list processes" in problems[0]
 
 
 def test_quiescence_needs_switch_no_process_and_no_heartbeat(tmp_path, db_session):
@@ -526,3 +563,74 @@ def test_checkpoint_reports_sqlite_result(db_session):
         assert result is not None and result.busy == 0
     else:
         assert result is None
+
+
+def test_each_batch_holds_the_write_lock_while_it_checks_and_deletes(
+    tmp_path, db_session, make_city, make_event, frozen_now
+):
+    """A writer that starts during a batch (a scheduler restarted by hand, the web
+    app, a shell) cannot write until the batch commits: the check and the deletes
+    happen under one write lock, so nothing can slip in between them."""
+    import sqlite3
+
+    if db_session.get_bind().dialect.name != "sqlite":
+        pytest.skip("SQLite write lock")
+    ids = _three_old_events(make_event, make_city)
+    db_path = retention.database_path(db_session)
+    blocked = []
+
+    def guard():
+        other = sqlite3.connect(db_path, timeout=0)
+        try:
+            other.execute(
+                "INSERT INTO scheduler_leader (id, holder, heartbeat_at) "
+                "VALUES (99, 'intruder', CURRENT_TIMESTAMP)"
+            )
+            other.commit()
+        except sqlite3.OperationalError as exc:
+            blocked.append(str(exc))
+        finally:
+            other.close()
+
+    report = execute_events(db_session, ids, batch_size=1, now=NOW, guard=guard)
+    assert report.events_deleted == 3
+    assert len(blocked) == 3 and all("locked" in b for b in blocked)
+    # Once the run is over, other writers work again.
+    other = sqlite3.connect(db_path, timeout=5)
+    other.execute("DELETE FROM scheduler_leader WHERE id = 99")
+    other.commit()
+    other.close()
+
+
+def test_a_failed_guard_releases_the_write_lock(tmp_path, db_session, make_city, make_event,
+                                                frozen_now):
+    import sqlite3
+
+    if db_session.get_bind().dialect.name != "sqlite":
+        pytest.skip("SQLite write lock")
+    ids = _three_old_events(make_event, make_city)
+
+    def guard():
+        raise PlanError("imports are no longer paused: test")
+
+    with pytest.raises(PlanError):
+        execute_events(db_session, ids, batch_size=1, now=NOW, guard=guard)
+    other = sqlite3.connect(retention.database_path(db_session), timeout=0)
+    other.execute("UPDATE scheduler_leader SET id = id WHERE 0")
+    other.commit()
+    other.close()
+
+
+def test_maintenance_lock_is_exclusive_and_removed_on_exit(tmp_path):
+    path = str(tmp_path / "maintenance.lock")
+    with retention.MaintenanceLock(path):
+        assert os.path.exists(path)
+        with pytest.raises(PlanError, match="another cleanup"), retention.MaintenanceLock(path):
+            pass
+        assert os.path.exists(path)
+    assert not os.path.exists(path)
+    with pytest.raises(RuntimeError), retention.MaintenanceLock(path):
+        raise RuntimeError("batch failed")
+    assert not os.path.exists(path)
+    with pytest.raises(PlanError), retention.MaintenanceLock(""):
+        pass

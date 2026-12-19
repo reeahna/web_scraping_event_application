@@ -38,7 +38,10 @@ async def _run() -> None:
 
     if runtime.pause_switch_on():
         # start.sh checks first, but the file can appear in between.
-        logger.info("scheduler paused (%s exists); not starting", runtime.pause_file())
+        logger.info(
+            "scheduler paused (%s or %s exists); not starting",
+            runtime.pause_file(), runtime.maintenance_lock_file(),
+        )
         return
     runtime.start()
     logger.info("scheduler process running; waiting for shutdown signal")

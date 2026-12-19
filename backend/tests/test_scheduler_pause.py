@@ -31,7 +31,18 @@ def _runtime(pause_file: Path, calls: list[str]) -> SchedulerRuntime:
         holder="test-holder",
         on_pause=lambda: calls.append("pause"),
         pause_file=str(pause_file),
+        maintenance_lock_file=str(pause_file.parent / "maintenance.lock"),
     )
+
+
+@pytest.mark.asyncio
+async def test_a_cleanup_lock_alone_pauses_the_scheduler(tmp_path, db_session):
+    calls: list[str] = []
+    runtime = _runtime(tmp_path / "pause", calls)
+    (tmp_path / "maintenance.lock").write_text("123\n")
+    assert runtime.pause_switch_on() is True
+    await runtime._heartbeat_tick()
+    assert calls == ["pause"]
 
 
 def test_default_pause_file_is_in_tmp():
@@ -114,7 +125,8 @@ async def test_pause_then_shutdown_releases_leadership(tmp_path, db_session):
 
 def test_empty_setting_turns_switch_off(tmp_path):
     calls: list[str] = []
-    runtime = SchedulerRuntime(holder="h", on_pause=lambda: calls.append("pause"), pause_file="")
+    runtime = SchedulerRuntime(holder="h", on_pause=lambda: calls.append("pause"),
+                               pause_file="", maintenance_lock_file="")
     assert runtime.pause_switch_on() is False
     assert runtime._stop_if_paused() is False
     assert calls == []
@@ -123,7 +135,8 @@ def test_empty_setting_turns_switch_off(tmp_path):
 def test_without_callback_the_switch_does_nothing(tmp_path):
     pause = tmp_path / "pause"
     pause.touch()
-    runtime = SchedulerRuntime(holder="h", pause_file=str(pause))
+    runtime = SchedulerRuntime(holder="h", pause_file=str(pause),
+                               maintenance_lock_file=str(tmp_path / "lock"))
     assert runtime.pause_switch_on() is True
     assert runtime._stop_if_paused() is False
 
@@ -156,7 +169,8 @@ def test_start_sh_waits_while_paused_and_resumes(tmp_path):
     pause.touch()
     runs = tmp_path / "runs"
     script = _supervisor_script(tmp_path)
-    env = {**os.environ, "SCHEDULER_PAUSE_FILE": str(pause)}
+    lock = tmp_path / "maintenance.lock"
+    env = {**os.environ, "SCHEDULER_PAUSE_FILE": str(pause), "MAINTENANCE_LOCK_FILE": str(lock)}
     proc = subprocess.Popen(
         ["bash", str(script)],
         env=env,
@@ -167,8 +181,12 @@ def test_start_sh_waits_while_paused_and_resumes(tmp_path):
     )
     try:
         assert not _wait_for(runs.exists, timeout=1.0), "started while paused"
+        # A running cleanup's lock keeps it paused when the pause file goes.
+        lock.write_text("123\n")
         pause.unlink()
-        assert _wait_for(runs.exists), "did not resume after the file was removed"
+        assert not _wait_for(runs.exists, timeout=1.0), "started while a cleanup holds the lock"
+        lock.unlink()
+        assert _wait_for(runs.exists), "did not resume after both files were removed"
     finally:
         # The loop runs in a subshell: stop the whole group, not just bash.
         os.killpg(proc.pid, signal.SIGKILL)
@@ -194,6 +212,7 @@ async def test_heartbeat_stays_fresh_through_a_long_drain(tmp_path, db_session):
     runtime = SchedulerRuntime(
         holder="test-holder", on_pause=lambda: calls.append("pause"),
         pause_file=str(pause), heartbeat_interval_seconds=1,
+        maintenance_lock_file=str(tmp_path / "maintenance.lock"),
     )
     runtime._is_leader = True
     runtime._scheduler.start(paused=True)
