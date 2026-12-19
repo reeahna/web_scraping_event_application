@@ -19,6 +19,8 @@ file in under a temporary name, checks its sha256, renames it into place,
 syncs the directory and runs ``integrity_check`` on the result.
 
     python scripts/db_swap.py fingerprint --db /data/app.db --out /tmp/fp.json
+    python scripts/db_swap.py compare --before /tmp/app-backup.db \
+        --after /tmp/compact.db --plan /tmp/retention-plan
     python scripts/db_swap.py swap --source /tmp/compact.db --sha <sha256> \
         --target /data/app.db --fingerprint /tmp/fp.json
 """
@@ -142,7 +144,11 @@ def preconditions(*, target: Path, proc_root: str) -> list[str]:
 
 
 def swap(*, source: Path, expected_sha: str, target: Path, recorded: dict | None,
-         proc_root: str = "/proc") -> dict[str, object]:
+         proc_root: str = "/proc", spare: int | None = None) -> dict[str, object]:
+    """Replace target with source. `spare` is the room that must be left
+    after the copy (SPARE_BYTES by default; 0 when putting the original back,
+    which only has to fit where it was)."""
+    spare = SPARE_BYTES if spare is None else spare
     problems = preconditions(target=target, proc_root=proc_root)
     if problems:
         raise SwapRefused("; ".join(problems))
@@ -165,10 +171,10 @@ def swap(*, source: Path, expected_sha: str, target: Path, recorded: dict | None
     old_files = [Path(str(target) + suffix) for suffix in ("", *SIDE_FILES)]
     old_bytes = sum(p.stat().st_size for p in old_files if p.exists())
     free_after = shutil.disk_usage(target.parent).free + old_bytes
-    if free_after < size + SPARE_BYTES:
+    if free_after < size + spare:
         raise SwapRefused(
             f"after removing the old files {free_after} bytes would be free, not enough for "
-            f"a {size}-byte database plus {SPARE_BYTES} spare; nothing was changed"
+            f"a {size}-byte database plus {spare} spare; nothing was changed"
         )
     for path in old_files:
         if path.exists():
@@ -191,12 +197,94 @@ def swap(*, source: Path, expected_sha: str, target: Path, recorded: dict | None
             "integrity_check": result, "free_bytes": shutil.disk_usage(target.parent).free}
 
 
+# Tables the cleanup may change, and how: events and event_provenance lose
+# the planned rows; alert_deliveries keep their rows (event_id set to NULL).
+CHANGED_TABLES = {"events", "event_provenance"}
+
+
+def compare(*, before: Path, after: Path, plan_dir: Path) -> dict[str, object]:
+    """Check a cleaned copy against the database it came from, read-only:
+    both pass integrity_check, the copy has no foreign key problem the
+    original did not have, every other table is unchanged (count and highest
+    rowid), every removed event is in the plan's events.txt (so every kept and
+    protected event is still there) and every removed provenance row is in
+    provenance.txt or belonged to a removed event."""
+    problems: list[str] = []
+    result: dict[str, object] = {}
+    for label, path in (("before", before), ("after", after)):
+        check = integrity_ok(path)
+        result[f"integrity_check_{label}"] = check
+        if check != "ok":
+            problems.append(f"{label} integrity_check: {check}")
+    if problems:
+        return {**result, "ok": False, "problems": problems}
+    con = sqlite3.connect(f"file:{after}?mode=ro", uri=True)
+    try:
+        con.execute("ATTACH DATABASE ? AS b", (f"file:{before}?mode=ro",))
+        fk_after = set(con.execute("PRAGMA main.foreign_key_check").fetchall())
+        fk_before = set(con.execute("PRAGMA b.foreign_key_check").fetchall())
+        new_fk = fk_after - fk_before
+        result["foreign_key_problems_new"] = len(new_fk)
+        if new_fk:
+            problems.append(f"{len(new_fk)} new foreign key problems, e.g. {sorted(new_fk)[:5]}")
+        fp_before, fp_after = fingerprint(before), fingerprint(after)
+        changed = sorted(
+            name for name in set(fp_before) | set(fp_after)
+            if name not in CHANGED_TABLES and fp_before.get(name) != fp_after.get(name)
+        )
+        if changed:
+            problems.append(f"tables that should be unchanged changed: {changed}")
+        result["rows"] = {
+            name: {"before": fp_before.get(name, [0])[0], "after": fp_after.get(name, [0])[0]}
+            for name in sorted(CHANGED_TABLES)
+        }
+        con.execute("CREATE TEMP TABLE plan_events (id INTEGER PRIMARY KEY)")
+        con.execute("CREATE TEMP TABLE plan_prov (id INTEGER PRIMARY KEY)")
+        con.execute("CREATE TEMP TABLE gone_events (id INTEGER PRIMARY KEY)")
+        for table, name in (("plan_events", "events.txt"), ("plan_prov", "provenance.txt")):
+            path = plan_dir / name
+            if path.exists():
+                with open(path) as fh:
+                    con.executemany(
+                        f"INSERT OR IGNORE INTO {table} VALUES (?)",
+                        ((int(line),) for line in fh if line.strip()),
+                    )
+        con.execute(
+            "INSERT INTO gone_events SELECT id FROM b.events EXCEPT SELECT id FROM main.events"
+        )
+        unplanned_events = con.execute(
+            "SELECT count(*) FROM gone_events WHERE id NOT IN (SELECT id FROM plan_events)"
+        ).fetchone()[0]
+        unplanned_prov = con.execute(
+            "SELECT count(*) FROM b.event_provenance p "
+            "WHERE p.id NOT IN (SELECT id FROM main.event_provenance) "
+            "AND p.id NOT IN (SELECT id FROM plan_prov) "
+            "AND p.event_id NOT IN (SELECT id FROM gone_events)"
+        ).fetchone()[0]
+        result["events_removed"] = con.execute("SELECT count(*) FROM gone_events").fetchone()[0]
+        result["events_removed_not_in_plan"] = unplanned_events
+        result["provenance_removed_not_in_plan"] = unplanned_prov
+        if unplanned_events:
+            problems.append(f"{unplanned_events} removed events are not in the plan")
+        if unplanned_prov:
+            problems.append(f"{unplanned_prov} removed provenance rows are not in the plan")
+    finally:
+        con.close()
+    result["bytes_before"] = before.stat().st_size
+    result["bytes_after"] = after.stat().st_size
+    return {**result, "ok": not problems, "problems": problems}
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     sub = parser.add_subparsers(dest="command", required=True)
     f = sub.add_parser("fingerprint", help="record per-table counts (read-only)")
     f.add_argument("--db", type=Path, required=True)
     f.add_argument("--out", type=Path, required=True)
+    c = sub.add_parser("compare", help="check a cleaned copy against the original (read-only)")
+    c.add_argument("--before", type=Path, required=True)
+    c.add_argument("--after", type=Path, required=True)
+    c.add_argument("--plan", type=Path, required=True, help="the approved plan folder")
     s = sub.add_parser("swap", help="replace the database with a verified copy")
     s.add_argument("--source", type=Path, required=True)
     s.add_argument("--sha", required=True, help="approved sha256 of the source")
@@ -215,10 +303,14 @@ def main(argv: list[str] | None = None) -> int:
         args.out.write_text(json.dumps(data, indent=2, sort_keys=True))
         print(f"{len(data)} tables recorded in {args.out}")
         return 0
+    if args.command == "compare":
+        report = compare(before=args.before, after=args.after, plan_dir=args.plan)
+        print(json.dumps(report, indent=2))
+        return 0 if report["ok"] else 3
     recorded = None if args.rollback else json.loads(args.fingerprint.read_text())
     try:
         result = swap(source=args.source, expected_sha=args.sha, target=args.target,
-                      recorded=recorded)
+                      recorded=recorded, spare=0 if args.rollback else None)
     except SwapRefused as exc:
         print(f"refused: {exc}")
         return 2

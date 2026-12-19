@@ -179,3 +179,109 @@ def test_cli_fingerprint_and_swap(setup, monkeypatch, capsys):
     assert code == 0
     assert '"integrity_check": "ok"' in capsys.readouterr().out
     assert _count(setup["target"]) == 100
+
+
+def _app_like(path: Path) -> None:
+    con = sqlite3.connect(path)
+    con.executescript("""
+        PRAGMA foreign_keys = OFF;
+        CREATE TABLE events (id INTEGER PRIMARY KEY, title TEXT);
+        CREATE TABLE event_provenance (id INTEGER PRIMARY KEY,
+            event_id INTEGER REFERENCES events(id));
+        CREATE TABLE saved_events (id INTEGER PRIMARY KEY,
+            event_id INTEGER REFERENCES events(id));
+    """)
+    con.executemany("INSERT INTO events VALUES (?, ?)", [(i, f"e{i}") for i in range(1, 11)])
+    # Event i has history rows 10*i .. 10*i+2.
+    con.executemany("INSERT INTO event_provenance VALUES (?, ?)",
+                    [(10 * i + k, i) for i in range(1, 11) for k in range(3)])
+    con.execute("INSERT INTO saved_events VALUES (1, 5)")
+    con.commit()
+    con.close()
+
+
+@pytest.fixture
+def cleaned(tmp_path):
+    before, after, plan = tmp_path / "before.db", tmp_path / "after.db", tmp_path / "plan"
+    _app_like(before)
+    plan.mkdir()
+    (plan / "events.txt").write_text("1\n2\n")
+    (plan / "provenance.txt").write_text("31\n41\n")
+    con = sqlite3.connect(before)
+    con.execute("VACUUM INTO ?", (str(after),))
+    con.close()
+    con = sqlite3.connect(after)
+    con.execute("DELETE FROM event_provenance WHERE event_id IN (1, 2) OR id IN (31, 41)")
+    con.execute("DELETE FROM events WHERE id IN (1, 2)")
+    con.commit()
+    con.close()
+    return before, after, plan
+
+
+def test_compare_accepts_a_cleanup_that_matches_the_plan(cleaned):
+    before, after, plan = cleaned
+    report = db_swap.compare(before=before, after=after, plan_dir=plan)
+    assert report["ok"], report["problems"]
+    assert report["events_removed"] == 2
+    assert report["rows"]["event_provenance"] == {"before": 30, "after": 22}
+
+
+def test_compare_catches_an_unplanned_event_deletion(cleaned):
+    before, after, plan = cleaned
+    con = sqlite3.connect(after)
+    con.execute("DELETE FROM event_provenance WHERE event_id = 7")
+    con.execute("DELETE FROM events WHERE id = 7")
+    con.commit()
+    con.close()
+    report = db_swap.compare(before=before, after=after, plan_dir=plan)
+    assert not report["ok"]
+    assert report["events_removed_not_in_plan"] == 1
+    assert report["provenance_removed_not_in_plan"] == 0
+
+
+def test_compare_catches_an_unplanned_provenance_deletion(cleaned):
+    before, after, plan = cleaned
+    con = sqlite3.connect(after)
+    con.execute("DELETE FROM event_provenance WHERE id = 90")
+    con.commit()
+    con.close()
+    assert db_swap.compare(before=before, after=after, plan_dir=plan)[
+        "provenance_removed_not_in_plan"] == 1
+
+
+def test_compare_catches_orphans_and_changes_to_other_tables(cleaned):
+    before, after, plan = cleaned
+    con = sqlite3.connect(after)
+    con.execute("UPDATE saved_events SET event_id = 1")
+    con.execute("INSERT INTO saved_events VALUES (2, 3)")
+    con.commit()
+    con.close()
+    report = db_swap.compare(before=before, after=after, plan_dir=plan)
+    assert not report["ok"]
+    assert report["foreign_key_problems_new"] == 1
+    assert any("saved_events" in p for p in report["problems"])
+
+
+def test_compare_cli_exit_codes(cleaned, capsys):
+    before, after, plan = cleaned
+    args = ["compare", "--before", str(before), "--after", str(after), "--plan", str(plan)]
+    assert db_swap.main(args) == 0
+    bad = after.parent / "bad.db"
+    bad.write_bytes(b"x" * 4096)
+    assert db_swap.main(["compare", "--before", str(before), "--after", str(bad),
+                         "--plan", str(plan)]) == 3
+
+
+def test_rollback_needs_only_the_room_the_original_had(setup, monkeypatch):
+    """The original filled the disk before, so putting it back must not
+    demand spare room on top; a forward swap still does."""
+    import shutil
+    from collections import namedtuple
+
+    usage = namedtuple("usage", "total used free")
+    size = setup["source"].stat().st_size
+    old = sum(p.stat().st_size for p in setup["target"].parent.iterdir())
+    monkeypatch.setattr(shutil, "disk_usage", lambda _p: usage(10**9, 10**9, size - old + 1))
+    with pytest.raises(db_swap.SwapRefused, match="nothing was changed"):
+        _swap(setup)
+    assert _swap(setup, recorded=None, spare=0)["integrity_check"] == "ok"

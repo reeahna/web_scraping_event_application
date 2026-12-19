@@ -107,10 +107,12 @@ is the primary backup.
 ### 3. Plan (read-only; go/no-go: owner approves the plan sha256)
 
 ```bash
-python scripts/retention.py plan --out /tmp/retention-plan
+cp /tmp/app-backup.db /tmp/work.db
+DATABASE_URL=sqlite:////tmp/work.db python scripts/retention.py plan --out /tmp/retention-plan
 ```
 
-Writes `events.txt`, `provenance.txt` and `summary.json` (counts per class
+The plan is written from the working copy (step 5 cleans that same copy), so
+the database it describes is exactly the one it is applied to. It writes `events.txt`, `provenance.txt` and `summary.json` (counts per class
 and per protection, list sizes, each list's sha256) and prints the plan's
 sha256. The owner approves that exact hash and which parts (events,
 provenance).
@@ -152,15 +154,22 @@ backup is already current; the fingerprint below proves it stayed that way.
 
 ```bash
 python scripts/db_swap.py fingerprint --db /data/app.db --out /tmp/fp.json
-cp /tmp/app-backup.db /tmp/work.db
-export DATABASE_URL=sqlite:////tmp/work.db
-python scripts/retention.py plan --out /tmp/retention-plan      # same sha as approved; if not, re-approve
+export DATABASE_URL=sqlite:////tmp/work.db                      # the step 3 copy
 python scripts/retention.py execute --out /tmp/retention-plan --confirm <sha> --part events
 python scripts/retention.py execute --out /tmp/retention-plan --confirm <sha> --part provenance
 python -c "import sqlite3; sqlite3.connect('/tmp/work.db').execute(\"VACUUM INTO '/tmp/compact.db'\")"
 unset DATABASE_URL
 python scripts/db_backup.py verify --path /tmp/compact.db       # integrity ok, prints sha256
+python scripts/db_swap.py compare --before /tmp/app-backup.db --after /tmp/compact.db \
+    --plan /tmp/retention-plan
 ```
+
+`compare` is read-only and exits 0 only if both files pass
+`integrity_check`, the copy has no foreign key problem the original lacked,
+every table other than `events` and `event_provenance` is unchanged (row
+count and highest rowid), every removed event is in `events.txt` (so every
+kept or protected event is still there) and every removed provenance row is
+in `provenance.txt` or belonged to a removed event. It prints both sizes.
 
 `execute` still requires imports paused (step 4) and at least 16 MiB free on
 the database's filesystem, here `/tmp`. Each part prints rows deleted, rows
@@ -223,11 +232,41 @@ place, syncs the directory and runs `integrity_check` (exit 0 when `ok`).
 - If it fails after removing the old files, or the result looks wrong, keep
   the site offline and put the original back from `/tmp` with the same tool:
   `python scripts/db_swap.py swap --source /tmp/app-backup.db --sha <backup
-  sha256> --target /data/app.db --rollback`. The original is smaller than the
-  space the copy freed, so it fits.
+  sha256> --target /data/app.db --rollback`. With `--rollback` no spare room
+  is required: the original only has to fit where it was, and the disk is
+  then full again, exactly as before the recovery.
 - If `/tmp` was lost (a restart), the off-server download from step 2 and
   Render's daily snapshot remain. Uploading over SSH needs the site offline
   and the same checks; settle that path before step 6 if it might be needed.
+
+### Rehearsal (Dec 19, 2026, synthetic data on a full disk)
+
+A 256 MiB tmpfs stood in for `/data`, holding a database built with the
+app's migrations and filled with synthetic events and repeated provenance
+until writes failed with "database or disk is full" (0 bytes free). The
+steps above then ran as written:
+
+- backup to another filesystem, integrity `ok`; fingerprint recorded;
+- plan, events and provenance cleanup on the copy: 2,940 of 3,000 old events
+  removed (60 kept by an audit log entry), 122,854 repeated provenance rows
+  removed; `VACUUM INTO` gave 53 MB from 265 MB; `compare` passed;
+- `swap` refused with offline mode off, refused while another process (and
+  then the running app, before its first offline request) had the database
+  open, naming the process, and refused a wrong sha256;
+- with the real app running in offline mode, one request closed its
+  connections and `swap` succeeded (under 1 second on tmpfs); 0 bytes free
+  became 215 MB free; `quick_check` ok; a write succeeded; the site answered
+  200 as soon as the offline file was removed;
+- rollback put the original back on the shrunk disk (`--rollback`, sha256
+  identical to the backup, disk full again) with the app running; the site
+  came back and reopened it.
+
+Not covered: Render's disk speed (the copy and two sha256 reads of about
+400 MiB take tens of seconds there, so the offline window is a few minutes),
+and whether the Render Shell can read every process's open files (it runs
+as root in the same container, so it should; the sandbox used here could not
+read its own init process, which was left out of the scan). The read-only
+measurement before step 2 checks that.
 
 ## Freed space and the file size
 
