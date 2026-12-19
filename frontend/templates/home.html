@@ -171,12 +171,12 @@
     <div id="event-map" class="event-map" data-map-url="/events/map?city_id={{ selected_city.id }}{{ map_sep }}{{ map_query_string }}"
          data-tile-url="{{ map_tile_url }}" data-attribution="{{ map_attribution }}"
          {% if selected_city and selected_city.default_latitude is not none and selected_city.default_longitude is not none %}data-center-lat="{{ selected_city.default_latitude }}" data-center-lng="{{ selected_city.default_longitude }}"{% endif %}></div>
-    <p class="map-note" id="event-map-note">Showing events with a known location. The full list below includes every matching event.</p>
+    <p class="map-note" id="event-map-note" role="status">Showing events with a known location. The full list below includes every matching event.</p>
   </section>
   {% endif %}
 
   <div class="results-head">
-    <h2 class="results-heading" id="results">{{ total }} event{{ 's' if total != 1 else '' }}</h2>
+    <h2 class="results-heading" id="results">{{ total }} event{{ 's' if total != 1 else '' }}{% if filters.q %} <span class="results-query">for “{{ filters.q }}”</span>{% endif %}</h2>
     {% if active_filters %}<a href="{{ town.path }}" class="filter-clear-link">Clear filters</a>{% endif %}
   </div>
   {#- When the town's sources were last checked: the time by which every source
@@ -266,13 +266,41 @@
        "&view=map" if filters.view == 'map' else ""
      ) }}
   {% else %}
-  <div class="empty-state">
+  {#- Why the list is empty decides what the reader can do about it, so each
+      case says its own thing: a town with nothing listed yet, a page number
+      past the end, a search with no match, or filters (or a date window)
+      that leave nothing. A town with nothing listed offers no "Clear
+      filters", because there is nothing to clear. -#}
+  <div class="empty-state" role="status">
+    {% if not town.upcoming %}
+    <h3>Nothing listed in {{ selected_city.name }} yet</h3>
+    <p>Bulletin adds events here as soon as local venues and campus calendars publish them. Check back soon{% if town.nearby %}, or see what's on in a town nearby{% endif %}.</p>
+    <p class="empty-state-actions">
+      {% if town.nearby %}<a href="#nearby-towns-heading" class="filter-clear-link">Events near {{ selected_city.name }}</a>{% endif %}
+      <a href="/" class="filter-clear-link">Browse all towns</a>
+    </p>
+    {% elif total %}
+    <h3>This page is past the end of the list</h3>
+    <p>There {{ "is" if total == 1 else "are" }} {{ total }} matching event{{ "s" if total != 1 }}, on fewer pages than this.</p>
+    <p class="empty-state-actions"><a href="{{ base_path }}?{{ query_string }}{% if filters.view == 'map' %}{{ sep }}view=map{% endif %}" class="filter-clear-link">Back to the first page</a></p>
+    {% elif filters.q and active_filters == 1 and not town.window %}
+    <h3>No events match “{{ filters.q }}”</h3>
+    <p>Search looks at event titles and venues. Try a shorter word, or check the spelling.</p>
+    <p class="empty-state-actions"><a href="{{ base_path }}{{ view_suffix }}" class="filter-clear-link">Clear the search</a></p>
+    {% elif town.window and not active_filters %}
+    <h3>Nothing listed for {{ "today" if town.window == "today" else "this weekend" }} yet</h3>
+    <p>There {{ "is" if town.upcoming == 1 else "are" }} {{ town.upcoming }} upcoming event{{ "s" if town.upcoming != 1 }} in {{ selected_city.name }} on other days.</p>
+    <p class="empty-state-actions"><a href="{{ town.path }}" class="filter-clear-link">See everything coming up in {{ selected_city.name }}</a></p>
+    {% else %}
     <h3>No events match these filters</h3>
     <p>Try widening your date range or clearing filters to see everything upcoming.</p>
+    <p class="empty-state-actions">
     {% if town.window %}
     <a href="{{ town.path }}" class="filter-clear-link">See everything coming up in {{ selected_city.name }}</a>
     {% else %}
     <a href="{{ base_path }}" class="filter-clear-link">Clear filters</a>
+    {% endif %}
+    </p>
     {% endif %}
   </div>
   {% endif %}
