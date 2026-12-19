@@ -6,7 +6,9 @@ summary.json) and prints the plan's sha256. Nothing is deleted.
 `execute` deletes exactly an approved plan, and only when:
   * --confirm is the sha256 printed by `plan` for that folder (the plan
     someone reviewed), and no list in it changed since;
-  * the scheduler has not sent a heartbeat for 5 minutes (imports paused);
+  * the pause switch is on (settings.scheduler_pause_file exists, so
+    start.sh cannot start the scheduler again mid-cleanup) and the scheduler
+    has not sent a heartbeat for 5 minutes (imports paused);
   * --part names what was approved: events (cleanup A) or provenance (B).
 Every batch is re-checked against the whole policy before it is deleted.
 
@@ -19,11 +21,13 @@ Usage (from backend/, production: in the Render Shell):
 
 import argparse
 import json
+import os
 import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from app.config import get_settings
 from app.database import SessionLocal
 from app.services.retention import (
     PlanError,
@@ -63,6 +67,13 @@ def main() -> int:
             return 2
         if args.part not in summary:
             print(f"refused: the plan has no {args.part} list")
+            return 2
+        pause_file = get_settings().scheduler_pause_file
+        if not pause_file or not os.path.exists(pause_file):
+            print(
+                f"refused: imports are not paused; run `touch {pause_file or '<pause file>'}`"
+                " and wait for the scheduler to stop"
+            )
             return 2
         if not scheduler_is_idle(db):
             print("refused: the scheduler sent a heartbeat in the last 5 minutes; pause it first")

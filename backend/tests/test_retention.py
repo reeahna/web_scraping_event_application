@@ -352,3 +352,38 @@ def test_many_rechecks_never_hide_the_previous_import_row(db_session, make_city,
         **{**fields, "raw_record_hash": "b"},
     )
     assert changed is not None
+
+
+def _retention_cli():
+    import importlib.util
+    from pathlib import Path
+
+    spec = importlib.util.spec_from_file_location(
+        "retention_cli", Path(__file__).resolve().parents[1] / "scripts" / "retention.py"
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_execute_refused_unless_imports_are_paused(
+    tmp_path, db_session, make_city, make_event, monkeypatch, capsys
+):
+    from app.config import get_settings
+
+    _old(make_event, make_city())
+    plan_dir = tmp_path / "plan"
+    summary = write_plan(db_session, plan_dir, now=NOW, include_provenance=False)
+    pause = tmp_path / "bulletin-scheduler.pause"
+    monkeypatch.setattr(get_settings(), "scheduler_pause_file", str(pause))
+    argv = ["retention.py", "execute", "--out", str(plan_dir),
+            "--confirm", summary["plan_sha256"], "--part", "events"]
+    monkeypatch.setattr("sys.argv", argv)
+    cli = _retention_cli()
+
+    assert cli.main() == 2
+    assert "imports are not paused" in capsys.readouterr().out
+
+    pause.touch()
+    assert cli.main() == 0
+    assert "refused" not in capsys.readouterr().out

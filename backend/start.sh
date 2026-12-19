@@ -10,8 +10,28 @@ alembic upgrade head
 # Supervise the background scraper: if it exits for any reason, log it and
 # restart after a short backoff. Crucially, its death never takes down the web
 # server — the site stays up even if the scheduler is unhealthy.
+#
+# Pause switch: while $SCHEDULER_PAUSE_FILE exists the scheduler is not
+# started (and a running one stops itself at its next heartbeat). In Render
+# Shell: `touch /tmp/bulletin-scheduler.pause` pauses imports, `rm` resumes
+# them. No restart or setting change is needed; see docs/disk-recovery.md.
+SCHEDULER_PAUSE_FILE="${SCHEDULER_PAUSE_FILE-/tmp/bulletin-scheduler.pause}"
+export SCHEDULER_PAUSE_FILE
 (
+  paused=0
   while true; do
+    if [ -n "$SCHEDULER_PAUSE_FILE" ] && [ -e "$SCHEDULER_PAUSE_FILE" ]; then
+      if [ "$paused" -eq 0 ]; then
+        echo "[start.sh] scheduler paused: $SCHEDULER_PAUSE_FILE exists"
+        paused=1
+      fi
+      sleep 5
+      continue
+    fi
+    if [ "$paused" -eq 1 ]; then
+      echo "[start.sh] scheduler resuming: $SCHEDULER_PAUSE_FILE removed"
+      paused=0
+    fi
     python -m app.scheduler || echo "[start.sh] scheduler exited (code $?); restarting in 5s"
     sleep 5
   done

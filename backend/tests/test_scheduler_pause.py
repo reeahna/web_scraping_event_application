@@ -1,0 +1,177 @@
+"""Imports can be paused without a restart or a setting change.
+
+Disk recovery (docs/disk-recovery.md) needs the scheduler stopped while the
+retention cleanup runs. Killing the process does not work, because start.sh
+starts it again within seconds, and a setting change restarts the container.
+While the pause file exists the scheduler stops itself gracefully and start.sh
+waits; removing the file resumes imports.
+"""
+
+from __future__ import annotations
+
+import os
+import signal
+import subprocess
+import textwrap
+from datetime import UTC, datetime
+from pathlib import Path
+
+import pytest
+
+from app.config import get_settings
+from app.models import SchedulerLeader
+from app.scheduler.runtime import SchedulerRuntime
+from app.services.scheduler import LEADER_ROW_ID, try_become_leader
+
+START_SH = Path(__file__).resolve().parents[1] / "start.sh"
+
+
+def _runtime(pause_file: Path, calls: list[str]) -> SchedulerRuntime:
+    return SchedulerRuntime(
+        holder="test-holder",
+        on_pause=lambda: calls.append("pause"),
+        pause_file=str(pause_file),
+    )
+
+
+def test_default_pause_file_is_in_tmp():
+    # /tmp is container-local: the switch needs no space on the database disk,
+    # and a container restart clears it, so imports never stay paused by accident.
+    assert get_settings().scheduler_pause_file == "/tmp/bulletin-scheduler.pause"
+
+
+@pytest.mark.asyncio
+async def test_heartbeat_requests_stop_once_when_file_exists(tmp_path, db_session):
+    calls: list[str] = []
+    pause = tmp_path / "pause"
+    runtime = _runtime(pause, calls)
+
+    await runtime._heartbeat_tick()
+    assert calls == []
+    assert runtime._is_leader is True
+
+    pause.touch()
+    await runtime._heartbeat_tick()
+    await runtime._heartbeat_tick()
+    assert calls == ["pause"]
+
+
+@pytest.mark.asyncio
+async def test_paused_heartbeat_does_not_renew_leadership(tmp_path, db_session):
+    calls: list[str] = []
+    pause = tmp_path / "pause"
+    pause.touch()
+    old = datetime(2026, 1, 1, tzinfo=UTC)
+    db_session.add(SchedulerLeader(id=LEADER_ROW_ID, holder="test-holder", heartbeat_at=old))
+    db_session.commit()
+    runtime = _runtime(pause, calls)
+    runtime._is_leader = True
+
+    await runtime._heartbeat_tick()
+
+    db_session.expire_all()
+    row = db_session.get(SchedulerLeader, LEADER_ROW_ID)
+    assert row.heartbeat_at.replace(tzinfo=UTC) == old
+
+
+@pytest.mark.asyncio
+async def test_no_dispatch_after_pause_requested(tmp_path, monkeypatch):
+    calls: list[str] = []
+    pause = tmp_path / "pause"
+    pause.touch()
+    runtime = _runtime(pause, calls)
+    runtime._is_leader = True
+    assert runtime._stop_if_paused() is True
+
+    def fail(_now):
+        raise AssertionError("dispatch must not look for due sites while pausing")
+
+    monkeypatch.setattr(runtime, "_due_website_ids", fail)
+    await runtime._dispatch_tick()
+
+
+@pytest.mark.asyncio
+async def test_pause_then_shutdown_releases_leadership(tmp_path, db_session):
+    calls: list[str] = []
+    pause = tmp_path / "pause"
+    db_session.add(
+        SchedulerLeader(id=LEADER_ROW_ID, holder="test-holder", heartbeat_at=datetime.now(UTC))
+    )
+    db_session.commit()
+    runtime = _runtime(pause, calls)
+    runtime._is_leader = True
+    runtime._scheduler.start(paused=True)
+
+    pause.touch()
+    await runtime._heartbeat_tick()
+    assert calls == ["pause"]
+    await runtime.shutdown()
+
+    db_session.expire_all()
+    assert db_session.get(SchedulerLeader, LEADER_ROW_ID) is None
+    assert try_become_leader(db_session, "after-resume") is True
+
+
+def test_empty_setting_turns_switch_off(tmp_path):
+    calls: list[str] = []
+    runtime = SchedulerRuntime(holder="h", on_pause=lambda: calls.append("pause"), pause_file="")
+    assert runtime.pause_switch_on() is False
+    assert runtime._stop_if_paused() is False
+    assert calls == []
+
+
+def test_without_callback_the_switch_does_nothing(tmp_path):
+    pause = tmp_path / "pause"
+    pause.touch()
+    runtime = SchedulerRuntime(holder="h", pause_file=str(pause))
+    assert runtime.pause_switch_on() is True
+    assert runtime._stop_if_paused() is False
+
+
+def _supervisor_script(tmp_path: Path) -> Path:
+    """start.sh's scheduler loop, cut out and pointed at a fake scheduler."""
+    text = START_SH.read_text()
+    start = text.index('SCHEDULER_PAUSE_FILE="${SCHEDULER_PAUSE_FILE')
+    end = text.index(") &", start) + len(")")
+    loop = text[start:end].replace("python -m app.scheduler", f"echo run >> {tmp_path}/runs")
+    loop = loop.replace("sleep 5", "sleep 0.1")
+    script = tmp_path / "loop.sh"
+    script.write_text("set -u\n" + textwrap.dedent(loop) + "\n")
+    return script
+
+
+def _wait_for(predicate, timeout=5.0):
+    import time
+
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return True
+        time.sleep(0.05)
+    return False
+
+
+def test_start_sh_waits_while_paused_and_resumes(tmp_path):
+    pause = tmp_path / "pause"
+    pause.touch()
+    runs = tmp_path / "runs"
+    script = _supervisor_script(tmp_path)
+    env = {**os.environ, "SCHEDULER_PAUSE_FILE": str(pause)}
+    proc = subprocess.Popen(
+        ["bash", str(script)],
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        start_new_session=True,
+    )
+    try:
+        assert not _wait_for(runs.exists, timeout=1.0), "started while paused"
+        pause.unlink()
+        assert _wait_for(runs.exists), "did not resume after the file was removed"
+    finally:
+        # The loop runs in a subshell: stop the whole group, not just bash.
+        os.killpg(proc.pid, signal.SIGKILL)
+        out, _ = proc.communicate(timeout=10)
+    assert "scheduler paused" in out
+    assert "scheduler resuming" in out
