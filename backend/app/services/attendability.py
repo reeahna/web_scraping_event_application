@@ -506,6 +506,10 @@ _DEADLINE_TITLE = _rx(
     r"\bopen call to artists\b|"
     # A church calendar's fasting period: "Nativity Fast Ends".
     r"\bfast (ends|begins)\s*$|"
+    # Observance markers on a university calendar: "Kwanzaa Begins", "Eid al-Fitr
+    # Ends", "Black History Month Begins".
+    r"^\s*(kwanzaa|eid al-(fitr|adha)|ramadan|lent|advent|passover|hanukkah|chanukah|"
+    r"diwali|[\w\u2019' ]+ history month)\s+(begins|ends)\s*$|"
     # "Call to Artists: Afrofuturism Week Exhibition" asks for submissions; the show
     # itself ("Call to Artists Exhibition: Opening Reception") stays.
     r"^\s*call to artists\b(?!.*\b(opening|reception|showcase|on view|gallery night|"

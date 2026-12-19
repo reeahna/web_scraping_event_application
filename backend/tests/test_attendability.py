@@ -1285,6 +1285,15 @@ def test_dec18_titles_are_left_out(title, reason):
 
 @pytest.mark.parametrize(
     "title",
+    ["Kwanzaa Begins", "Kwanzaa Ends", "Eid al-Fitr Ends", "Black History Month Begins",
+     "Women\u2019s History Month Begins", "Ramadan Begins"],
+)
+def test_dec19_observance_markers_are_left_out(title):
+    assert not_attendable_reason(title=title) == DEADLINE
+
+
+@pytest.mark.parametrize(
+    "title",
     [
         "Pottery Studio Class",
         "Open Studio Class: Figure Drawing",
@@ -1306,6 +1315,15 @@ def test_dec18_titles_are_left_out(title, reason):
     ],
 )
 def test_dec18_lookalikes_are_kept(title):
+    assert not_attendable_reason(title=title) is None
+
+
+@pytest.mark.parametrize(
+    "title",
+    ["Kwanzaa Celebration", "Black History Month Begins: Opening Reception",
+     "Eid al-Fitr Dinner", "Spring Break Begins Party", "Women's History Month Film Series"],
+)
+def test_dec19_observance_lookalikes_are_kept(title):
     assert not_attendable_reason(title=title) is None
 
 
