@@ -4,8 +4,19 @@
 # persistent disk.
 set -euo pipefail
 
-# Apply any pending database migrations (idempotent; a no-op once up to date).
-alembic upgrade head
+# A database swap in progress (scripts/db_swap.py, docs/disk-recovery.md)
+# leaves a marker next to the database file until the operator confirms the
+# result. While it exists: no migrations (on a missing file they would create
+# a new, empty database), no scheduler, and the app serves only its
+# maintenance page (app/core/maintenance.py). This survives a restart.
+DB_SWAP_MARKER="$(python -c 'from app.core.maintenance import swap_marker; print(swap_marker())')"
+export DB_SWAP_MARKER
+if [ -n "$DB_SWAP_MARKER" ] && [ -e "$DB_SWAP_MARKER" ]; then
+  echo "[start.sh] database swap in progress ($DB_SWAP_MARKER): maintenance mode, no migrations"
+else
+  # Apply any pending database migrations (idempotent; a no-op once up to date).
+  alembic upgrade head
+fi
 
 # Supervise the background scraper: if it exits for any reason, log it and
 # restart after a short backoff. Crucially, its death never takes down the web
@@ -24,7 +35,8 @@ export SCHEDULER_PAUSE_FILE MAINTENANCE_LOCK_FILE DB_OFFLINE_FILE
 scheduler_paused() {
   { [ -n "$SCHEDULER_PAUSE_FILE" ] && [ -e "$SCHEDULER_PAUSE_FILE" ]; } ||
     { [ -n "$MAINTENANCE_LOCK_FILE" ] && [ -e "$MAINTENANCE_LOCK_FILE" ]; } ||
-    { [ -n "$DB_OFFLINE_FILE" ] && [ -e "$DB_OFFLINE_FILE" ]; }
+    { [ -n "$DB_OFFLINE_FILE" ] && [ -e "$DB_OFFLINE_FILE" ]; } ||
+    { [ -n "${DB_SWAP_MARKER-}" ] && [ -e "${DB_SWAP_MARKER-}" ]; }
 }
 (
   paused=0

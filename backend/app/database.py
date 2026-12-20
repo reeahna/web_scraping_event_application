@@ -21,6 +21,15 @@ engine = create_engine(settings.database_url, connect_args=connect_args)
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 
 if _is_sqlite:
+    @event.listens_for(engine, "do_connect")
+    def _refuse_while_offline(dialect, conn_rec, cargs, cparams) -> None:
+        # Database offline mode (app.core.maintenance): no process in the app
+        # opens the file while it is being swapped, so a clean check of open
+        # files stays clean. Runs before the file is opened.
+        from app.core.maintenance import refuse_while_offline
+
+        refuse_while_offline()
+
     @event.listens_for(engine, "connect")
     def _configure_sqlite_connection(dbapi_connection, connection_record) -> None:
         cursor = dbapi_connection.cursor()

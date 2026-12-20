@@ -84,40 +84,10 @@ Deploy the write-on-change change before or with any cleanup, or the space
 refills in about three weeks. No migration: deploying writes nothing to
 `/data`.
 
-### 2. Backup off the disk (go/no-go: integrity_check ok, sha256 recorded)
+### 2. Pause imports (go/no-go: pause file present, no scheduler process, no heartbeat for 5 minutes)
 
-```bash
-python scripts/db_backup.py backup --source /data/app.db --to /tmp/app-backup.db
-```
-
-Uses SQLite's online backup API in one read transaction (a consistent copy
-while the app runs), writes only to `/tmp` (59 GB free on Dec 18), then runs
-`PRAGMA integrity_check` and prints the size, sha256 and counts. Then copy it
-off the server and check the sha256 matches:
-
-```bash
-ssh <service>@ssh.<region>.render.com "cat /tmp/app-backup.db" > app-backup.db
-python scripts/db_backup.py verify --path app-backup.db
-```
-
-Note the time of Render's latest automatic disk snapshot too (daily, kept 7
-days). Render advises against disk restores for databases, so the copy above
-is the primary backup.
-
-### 3. Plan (read-only; go/no-go: owner approves the plan sha256)
-
-```bash
-cp /tmp/app-backup.db /tmp/work.db
-DATABASE_URL=sqlite:////tmp/work.db python scripts/retention.py plan --out /tmp/retention-plan
-```
-
-The plan is written from the working copy (step 5 cleans that same copy), so
-the database it describes is exactly the one it is applied to. It writes `events.txt`, `provenance.txt` and `summary.json` (counts per class
-and per protection, list sizes, each list's sha256) and prints the plan's
-sha256. The owner approves that exact hash and which parts (events,
-provenance).
-
-### 4. Pause imports (go/no-go: pause file present, no scheduler process, no heartbeat for 5 minutes)
+Before the backup, so nothing the scheduler writes can fall between the backup
+and the swap (the swap also proves that, see step 6).
 
 In the Render Shell, with no restart and no setting change:
 
@@ -144,79 +114,129 @@ resumes imports within seconds, and a container restart clears `/tmp`, so
 imports never stay paused by accident. `SCHEDULER_PAUSE_FILE` moves the file;
 empty turns the switch off.
 
-### 5. Clean and compact a copy in /tmp (go/no-go: plan sha256 approved, copy verified)
+### 3. Backup off the disk (go/no-go: integrity_check ok, sha256 and digest recorded, off-server copy verified)
+
+```bash
+python scripts/db_backup.py backup --source /data/app.db --to /tmp/app-backup.db
+python scripts/db_swap.py digest --db /tmp/app-backup.db
+```
+
+The backup uses SQLite's online backup API in one read transaction (a
+consistent copy), writes only to `/tmp` (59 GB free on Dec 18), then runs
+`PRAGMA integrity_check` and prints the size, sha256 and counts. `digest` is a
+sha256 over the schema and every row of every table: two databases with the
+same digest hold the same data. Then copy the backup off the server and check
+it there (the restore drill: the copy must be usable on its own):
+
+```bash
+ssh <service>@ssh.<region>.render.com "cat /tmp/app-backup.db" > app-backup.db
+python scripts/db_backup.py verify --path app-backup.db      # same sha256, integrity ok
+python scripts/db_swap.py digest --db app-backup.db          # same digest
+```
+
+Note the time of Render's latest automatic disk snapshot too (daily, kept 7
+days). Render advises against disk restores for databases, so the copy above
+is the primary backup. Uploading it back over SSH (if `/tmp` were lost) is
+the one path not yet tried on Render: rehearse it on a scratch file in `/tmp`
+before step 6.
+
+### 4. Plan (read-only; go/no-go: owner approves the plan sha256)
+
+```bash
+cp /tmp/app-backup.db /tmp/work.db
+DATABASE_URL=sqlite:////tmp/work.db python scripts/retention.py plan --out /tmp/retention-plan
+```
+
+The plan is written from the working copy (step 5 cleans that same copy), so
+the database it describes is exactly the one it is applied to. It writes
+`events.txt`, `provenance.txt` and `summary.json` (counts per class and per
+protection, list sizes, each list's sha256) and prints the plan's sha256. The
+owner approves that exact hash and which parts (events, provenance).
+
+### 5. Clean, compact and compare the copy in /tmp (go/no-go: compare ok; owner approves the compacted sha256 and size)
 
 With 0 bytes free on `/data` nothing can be deleted there, and the owner
 ruled out growing the disk (Dec 19, 2026: no added hosting cost). So the
-cleanup runs on a copy in `/tmp`, which has plenty of room, and nothing on
-`/data` changes in this step. A full disk refuses every write, so the step 2
-backup is already current; the fingerprint below proves it stayed that way.
+cleanup runs on the copy in `/tmp`; nothing on `/data` changes in this step.
 
 ```bash
-python scripts/db_swap.py fingerprint --db /data/app.db --out /tmp/fp.json
-export DATABASE_URL=sqlite:////tmp/work.db                      # the step 3 copy
-python scripts/retention.py execute --out /tmp/retention-plan --confirm <sha> --part events
-python scripts/retention.py execute --out /tmp/retention-plan --confirm <sha> --part provenance
+export DATABASE_URL=sqlite:////tmp/work.db
+python scripts/retention.py execute --out /tmp/retention-plan --confirm <plan sha> --part events
+python scripts/retention.py execute --out /tmp/retention-plan --confirm <plan sha> --part provenance
 python -c "import sqlite3; sqlite3.connect('/tmp/work.db').execute(\"VACUUM INTO '/tmp/compact.db'\")"
 unset DATABASE_URL
-python scripts/db_backup.py verify --path /tmp/compact.db       # integrity ok, prints sha256
+python scripts/db_backup.py verify --path /tmp/compact.db
 python scripts/db_swap.py compare --before /tmp/app-backup.db --after /tmp/compact.db \
-    --plan /tmp/retention-plan
+    --plan /tmp/retention-plan --confirm <plan sha> --out /tmp/compare.json
 ```
 
-`compare` is read-only and exits 0 only if both files pass
-`integrity_check`, the copy has no foreign key problem the original lacked,
-every table other than `events` and `event_provenance` is unchanged (row
-count and highest rowid), every removed event is in `events.txt` (so every
-kept or protected event is still there) and every removed provenance row is
-in `provenance.txt` or belonged to a removed event. It prints both sizes.
+`execute` requires imports paused and at least 16 MiB free on the database's
+filesystem, here `/tmp`. `compare` is read-only and exits 0 only if both files
+pass `integrity_check`, the schema is the same, every table other than
+`events`, `event_provenance` and `alert_deliveries` is identical row for row,
+no event or provenance row was added or changed, every removed event is in
+`events.txt` (so every kept and protected event is still there, unchanged),
+every removed provenance row is in `provenance.txt` or belonged to a removed
+event, `alert_deliveries` differ only by `event_id` set to NULL for removed
+events, and there is no new foreign key problem. Its report records both
+files' sha256, the plan's sha256 and the backup's digest; `swap` accepts the
+copy only with this report. Measured Dec 18: about 954 MiB before, about
+395 MiB after (estimate 350 to 450) with both parts.
 
-`execute` still requires imports paused (step 4) and at least 16 MiB free on
-the database's filesystem, here `/tmp`. Each part prints rows deleted, rows
-skipped because they are now protected, and batches; a count mismatch rolls
-the batch back and stops. The owner approves the compacted file's sha256 and
-size before step 6. Measured Dec 18: about 954 MiB before, about 395 MiB
-after (estimate 350 to 450) with both parts.
+### 6. Swap in the compacted copy (offline window, a few minutes; go/no-go: owner approves)
 
-`python scripts/wal_check.py /data/app.db` (read-only) reports whether a
-checkpoint could finish without growing the file. Information only.
-
-### 6. Swap in the compacted copy (offline window, a few minutes; go/no-go: owner approves the sha256)
-
-A restart clears `/tmp`, so the swap happens without one, in database
-offline mode (`app/core/maintenance.py`):
+A restart clears `/tmp`, so the swap happens without one:
 
 ```bash
-touch /tmp/bulletin-db-offline         # site shows "back in a few minutes" (503)
-curl -s -o /dev/null https://<site>/   # each offline request closes the web worker's connections
+touch /tmp/bulletin-db-offline         # maintenance page; no new database connections
+curl -s -o /dev/null https://<site>/   # the web worker closes its pooled connections
 python scripts/db_swap.py swap --source /tmp/compact.db --sha <approved sha256> \
-    --target /data/app.db --fingerprint /tmp/fp.json
+    --target /data/app.db --report /tmp/compare.json
+# verify (step 7's first list), then:
+python scripts/db_swap.py finish --target /data/app.db
 rm /tmp/bulletin-db-offline            # site back on the new file
 ```
 
 While the offline file exists every request except `/health/live` (Render's
 health check) and static files gets the maintenance page, no route or other
-middleware runs, visit counts are not written, and the scheduler stays paused.
-`swap` refuses, changing nothing, unless:
+middleware runs, the app refuses to open any new database connection (web
+worker, background tasks, scripts using the app's engine), visit counts are
+not written and the scheduler stays paused.
 
-- the offline file and the pause file both exist;
-- no process has `app.db`, `app.db-wal`, `app.db-shm` or `app.db-journal` open
-  (it reads every process's open files under `/proc` and fails closed if it
-  cannot; if the web worker still holds one, send another request and retry);
-- the copy is outside `/data`, matches the approved sha256 and passes
-  `integrity_check`;
-- `/data/app.db` still has the fingerprint taken in step 5 (row count and
-  highest rowid of every table), so nothing written since the backup is lost;
-- the space freed by removing the old files covers the copy plus 16 MiB.
+`swap` refuses, changing nothing, unless: the offline and pause files exist;
+no other swap is running (`/tmp/bulletin-db-swap.lock`); the copy matches the
+approved sha256, passes `integrity_check` and is the copy the compare report
+approved; no process has `app.db` or its `-wal`, `-shm` or `-journal` open (a
+scan of every process's open files, failing closed if any cannot be read);
+and it can take an exclusive SQLite lock on the live database. That lock
+cannot be taken while any other connection is open, and while it is held no
+connection can open the database, so the check holds until the old file is
+gone. Under the lock it computes the live database's digest and refuses
+unless it equals the backup's: any write since the backup (an update, a
+delete and re-insert, anything still in the WAL) stops the swap.
 
-Then it removes the old database, WAL and shared-memory files, copies the
-file in as `app.db.swap`, syncs it, checks the sha256 again, renames it into
-place, syncs the directory and runs `integrity_check` (exit 0 when `ok`).
+Then it creates `/data/app.db.swap-in-progress`, removes the old database,
+WAL and shared-memory files, copies the new file in as `app.db.swap`, syncs
+it, checks its sha256 again, renames it into place, syncs the directory and
+runs `integrity_check`. The marker stays until `finish`. While it exists the
+site stays offline even if the container restarts (which clears `/tmp` and
+the offline file): `start.sh` sees the marker, skips migrations (which would
+otherwise create a new, empty database) and the scheduler, and the app serves
+only the maintenance page and opens no connection. `finish` removes it only
+with offline mode still on, the database present and `integrity_check` ok.
+
+If `swap` prints `FAILED`, the marker is in place and the partial copy has
+been removed: do not remove the offline file; roll back (below).
 
 ### 7. Verify, then resume imports (owner approval)
 
-- `df -B1 /data` shows the freed space; `PRAGMA quick_check` is `ok`; counts
-  match the plan.
+Before `finish`, with the site still offline:
+
+- `df -B1 /data` shows the freed space; `python scripts/db_backup.py verify
+  --path /data/app.db` shows the approved sha256 and `integrity_check` ok.
+
+After `finish` and removing the offline file:
+
 - Public pages and `/admin` load; `/health/ready` is ready; no errors in the
   logs; memory steady.
 - Spot-check that protected events (saved, corrected, duplicates) still exist.
@@ -227,19 +247,49 @@ place, syncs the directory and runs `integrity_check` (exit 0 when `ok`).
 
 - Before step 6 nothing on `/data` has changed: remove the offline and pause
   files.
-- If `swap` refuses, nothing was changed (every check runs before the first
-  delete).
-- If it fails after removing the old files, or the result looks wrong, keep
-  the site offline and put the original back from `/tmp` with the same tool:
-  `python scripts/db_swap.py swap --source /tmp/app-backup.db --sha <backup
-  sha256> --target /data/app.db --rollback`. With `--rollback` no spare room
-  is required: the original only has to fit where it was, and the disk is
-  then full again, exactly as before the recovery.
-- If `/tmp` was lost (a restart), the off-server download from step 2 and
-  Render's daily snapshot remain. Uploading over SSH needs the site offline
-  and the same checks; settle that path before step 6 if it might be needed.
+- If `swap` refuses, nothing was changed (every check runs before the marker
+  and the first delete).
+- If it fails part way, or the result looks wrong, keep the site offline and
+  put the original back with the same tool:
+  `python scripts/db_swap.py swap --rollback --source /tmp/app-backup.db --sha
+  <backup sha256> --target /data/app.db`, then `finish`. Rollback works with
+  the marker of an interrupted swap and with `app.db` missing, removes a
+  leftover `app.db.swap` and counts its space, and needs no spare room: the
+  original only has to fit where it was (the disk is then full again, exactly
+  as before the recovery).
+- If `/tmp` was lost (a restart), the marker keeps the site offline; restore
+  from the off-server copy (step 3): upload it to `/tmp` over SSH, check its
+  sha256 and digest, then the rollback command above.
 
-### Rehearsal (Dec 19, 2026, synthetic data on a full disk)
+### Rehearsal (Dec 20, 2026, revised tools, synthetic data on a full disk)
+
+Same setup as below (a 256 MiB tmpfs as `/data`, a database built with the
+app's migrations, filled until writes failed), steps 2 to 7 as written, with
+the real app running:
+
+- backup, digest (1.2 s for 265 MB here), an "off-server" copy with the same
+  digest; plan; cleanup on the copy; `VACUUM INTO` 265 MB to 53 MB; `compare`
+  ok (2,940 events and 146,380 provenance rows removed, all planned).
+- `swap` refused with offline mode off, and with offline mode on while the
+  app still held its pool (naming the process). One offline request later the
+  app held no file.
+- An injected copy failure on the full disk, after the old files were gone:
+  `FAILED`, marker left (empty, as the disk was full), partial copy removed.
+  The app was then restarted with `/tmp`'s offline file gone: it served only
+  the maintenance page, opened no connection and created no new database.
+- Rollback from the "off-server" copy with `app.db` missing: digest equal to
+  the backup's, disk full again as before; `finish`; site back.
+- The real swap: exclusive lock and digest check passed on the full disk;
+  sha256 verified before `finish`; 0 bytes free became 215 MB free; site back
+  after `finish` and removing the offline file.
+- Full test suite: 4,604 passed (SQLite).
+
+Still not covered: Render's disk and CPU speed (digest of about 950 MiB plus
+copying and two sha256 reads of about 400 MiB: estimated a few minutes of
+offline time), whether the Render Shell can read every process's open files
+(the read-only part 4 check), and uploading the off-server copy back over SSH.
+
+### Rehearsal (Dec 19, 2026, synthetic data on a full disk; tools since revised)
 
 A 256 MiB tmpfs stood in for `/data`, holding a database built with the
 app's migrations and filled with synthetic events and repeated provenance

@@ -11,6 +11,14 @@ the file's removal brings the site back, opening the new database.
 
 A restart is not used because it clears ``/tmp``, where the backup and the
 compacted copy live. See docs/disk-recovery.md.
+
+While a swap is in progress, and until the operator confirms the result with
+``db_swap.py finish``, a marker sits next to the database file on the
+persistent disk (``app.db.swap-in-progress``). It survives a restart, so a
+restart mid-swap cannot bring the site up on a missing or half-copied file:
+offline mode stays on, ``start.sh`` skips migrations (which would otherwise
+create a new, empty database) and the scheduler, and no process in the app can
+open a database connection (see ``refuse_while_offline`` in app.database).
 """
 
 from __future__ import annotations
@@ -30,15 +38,44 @@ _PAGE = """<!doctype html>
 </main></body></html>"""
 
 
+SWAP_MARKER_SUFFIX = ".swap-in-progress"
+
+
 def offline_file() -> str:
     from app.config import get_settings
 
     return get_settings().db_offline_file
 
 
+def sqlite_file(database_url: str | None = None) -> str:
+    """The database file of a SQLite URL, or "" for anything else."""
+    if database_url is None:
+        from app.config import get_settings
+
+        database_url = get_settings().database_url
+    prefix = "sqlite:///"
+    if not database_url.startswith(prefix):
+        return ""
+    path = database_url[len(prefix):].split("?", 1)[0]
+    return "" if not path or path == ":memory:" else path
+
+
+def swap_marker(database_url: str | None = None) -> str:
+    """The lasting marker of a swap in progress, next to the database file."""
+    path = sqlite_file(database_url)
+    return path + SWAP_MARKER_SUFFIX if path else ""
+
+
 def database_offline() -> bool:
-    path = offline_file()
-    return bool(path) and os.path.exists(path)
+    return any(path and os.path.exists(path) for path in (offline_file(), swap_marker()))
+
+
+def refuse_while_offline() -> None:
+    """Raise instead of opening a database connection in offline mode."""
+    if database_offline():
+        import sqlite3
+
+        raise sqlite3.OperationalError("database offline for maintenance")
 
 
 def close_database_connections() -> None:

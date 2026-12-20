@@ -1,10 +1,11 @@
-"""scripts/db_swap.py: put a verified copy in place of the SQLite database,
-refusing unless the site is offline, imports are paused, nothing holds the
-file and nothing was written since the backup."""
+"""scripts/db_swap.py: compare a cleaned copy with its original, and put it
+in place of the live SQLite database only when nothing can be lost."""
 
 import hashlib
 import importlib.util
+import json
 import os
+import shutil
 import sqlite3
 import sys
 from pathlib import Path
@@ -21,267 +22,409 @@ sys.modules["db_swap"] = db_swap
 _SPEC.loader.exec_module(db_swap)
 
 
-def _make_db(path: Path, rows: int) -> None:
-    con = sqlite3.connect(path)
-    con.execute("PRAGMA journal_mode=WAL")
-    con.execute("CREATE TABLE events (id INTEGER PRIMARY KEY, title TEXT)")
-    con.executemany("INSERT INTO events (title) VALUES (?)", [(f"e{i}",) for i in range(rows)])
-    con.commit()
-    con.close()
-
-
 def _sha(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def _fake_proc(root: Path, links: dict[str, list[str]]) -> str:
-    """A /proc with one directory per pid whose fd entries link to files."""
-    for pid, targets in {"1": [], **links}.items():
-        fd_dir = root / pid / "fd"
-        fd_dir.mkdir(parents=True)
-        for n, target in enumerate(targets):
-            os.symlink(target, fd_dir / str(n))
-    return str(root)
+def _app_like(path: Path) -> None:
+    con = sqlite3.connect(path)
+    con.executescript("""
+        PRAGMA journal_mode = WAL;
+        CREATE TABLE events (id INTEGER PRIMARY KEY, title TEXT);
+        CREATE TABLE event_provenance (id INTEGER PRIMARY KEY,
+            event_id INTEGER REFERENCES events(id), payload TEXT);
+        CREATE TABLE saved_events (id INTEGER PRIMARY KEY,
+            event_id INTEGER REFERENCES events(id));
+        CREATE TABLE alert_deliveries (id INTEGER PRIMARY KEY,
+            event_id INTEGER REFERENCES events(id), sent TEXT);
+        CREATE TABLE notes (body TEXT);
+    """)
+    con.executemany("INSERT INTO events VALUES (?, ?)", [(i, f"e{i}") for i in range(1, 11)])
+    # Event i has history rows 10*i .. 10*i+2.
+    con.executemany("INSERT INTO event_provenance VALUES (?, ?, 'p')",
+                    [(10 * i + k, i) for i in range(1, 11) for k in range(3)])
+    con.execute("INSERT INTO saved_events VALUES (1, 5)")
+    con.executemany("INSERT INTO alert_deliveries VALUES (?, ?, 'x')", [(1, 1), (2, 6)])
+    con.executemany("INSERT INTO notes VALUES (?)", [("a",), ("b",)])
+    con.commit()
+    con.close()
+
+
+def _write_plan(plan: Path, events: str, provenance: str) -> str:
+    plan.mkdir()
+    (plan / "events.txt").write_text(events)
+    (plan / "provenance.txt").write_text(provenance)
+    summary = {
+        "events": {"file": "events.txt", "sha256": _sha(plan / "events.txt")},
+        "provenance": {"file": "provenance.txt", "sha256": _sha(plan / "provenance.txt")},
+    }
+    (plan / "summary.json").write_text(json.dumps(summary))
+    return _sha(plan / "summary.json")
+
+
+def _sql(path: Path, *statements: str) -> None:
+    con = sqlite3.connect(path, isolation_level=None)  # autocommit, so VACUUM works
+    for statement in statements:
+        con.execute(statement)
+    con.close()
+
+
+def _clean(src: Path, dest: Path) -> None:
+    """What the cleanup does: planned rows go, alert deliveries detach."""
+    con = sqlite3.connect(src)
+    con.execute("VACUUM INTO ?", (str(dest),))
+    con.close()
+    _sql(dest,
+         "UPDATE alert_deliveries SET event_id = NULL WHERE event_id IN (1, 2)",
+         "DELETE FROM event_provenance WHERE event_id IN (1, 2) OR id IN (31, 41)",
+         "DELETE FROM events WHERE id IN (1, 2)",
+         "VACUUM")
 
 
 @pytest.fixture
-def setup(tmp_path, monkeypatch):
+def world(tmp_path, monkeypatch):
     data, scratch = tmp_path / "data", tmp_path / "tmp"
     data.mkdir()
     scratch.mkdir()
-    target, source = data / "app.db", scratch / "compact.db"
-    _make_db(target, 500)
-    _make_db(source, 100)
+    live, backup, compact = data / "app.db", scratch / "backup.db", scratch / "compact.db"
+    _app_like(live)
+    shutil.copyfile(live, backup)
+    _clean(backup, compact)
+    plan = scratch / "plan"
+    confirm = _write_plan(plan, "1\n2\n", "31\n41\n")
     offline, pause = scratch / "offline", scratch / "pause"
     offline.touch()
     pause.touch()
     settings = get_settings()
     monkeypatch.setattr(settings, "db_offline_file", str(offline))
     monkeypatch.setattr(settings, "scheduler_pause_file", str(pause))
-    recorded = db_swap.fingerprint(target)
-    proc = _fake_proc(tmp_path / "proc", {"42": ["/dev/null"]})
-    return {"target": target, "source": source, "offline": offline, "pause": pause,
-            "recorded": recorded, "proc": proc, "tmp": tmp_path}
+    proc = tmp_path / "proc"
+    (proc / "1" / "fd").mkdir(parents=True)
+    return {"live": live, "backup": backup, "compact": compact, "plan": plan,
+            "confirm": confirm, "offline": offline, "pause": pause, "proc": str(proc),
+            "lock": str(scratch / "swap.lock"), "tmp": tmp_path}
 
 
-def _swap(s, **overrides):
-    kwargs = {"source": s["source"], "expected_sha": _sha(s["source"]), "target": s["target"],
-              "recorded": s["recorded"], "proc_root": s["proc"], **overrides}
+def _compare(w, after=None):
+    return db_swap.compare(before=w["backup"], after=after or w["compact"], plan_dir=w["plan"],
+                           confirm=w["confirm"])
+
+
+def _swap(w, **overrides):
+    kwargs = {"source": w["compact"], "expected_sha": _sha(w["compact"]), "target": w["live"],
+              "report": _compare(w), "proc_root": w["proc"], "lock_path": w["lock"],
+              **overrides}
     return db_swap.swap(**kwargs)
 
 
-def _count(db: Path) -> int:
+def _rollback(w, **overrides):
+    kwargs = {"source": w["backup"], "expected_sha": _sha(w["backup"]), "target": w["live"],
+              "report": None, "rollback": True, "proc_root": w["proc"], "lock_path": w["lock"],
+              **overrides}
+    return db_swap.swap(**kwargs)
+
+
+def _count(db: Path, table: str = "events") -> int:
     con = sqlite3.connect(db)
     try:
-        return con.execute("SELECT count(*) FROM events").fetchone()[0]
+        return con.execute(f"SELECT count(*) FROM {table}").fetchone()[0]
     finally:
         con.close()
 
 
-def test_swap_puts_the_verified_copy_in_place(setup):
-    result = _swap(setup)
+def _marker(w) -> Path:
+    return Path(str(w["live"]) + db_swap.MARKER_SUFFIX)
+
+
+# --- digest ----------------------------------------------------------------------
+
+
+def test_digest_ignores_file_layout(world):
+    vacuumed = world["tmp"] / "v.db"
+    _sql(world["backup"], f"VACUUM INTO '{vacuumed}'")
+    assert db_swap.digest(vacuumed) == db_swap.digest(world["backup"])
+
+
+@pytest.mark.parametrize("change", [
+    "UPDATE events SET title = 'edited' WHERE id = 3",  # same row count
+    "UPDATE notes SET body = 'z' WHERE body = 'a'",  # table without an integer key
+])
+def test_digest_sees_same_count_edits(world, change):
+    before = db_swap.digest(world["live"])
+    _sql(world["live"], change)
+    assert db_swap.digest(world["live"]) != before
+
+
+def test_digest_sees_a_delete_and_insert_with_the_same_ids(world):
+    before = db_swap.digest(world["live"])
+    _sql(world["live"], "DELETE FROM events WHERE id = 10",
+         "INSERT INTO events VALUES (10, 'substitute')")
+    assert db_swap.digest(world["live"]) != before
+
+
+def test_digest_reads_changes_still_in_the_wal(world):
+    before = db_swap.digest(world["live"])
+    writer = sqlite3.connect(world["live"])
+    writer.execute("PRAGMA wal_autocheckpoint = 0")
+    writer.execute("UPDATE events SET title = 'in wal' WHERE id = 4")
+    writer.commit()
+    try:
+        assert Path(str(world["live"]) + "-wal").stat().st_size > 0
+        assert db_swap.digest(world["live"]) != before
+    finally:
+        writer.close()
+
+
+# --- compare ---------------------------------------------------------------------
+
+
+def test_compare_accepts_the_planned_cleanup_and_binds_both_files(world):
+    report = _compare(world)
+    assert report["ok"], report["problems"]
+    assert report["events_removed"] == 2
+    assert report["provenance_removed"] == 8
+    assert report["after_sha256"] == _sha(world["compact"])
+    assert report["before_sha256"] == _sha(world["backup"])
+    assert report["before_digest"] == db_swap.digest(world["backup"])
+
+
+@pytest.mark.parametrize(("change", "problem"), [
+    ("DELETE FROM events WHERE id = 7", "events_removed_not_in_plan"),
+    ("DELETE FROM event_provenance WHERE id = 90", "provenance_removed_not_in_plan"),
+    ("UPDATE events SET title = 'changed' WHERE id = 5", "events_added_or_changed"),
+    ("INSERT INTO events VALUES (99, 'new')", "events_added_or_changed"),
+    ("UPDATE event_provenance SET payload = 'q' WHERE id = 50", "provenance_added_or_changed"),
+    ("UPDATE alert_deliveries SET event_id = NULL WHERE id = 2", "alert_deliveries_unexpected"),
+    ("UPDATE alert_deliveries SET sent = 'y' WHERE id = 1", "alert_deliveries_unexpected"),
+    ("UPDATE notes SET body = 'c' WHERE body = 'a'", "must be identical"),
+    ("UPDATE saved_events SET event_id = 6", "must be identical"),
+    ("CREATE INDEX extra ON notes (body)", "schema differs"),
+    ("UPDATE saved_events SET event_id = 1", "foreign key"),
+])
+def test_compare_catches_every_unplanned_change(world, change, problem):
+    _sql(world["compact"], change)
+    report = _compare(world)
+    assert not report["ok"]
+    assert any(problem in p for p in report["problems"]), report["problems"]
+
+
+def test_compare_refuses_an_unapproved_plan(world):
+    with pytest.raises(db_swap.SwapRefused, match="approved plan"):
+        db_swap.compare(before=world["backup"], after=world["compact"], plan_dir=world["plan"],
+                        confirm="0" * 64)
+    (world["plan"] / "events.txt").write_text("1\n2\n7\n")
+    with pytest.raises(db_swap.SwapRefused, match="does not match summary"):
+        _compare(world)
+
+
+# --- swap ------------------------------------------------------------------------
+
+
+def test_swap_then_finish(world):
+    result = _swap(world)
     assert result["integrity_check"] == "ok"
-    assert _count(setup["target"]) == 100
-    assert not Path(str(setup["target"]) + ".swap").exists()
-    assert not Path(str(setup["target"]) + "-wal").exists()
-
-
-def test_rollback_skips_the_fingerprint(setup):
-    con = sqlite3.connect(setup["target"])
-    con.execute("INSERT INTO events (title) VALUES ('late')")
-    con.commit()
-    con.close()
-    assert _swap(setup, recorded=None)["integrity_check"] == "ok"
+    assert _count(world["live"]) == 8
+    assert _marker(world).exists(), "the marker stays until the result is verified"
+    assert not Path(str(world["live"]) + ".swap").exists()
+    assert not Path(world["lock"]).exists()
+    db_swap.finish(target=world["live"], proc_root=world["proc"])
+    assert not _marker(world).exists()
 
 
 @pytest.mark.parametrize("missing", ["offline", "pause"])
-def test_refuses_without_offline_mode_and_pause(setup, missing):
-    setup[missing].unlink()
+def test_refuses_without_offline_mode_and_pause(world, missing):
+    report = _compare(world)
+    world[missing].unlink()
     with pytest.raises(db_swap.SwapRefused):
-        _swap(setup)
-    assert _count(setup["target"]) == 500
+        _swap(world, report=report)
+    assert _count(world["live"]) == 10
+    assert not _marker(world).exists()
+
+
+@pytest.mark.parametrize("change", [
+    "UPDATE events SET title = 'edited after backup' WHERE id = 3",
+    "DELETE FROM events WHERE id = 10",
+])
+def test_refuses_when_the_live_database_changed_since_the_backup(world, change):
+    report = _compare(world)
+    _sql(world["live"], change)
+    with pytest.raises(db_swap.SwapRefused, match="differs from the backup"):
+        _swap(world, report=report)
+    assert not _marker(world).exists()
+    assert world["live"].exists()
+
+
+def test_refuses_an_unapproved_or_mismatched_copy(world):
+    report = _compare(world)
+    with pytest.raises(db_swap.SwapRefused, match="not the approved"):
+        _swap(world, report=report, expected_sha="0" * 64)
+    with pytest.raises(db_swap.SwapRefused, match="not ok"):
+        _swap(world, report={**report, "ok": False})
+    with pytest.raises(db_swap.SwapRefused, match="different copy"):
+        _swap(world, report={**report, "after_sha256": "f" * 64})
+    with pytest.raises(db_swap.SwapRefused, match="report is required"):
+        _swap(world, report=None)
 
 
 @pytest.mark.parametrize("suffix", ["", "-wal", "-shm"])
-def test_refuses_while_a_process_holds_the_database(setup, suffix):
-    proc = _fake_proc(setup["tmp"] / "proc2", {"77": [str(setup["target"]) + suffix]})
+def test_refuses_while_another_process_has_the_database_open(world, suffix):
+    (Path(world["proc"]) / "77" / "fd").mkdir(parents=True)
+    os.symlink(str(world["live"]) + suffix, Path(world["proc"]) / "77" / "fd" / "3")
     with pytest.raises(db_swap.SwapRefused, match="pid 77"):
-        _swap(setup, proc_root=proc)
-    assert _count(setup["target"]) == 500
+        _swap(world)
+    assert _count(world["live"]) == 10
 
 
-def test_a_deleted_but_open_file_still_counts(setup):
-    proc = _fake_proc(setup["tmp"] / "proc2", {"77": [str(setup["target"]) + " (deleted)"]})
-    with pytest.raises(db_swap.SwapRefused, match="pid 77"):
-        _swap(setup, proc_root=proc)
-
-
-def test_fails_closed_when_processes_cannot_be_read(setup):
+def test_fails_closed_when_processes_cannot_be_read(world):
     with pytest.raises(db_swap.SwapRefused, match="cannot list"):
-        _swap(setup, proc_root=str(setup["tmp"] / "no-proc"))
-    empty = setup["tmp"] / "empty-proc"
+        _swap(world, proc_root=str(world["tmp"] / "no-proc"))
+    empty = world["tmp"] / "empty-proc"
     empty.mkdir()
     with pytest.raises(db_swap.SwapRefused, match="no processes"):
-        _swap(setup, proc_root=str(empty))
+        _swap(world, proc_root=str(empty))
 
 
-def test_refuses_an_unapproved_copy(setup):
-    with pytest.raises(db_swap.SwapRefused, match="not the approved"):
-        _swap(setup, expected_sha="0" * 64)
-    assert _count(setup["target"]) == 500
+def test_an_open_connection_blocks_the_exclusive_lock(world):
+    """The /proc scan is a moment; the lock is the barrier. Any connection
+    still open (here one in this process, which the scan skips) stops it."""
+    report = _compare(world)
+    other = sqlite3.connect(world["live"])
+    other.execute("SELECT 1 FROM events").fetchall()
+    try:
+        with pytest.raises(db_swap.SwapRefused, match="cannot lock"):
+            _swap(world, report=report)
+    finally:
+        other.close()
+    assert not _marker(world).exists()
 
 
-def test_refuses_a_corrupt_copy(setup):
-    bad = setup["tmp"] / "tmp" / "bad.db"
-    bad.write_bytes(b"not a database" * 100)
-    with pytest.raises(db_swap.SwapRefused, match="integrity_check"):
-        _swap(setup, source=bad, expected_sha=_sha(bad))
-    assert _count(setup["target"]) == 500
+def test_nothing_can_open_the_database_while_the_lock_is_held(world):
+    lock = db_swap.exclusive_lock(world["live"])
+    try:
+        late = sqlite3.connect(world["live"], timeout=0.2)
+        with pytest.raises(sqlite3.OperationalError, match="locked"):
+            late.execute("SELECT count(*) FROM events").fetchone()
+        late.close()
+    finally:
+        lock.close()
 
 
-def test_refuses_when_the_database_changed_since_the_backup(setup):
-    con = sqlite3.connect(setup["target"])
-    con.execute("INSERT INTO events (title) VALUES ('written after backup')")
-    con.commit()
-    con.close()
-    with pytest.raises(db_swap.SwapRefused, match="changed since the backup"):
-        _swap(setup)
-    assert _count(setup["target"]) == 501
+def test_one_swap_at_a_time(world):
+    Path(world["lock"]).write_text("123\n")
+    with pytest.raises(db_swap.SwapRefused, match="another swap"):
+        _swap(world)
+    assert Path(world["lock"]).read_text() == "123\n"
 
 
-def test_refuses_a_source_in_the_target_folder(setup):
-    inside = setup["target"].parent / "copy.db"
-    inside.write_bytes(setup["source"].read_bytes())
-    with pytest.raises(db_swap.SwapRefused, match="target's folder"):
-        _swap(setup, source=inside)
+def test_refuses_over_an_unfinished_swap_or_a_partial_copy(world):
+    report = _compare(world)
+    _marker(world).touch()
+    with pytest.raises(db_swap.SwapRefused, match="not finished"):
+        _swap(world, report=report)
+    _marker(world).unlink()
+    Path(str(world["live"]) + ".swap").write_bytes(b"partial")
+    with pytest.raises(db_swap.SwapRefused, match="partial copy"):
+        _swap(world, report=report)
 
 
-def test_refuses_before_deleting_anything_when_space_is_short(setup, monkeypatch):
-    import shutil
+def test_refuses_before_deleting_anything_when_space_is_short(world, monkeypatch):
     from collections import namedtuple
 
+    report = _compare(world)
     usage = namedtuple("usage", "total used free")
     monkeypatch.setattr(shutil, "disk_usage", lambda _p: usage(10**9, 10**9, 0))
     monkeypatch.setattr(db_swap, "SPARE_BYTES", 10**9)
     with pytest.raises(db_swap.SwapRefused, match="nothing was changed"):
-        _swap(setup)
-    assert _count(setup["target"]) == 500
+        _swap(world, report=report)
+    assert _count(world["live"]) == 10
+    assert not _marker(world).exists()
 
 
-def test_cli_fingerprint_and_swap(setup, monkeypatch, capsys):
-    fp = setup["tmp"] / "tmp" / "fp.json"
-    assert db_swap.main(["fingerprint", "--db", str(setup["target"]), "--out", str(fp)]) == 0
-    assert db_swap.main(["fingerprint", "--db", str(setup["target"]), "--out", str(fp)]) == 2
-    monkeypatch.setattr(db_swap, "open_handles", lambda target, proc_root="/proc": [])
-    code = db_swap.main(["swap", "--source", str(setup["source"]), "--sha",
-                         _sha(setup["source"]), "--target", str(setup["target"]),
-                         "--fingerprint", str(fp)])
-    assert code == 0
-    assert '"integrity_check": "ok"' in capsys.readouterr().out
-    assert _count(setup["target"]) == 100
+# --- failures part way, and rollback ----------------------------------------------
 
 
-def _app_like(path: Path) -> None:
-    con = sqlite3.connect(path)
-    con.executescript("""
-        PRAGMA foreign_keys = OFF;
-        CREATE TABLE events (id INTEGER PRIMARY KEY, title TEXT);
-        CREATE TABLE event_provenance (id INTEGER PRIMARY KEY,
-            event_id INTEGER REFERENCES events(id));
-        CREATE TABLE saved_events (id INTEGER PRIMARY KEY,
-            event_id INTEGER REFERENCES events(id));
-    """)
-    con.executemany("INSERT INTO events VALUES (?, ?)", [(i, f"e{i}") for i in range(1, 11)])
-    # Event i has history rows 10*i .. 10*i+2.
-    con.executemany("INSERT INTO event_provenance VALUES (?, ?)",
-                    [(10 * i + k, i) for i in range(1, 11) for k in range(3)])
-    con.execute("INSERT INTO saved_events VALUES (1, 5)")
-    con.commit()
-    con.close()
+def _boom(*_a, **_k):
+    raise OSError(28, "No space left on device")
 
 
-@pytest.fixture
-def cleaned(tmp_path):
-    before, after, plan = tmp_path / "before.db", tmp_path / "after.db", tmp_path / "plan"
-    _app_like(before)
-    plan.mkdir()
-    (plan / "events.txt").write_text("1\n2\n")
-    (plan / "provenance.txt").write_text("31\n41\n")
-    con = sqlite3.connect(before)
-    con.execute("VACUUM INTO ?", (str(after),))
-    con.close()
-    con = sqlite3.connect(after)
-    con.execute("DELETE FROM event_provenance WHERE event_id IN (1, 2) OR id IN (31, 41)")
-    con.execute("DELETE FROM events WHERE id IN (1, 2)")
-    con.commit()
-    con.close()
-    return before, after, plan
+@pytest.mark.parametrize("where", ["copy", "fsync", "rename", "checksum"])
+def test_a_failure_after_the_old_files_go_leaves_the_marker_and_rollback_works(
+    world, monkeypatch, where
+):
+    report = _compare(world)
+    with monkeypatch.context() as m:
+        if where == "copy":
+            m.setattr(shutil, "copyfile", _boom)
+        elif where == "fsync":
+            real = os.fsync
+            m.setattr(os, "fsync", lambda fd: _boom() if os.fstat(fd).st_size > 4096 else real(fd))
+        elif where == "rename":
+            m.setattr(os, "replace", _boom)
+        else:
+            real_sha = db_swap.sha256
+            m.setattr(db_swap, "sha256",
+                      lambda p: "0" * 64 if str(p).endswith(".swap") else real_sha(p))
+        with pytest.raises(db_swap.SwapFailed):
+            _swap(world, report=report)
+    assert _marker(world).exists(), "the site must stay offline"
+    assert not Path(str(world["live"]) + ".swap").exists(), "the partial copy is cleaned up"
+    assert not Path(world["lock"]).exists()
+    with pytest.raises(db_swap.SwapRefused, match="not finished"):
+        _swap(world, report=report)
+
+    _rollback(world)
+    assert _sha(world["live"]) == _sha(world["backup"])
+    db_swap.finish(target=world["live"], proc_root=world["proc"])
+    assert db_swap.digest(world["live"]) == report["before_digest"]
 
 
-def test_compare_accepts_a_cleanup_that_matches_the_plan(cleaned):
-    before, after, plan = cleaned
-    report = db_swap.compare(before=before, after=after, plan_dir=plan)
-    assert report["ok"], report["problems"]
-    assert report["events_removed"] == 2
-    assert report["rows"]["event_provenance"] == {"before": 30, "after": 22}
-
-
-def test_compare_catches_an_unplanned_event_deletion(cleaned):
-    before, after, plan = cleaned
-    con = sqlite3.connect(after)
-    con.execute("DELETE FROM event_provenance WHERE event_id = 7")
-    con.execute("DELETE FROM events WHERE id = 7")
-    con.commit()
-    con.close()
-    report = db_swap.compare(before=before, after=after, plan_dir=plan)
-    assert not report["ok"]
-    assert report["events_removed_not_in_plan"] == 1
-    assert report["provenance_removed_not_in_plan"] == 0
-
-
-def test_compare_catches_an_unplanned_provenance_deletion(cleaned):
-    before, after, plan = cleaned
-    con = sqlite3.connect(after)
-    con.execute("DELETE FROM event_provenance WHERE id = 90")
-    con.commit()
-    con.close()
-    assert db_swap.compare(before=before, after=after, plan_dir=plan)[
-        "provenance_removed_not_in_plan"] == 1
-
-
-def test_compare_catches_orphans_and_changes_to_other_tables(cleaned):
-    before, after, plan = cleaned
-    con = sqlite3.connect(after)
-    con.execute("UPDATE saved_events SET event_id = 1")
-    con.execute("INSERT INTO saved_events VALUES (2, 3)")
-    con.commit()
-    con.close()
-    report = db_swap.compare(before=before, after=after, plan_dir=plan)
-    assert not report["ok"]
-    assert report["foreign_key_problems_new"] == 1
-    assert any("saved_events" in p for p in report["problems"])
-
-
-def test_compare_cli_exit_codes(cleaned, capsys):
-    before, after, plan = cleaned
-    args = ["compare", "--before", str(before), "--after", str(after), "--plan", str(plan)]
-    assert db_swap.main(args) == 0
-    bad = after.parent / "bad.db"
-    bad.write_bytes(b"x" * 4096)
-    assert db_swap.main(["compare", "--before", str(before), "--after", str(bad),
-                         "--plan", str(plan)]) == 3
-
-
-def test_rollback_needs_only_the_room_the_original_had(setup, monkeypatch):
-    """The original filled the disk before, so putting it back must not
-    demand spare room on top; a forward swap still does."""
-    import shutil
+def test_rollback_counts_a_leftover_partial_copy_and_needs_no_spare_room(world, monkeypatch):
     from collections import namedtuple
 
+    _swap(world)
+    staging = Path(str(world["live"]) + ".swap")
+    staging.write_bytes(b"x" * 100_000)
     usage = namedtuple("usage", "total used free")
-    size = setup["source"].stat().st_size
-    old = sum(p.stat().st_size for p in setup["target"].parent.iterdir())
-    monkeypatch.setattr(shutil, "disk_usage", lambda _p: usage(10**9, 10**9, size - old + 1))
-    with pytest.raises(db_swap.SwapRefused, match="nothing was changed"):
-        _swap(setup)
-    assert _swap(setup, recorded=None, spare=0)["integrity_check"] == "ok"
+    size = world["backup"].stat().st_size
+    present = world["live"].stat().st_size + staging.stat().st_size
+    for suffix in ("-wal", "-shm"):
+        side = Path(str(world["live"]) + suffix)
+        present += side.stat().st_size if side.exists() else 0
+    monkeypatch.setattr(shutil, "disk_usage", lambda _p: usage(10**9, 10**9, size - present))
+    _rollback(world)
+    assert not staging.exists()
+    assert _sha(world["live"]) == _sha(world["backup"])
+
+
+def test_finish_requires_offline_mode_and_a_sound_database(world):
+    with pytest.raises(db_swap.SwapRefused, match="nothing to finish"):
+        db_swap.finish(target=world["live"], proc_root=world["proc"])
+    _swap(world)
+    world["offline"].unlink()
+    with pytest.raises(db_swap.SwapRefused, match="offline mode is off"):
+        db_swap.finish(target=world["live"], proc_root=world["proc"])
+    world["offline"].touch()
+    world["live"].write_bytes(b"broken" * 1000)
+    with pytest.raises(db_swap.SwapRefused, match="roll back"):
+        db_swap.finish(target=world["live"], proc_root=world["proc"])
+    assert _marker(world).exists()
+
+
+def test_cli(world, monkeypatch, capsys):
+    out = world["tmp"] / "tmp" / "compare.json"
+    base = ["compare", "--before", str(world["backup"]), "--after", str(world["compact"]),
+            "--plan", str(world["plan"]), "--confirm", world["confirm"], "--out", str(out)]
+    assert db_swap.main(base) == 0
+    assert db_swap.main(base) == 2  # never overwrites a report
+    monkeypatch.setattr(db_swap, "open_handles", lambda target, proc_root="/proc": [])
+    monkeypatch.setattr(db_swap, "SWAP_LOCK_FILE", world["lock"])
+    args = ["swap", "--source", str(world["compact"]), "--sha", _sha(world["compact"]),
+            "--target", str(world["live"]), "--report", str(out)]
+    assert db_swap.main(args) == 0
+    assert db_swap.main(["finish", "--target", str(world["live"])]) == 0
+    assert db_swap.main(["digest", "--db", str(world["live"])]) == 0
+    with monkeypatch.context() as m:
+        m.setattr(shutil, "copyfile", _boom)
+        assert db_swap.main(["swap", "--rollback", "--source", str(world["backup"]), "--sha",
+                             _sha(world["backup"]), "--target", str(world["live"])]) == 3
+    assert "Do not remove the offline file" in capsys.readouterr().out

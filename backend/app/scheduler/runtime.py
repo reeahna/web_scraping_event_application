@@ -278,11 +278,11 @@ class SchedulerRuntime:
     def pause_switch_on(self) -> bool:
         """The pause file, a running cleanup's maintenance lock, or database
         offline mode."""
-        from app.core.maintenance import offline_file
+        from app.core.maintenance import database_offline
 
-        return any(
+        return database_offline() or any(
             path and os.path.exists(path)
-            for path in (self.pause_file(), self.maintenance_lock_file(), offline_file())
+            for path in (self.pause_file(), self.maintenance_lock_file())
         )
 
     def _stop_if_paused(self) -> bool:
