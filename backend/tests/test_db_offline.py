@@ -90,6 +90,10 @@ def test_a_swap_marker_keeps_the_site_offline(client, tmp_path, monkeypatch):
 
 
 def test_no_new_database_connection_while_offline(offline):
+    from app.database import _is_sqlite
+
+    if not _is_sqlite:
+        pytest.skip("offline mode guards the SQLite file; PostgreSQL has no file to swap")
     from sqlalchemy.exc import OperationalError
 
     from app.database import engine
