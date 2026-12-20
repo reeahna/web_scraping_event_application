@@ -9,7 +9,7 @@ copy in place of the full database, and to put the original back.
         --out /tmp/compare.json
     python scripts/db_swap.py swap --source /tmp/compact.db --sha <approved sha> \\
         --target /data/app.db --report /tmp/compare.json
-    python scripts/db_swap.py finish --target /data/app.db
+    python scripts/db_swap.py finish --target /data/app.db --sha <same sha>
     python scripts/db_swap.py swap --rollback --source /tmp/app-backup.db \\
         --sha <backup sha> --target /data/app.db
 
@@ -61,6 +61,10 @@ STAGING_SUFFIX = ".swap"
 # Room left after the copy for the new WAL and shared-memory file.
 SPARE_BYTES = 16 * 1024 * 1024
 SWAP_LOCK_FILE = "/tmp/bulletin-db-swap.lock"
+# Offline mode must have been on this long before a swap, so any connection
+# attempt that passed the app's offline check just before it began has long
+# since opened (and shows up in the open-files check and blocks the lock).
+SETTLE_SECONDS = 10
 # Tables the cleanup changes; compare() checks each one's allowed change.
 EVENTS, PROVENANCE, ALERTS = "events", "event_provenance", "alert_deliveries"
 
@@ -163,6 +167,22 @@ def integrity_ok(db: Path) -> str:
         return f"unreadable: {exc}"
 
 
+def require_standalone(path: Path) -> None:
+    """A database file to hash must hold all its data itself: no WAL with
+    frames in it and no rollback journal next to it (their contents would be
+    read by SQLite but not covered by the file's sha256)."""
+    wal, journal = Path(str(path) + "-wal"), Path(str(path) + "-journal")
+    if wal.exists() and wal.stat().st_size > 0:
+        raise SwapRefused(f"{wal} is not empty: checkpoint it (or recopy the file) first")
+    if journal.exists():
+        raise SwapRefused(f"{journal} exists: the file is mid-transaction")
+
+
+def stable_sha256(path: Path) -> str:
+    require_standalone(path)
+    return sha256(path)
+
+
 def open_handles(target: Path, proc_root: str = "/proc") -> list[str]:
     """Every other process with the database or one of its side files open.
     Fails closed when the process list or a process's open files cannot be
@@ -218,7 +238,7 @@ def compare(*, before: Path, after: Path, plan_dir: Path, confirm: str) -> dict[
     problems: list[str] = []
     result: dict[str, object] = {
         "before": str(before), "after": str(after),
-        "before_sha256": sha256(before), "after_sha256": sha256(after),
+        "before_sha256": stable_sha256(before), "after_sha256": stable_sha256(after),
         "plan_sha256": confirm,
     }
     for label, path in (("before", before), ("after", after)):
@@ -312,6 +332,11 @@ def compare(*, before: Path, after: Path, plan_dir: Path, confirm: str) -> dict[
     finally:
         con.close()
     result["before_digest"] = digest(before)
+    result["after_digest"] = digest(after)
+    # The hashes and every read above describe one unchanging pair of files.
+    for label, path in (("before", before), ("after", after)):
+        if stable_sha256(path) != result[f"{label}_sha256"]:
+            problems.append(f"{label} changed while it was being compared")
     result["bytes_before"] = before.stat().st_size
     result["bytes_after"] = after.stat().st_size
     return {**result, "ok": not problems, "problems": problems}
@@ -340,13 +365,15 @@ def swap_lock(path: str | None = None):
             os.remove(path)
 
 
-def _switches_on() -> list[str]:
+def _switches_on(*, settle: bool = True) -> list[str]:
     from app.config import get_settings
 
     settings = get_settings()
     problems = []
     if not settings.db_offline_file or not os.path.exists(settings.db_offline_file):
         problems.append(f"database offline mode is off ({settings.db_offline_file or 'unset'})")
+    elif settle and time.time() - os.stat(settings.db_offline_file).st_mtime < SETTLE_SECONDS:
+        problems.append(f"offline mode began under {SETTLE_SECONDS} seconds ago; wait and retry")
     if not settings.scheduler_pause_file or not os.path.exists(settings.scheduler_pause_file):
         problems.append(f"imports are not paused ({settings.scheduler_pause_file or 'unset'})")
     return problems
@@ -382,17 +409,24 @@ def _fsync_dir(path: Path) -> None:
 
 
 def _write_marker(marker: Path, state: dict) -> None:
-    """Create the marker (refusing if one exists) and sync it. Its content is
-    best effort: on a full disk the empty file is still created."""
+    """Create the marker (refusing if one exists) and make it durable: the
+    file and its directory entry are synced, and if either sync fails the
+    marker is removed again and the error raised, so the swap stops before
+    touching anything. Only its content is best effort (on a full disk the
+    empty file is still created; the swap fills it in once there is room)."""
     fd = os.open(marker, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
     try:
-        with contextlib.suppress(OSError):
-            os.write(fd, (json.dumps(state) + "\n").encode())
-        with contextlib.suppress(OSError):
+        try:
+            with contextlib.suppress(OSError):
+                os.write(fd, (json.dumps(state) + "\n").encode())
             os.fsync(fd)
-    finally:
-        os.close(fd)
-    _fsync_dir(marker.parent)
+        finally:
+            os.close(fd)
+        _fsync_dir(marker.parent)
+    except OSError:
+        with contextlib.suppress(OSError):
+            marker.unlink()
+        raise
 
 
 def _install(source: Path, expected_sha: str, target: Path) -> None:
@@ -427,12 +461,14 @@ def swap(*, source: Path, expected_sha: str, target: Path, report: dict | None,
             raise SwapRefused("; ".join(problems))
         if source.resolve().parent == target.resolve().parent:
             raise SwapRefused("the source must not be in the target's folder")
-        actual = sha256(source)
+        actual = stable_sha256(source)
         if actual != expected_sha:
             raise SwapRefused(f"source sha256 {actual} is not the approved {expected_sha}")
         check = integrity_ok(source)
         if check != "ok":
             raise SwapRefused(f"source integrity_check: {check}")
+        if stable_sha256(source) != expected_sha:
+            raise SwapRefused("the source changed while it was being checked")
         if not rollback:
             if report is None:
                 raise SwapRefused("a compare report is required")
@@ -484,6 +520,18 @@ def swap(*, source: Path, expected_sha: str, target: Path, report: dict | None,
                         path.unlink()
             except OSError as exc:
                 raise SwapFailed(f"removing the old files failed: {exc}") from exc
+            # Still holding the lock: nobody may have opened the old file in
+            # between (a connection that did could not read it while the
+            # lock is held, but could after). Removed files show as deleted.
+            try:
+                late = open_handles(target, proc_root)
+            except SwapRefused as exc:
+                raise SwapFailed(f"cannot recheck open files: {exc}") from exc
+            if late:
+                raise SwapFailed(
+                    "a process opened the database during the swap: " + "; ".join(late)
+                    + ". Nothing new was copied in; stop that process, then roll back"
+                )
         finally:
             if lock is not None:
                 lock.close()  # the old files are gone; this only releases the lock
@@ -503,24 +551,34 @@ def swap(*, source: Path, expected_sha: str, target: Path, report: dict | None,
                 "free_bytes": shutil.disk_usage(target.parent).free}
 
 
-def finish(*, target: Path, proc_root: str = "/proc") -> dict[str, object]:
+def finish(*, target: Path, expected_sha: str, proc_root: str = "/proc",
+           lock_path: str | None = None) -> dict[str, object]:
     """After the swapped-in database is verified: remove the marker so the
-    app can open it again once offline mode is switched off."""
+    app can open it again once offline mode is switched off. Under the swap
+    lock (never alongside a swap or rollback), and only if the file in place
+    is exactly the approved one: same sha256, nothing in a WAL or journal
+    beside it, integrity_check ok, nobody holding it."""
     marker = Path(str(target) + MARKER_SUFFIX)
-    if not marker.exists():
-        raise SwapRefused(f"{marker} does not exist; there is nothing to finish")
-    problems = _switches_on()[:1]  # offline mode must still be on
-    if problems:
-        raise SwapRefused(problems[0])
-    if not target.exists():
-        raise SwapRefused(f"{target} is missing; roll back instead")
-    check = integrity_ok(target)
-    if check != "ok":
-        raise SwapRefused(f"integrity_check: {check}; roll back instead")
-    _require_no_holders(target, proc_root)
-    marker.unlink()
-    _fsync_dir(target.parent)
-    return {"target": str(target), "integrity_check": check, "sha256": sha256(target)}
+    with swap_lock(lock_path):
+        if not marker.exists():
+            raise SwapRefused(f"{marker} does not exist; there is nothing to finish")
+        problems = _switches_on(settle=False)[:1]  # offline mode must still be on
+        if problems:
+            raise SwapRefused(problems[0])
+        if not target.exists():
+            raise SwapRefused(f"{target} is missing; roll back instead")
+        _require_no_holders(target, proc_root)
+        actual = stable_sha256(target)
+        if actual != expected_sha:
+            raise SwapRefused(f"{target} has sha256 {actual}, not the approved {expected_sha}")
+        check = integrity_ok(target)
+        if check != "ok":
+            raise SwapRefused(f"integrity_check: {check}; roll back instead")
+        if stable_sha256(target) != expected_sha:
+            raise SwapRefused(f"{target} changed while it was being checked")
+        marker.unlink()
+        _fsync_dir(target.parent)
+        return {"target": str(target), "integrity_check": check, "sha256": actual}
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -543,6 +601,7 @@ def main(argv: list[str] | None = None) -> int:
     group.add_argument("--rollback", action="store_true", help="put the original backup back")
     f = sub.add_parser("finish", help="end the swap after verifying the result")
     f.add_argument("--target", type=Path, required=True)
+    f.add_argument("--sha", required=True, help="sha256 of the file that should be in place")
     args = parser.parse_args(argv)
     try:
         if args.command == "digest":
@@ -558,7 +617,7 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(report, indent=2))
             return 0 if report["ok"] else 3
         if args.command == "finish":
-            print(json.dumps(finish(target=args.target), indent=2))
+            print(json.dumps(finish(target=args.target, expected_sha=args.sha), indent=2))
             return 0
         report = None if args.rollback else json.loads(args.report.read_text())
         result = swap(source=args.source, expected_sha=args.sha, target=args.target,
@@ -573,7 +632,7 @@ def main(argv: list[str] | None = None) -> int:
               f"--sha <backup sha256> --target {args.target}")
         return 3
     print(json.dumps(result, indent=2))
-    print("Verify, then: python scripts/db_swap.py finish --target", args.target)
+    print(f"Verify, then: python scripts/db_swap.py finish --target {args.target} --sha {args.sha}")
     return 0
 
 

@@ -98,6 +98,7 @@ def world(tmp_path, monkeypatch):
     settings = get_settings()
     monkeypatch.setattr(settings, "db_offline_file", str(offline))
     monkeypatch.setattr(settings, "scheduler_pause_file", str(pause))
+    monkeypatch.setattr(db_swap, "SETTLE_SECONDS", 0)
     proc = tmp_path / "proc"
     (proc / "1" / "fd").mkdir(parents=True)
     return {"live": live, "backup": backup, "compact": compact, "plan": plan,
@@ -122,6 +123,11 @@ def _rollback(w, **overrides):
               "report": None, "rollback": True, "proc_root": w["proc"], "lock_path": w["lock"],
               **overrides}
     return db_swap.swap(**kwargs)
+
+
+def _finish(w, sha=None):
+    return db_swap.finish(target=w["live"], expected_sha=sha or _sha(w["compact"]),
+                          proc_root=w["proc"], lock_path=w["lock"])
 
 
 def _count(db: Path, table: str = "events") -> int:
@@ -227,7 +233,7 @@ def test_swap_then_finish(world):
     assert _marker(world).exists(), "the marker stays until the result is verified"
     assert not Path(str(world["live"]) + ".swap").exists()
     assert not Path(world["lock"]).exists()
-    db_swap.finish(target=world["live"], proc_root=world["proc"])
+    _finish(world)
     assert not _marker(world).exists()
 
 
@@ -374,7 +380,7 @@ def test_a_failure_after_the_old_files_go_leaves_the_marker_and_rollback_works(
 
     _rollback(world)
     assert _sha(world["live"]) == _sha(world["backup"])
-    db_swap.finish(target=world["live"], proc_root=world["proc"])
+    _finish(world, _sha(world["backup"]))
     assert db_swap.digest(world["live"]) == report["before_digest"]
 
 
@@ -396,18 +402,138 @@ def test_rollback_counts_a_leftover_partial_copy_and_needs_no_spare_room(world, 
     assert _sha(world["live"]) == _sha(world["backup"])
 
 
-def test_finish_requires_offline_mode_and_a_sound_database(world):
+def test_finish_requires_offline_mode_and_exactly_the_approved_file(world):
     with pytest.raises(db_swap.SwapRefused, match="nothing to finish"):
-        db_swap.finish(target=world["live"], proc_root=world["proc"])
+        _finish(world)
     _swap(world)
     world["offline"].unlink()
     with pytest.raises(db_swap.SwapRefused, match="offline mode is off"):
-        db_swap.finish(target=world["live"], proc_root=world["proc"])
+        _finish(world)
     world["offline"].touch()
-    world["live"].write_bytes(b"broken" * 1000)
-    with pytest.raises(db_swap.SwapRefused, match="roll back"):
-        db_swap.finish(target=world["live"], proc_root=world["proc"])
+    # An intact database, but not the approved one.
+    with pytest.raises(db_swap.SwapRefused, match="not the approved"):
+        _finish(world, _sha(world["backup"]))
+    # Data waiting in a WAL is not covered by the file's sha256.
+    wal = Path(str(world["live"]) + "-wal")
+    wal.write_bytes(b"frames")
+    with pytest.raises(db_swap.SwapRefused, match="not empty"):
+        _finish(world)
+    wal.unlink()
+    _finish(world)
+    assert not _marker(world).exists()
+
+
+def test_finish_never_runs_alongside_a_swap_or_rollback(world):
+    _swap(world)
+    Path(world["lock"]).write_text("999\n")
+    with pytest.raises(db_swap.SwapRefused, match="another swap"):
+        _finish(world)
     assert _marker(world).exists()
+
+
+def test_refuses_files_with_data_beside_them(world):
+    report = _compare(world)
+    wal = Path(str(world["compact"]) + "-wal")
+    wal.write_bytes(b"frames")
+    with pytest.raises(db_swap.SwapRefused, match="not empty"):
+        _swap(world, report=report)
+    with pytest.raises(db_swap.SwapRefused, match="not empty"):
+        _compare(world)
+    wal.unlink()
+    Path(str(world["backup"]) + "-journal").write_bytes(b"j")
+    with pytest.raises(db_swap.SwapRefused, match="mid-transaction"):
+        _rollback(world)
+
+
+def test_compare_notices_a_file_changing_underneath_it(world, monkeypatch):
+    real = db_swap.digest
+    calls = []
+
+    def digest_then_change(path):
+        calls.append(path)
+        if len(calls) == 1:
+            _sql(world["compact"], "UPDATE notes SET body = 'x'")
+        return real(path)
+
+    monkeypatch.setattr(db_swap, "digest", digest_then_change)
+    report = _compare(world)
+    assert not report["ok"]
+    assert any("changed while" in p for p in report["problems"])
+
+
+def test_refuses_right_after_offline_mode_begins(world, monkeypatch):
+    report = _compare(world)
+    monkeypatch.setattr(db_swap, "SETTLE_SECONDS", 3600)
+    with pytest.raises(db_swap.SwapRefused, match="wait and retry"):
+        _swap(world, report=report)
+
+
+@pytest.mark.parametrize("step", ["create", "fsync", "dirsync"])
+def test_marker_that_cannot_be_made_durable_stops_the_swap(world, monkeypatch, step):
+    report = _compare(world)
+    marker = str(_marker(world))
+    real_open, real_fsync, real_dir = os.open, os.fsync, db_swap._fsync_dir
+
+    def fake_open(path, flags, *a):
+        if str(path) == marker and step == "create":
+            raise OSError(28, "No space left on device")
+        return real_open(path, flags, *a)
+
+    def fake_fsync(fd):
+        if step == "fsync" and os.path.realpath(f"/proc/self/fd/{fd}") == marker:
+            raise OSError(5, "Input/output error")
+        return real_fsync(fd)
+
+    def fake_dir(path):
+        if step == "dirsync" and Path(path) == world["live"].parent:
+            raise OSError(5, "Input/output error")
+        return real_dir(path)
+
+    monkeypatch.setattr(os, "open", fake_open)
+    monkeypatch.setattr(os, "fsync", fake_fsync)
+    monkeypatch.setattr(db_swap, "_fsync_dir", fake_dir)
+    with pytest.raises(db_swap.SwapRefused, match="nothing was changed"):
+        _swap(world, report=report)
+    assert not _marker(world).exists()
+    assert _count(world["live"]) == 10
+
+
+def test_a_connection_opened_during_the_swap_is_caught(world, monkeypatch):
+    """A connection that slipped past the app's offline check opens the file
+    after the first open-files check. It cannot read while the swap holds
+    the lock; the recheck after the old files go finds it, and the swap
+    stops with the marker in place instead of copying the new file in."""
+    import subprocess
+    import time
+
+    report = _compare(world)
+    real_marker = db_swap._write_marker
+    started = {}
+
+    def marker_then_late_connection(marker, state):
+        real_marker(marker, state)
+        target = world["live"]
+        proc = subprocess.Popen([sys.executable, "-c", (
+            "import sqlite3, sys, time; c = sqlite3.connect(sys.argv[1], timeout=30); "
+            "print('open', flush=True); time.sleep(30)"), str(target)],
+            stdout=subprocess.PIPE, text=True)
+        assert proc.stdout.readline().strip() == "open"
+        started["proc"] = proc
+        os.symlink(f"/proc/{proc.pid}", Path(world["proc"]) / str(proc.pid))
+
+    monkeypatch.setattr(db_swap, "_write_marker", marker_then_late_connection)
+    try:
+        with pytest.raises(db_swap.SwapFailed, match="opened the database during the swap"):
+            _swap(world, report=report)
+    finally:
+        started["proc"].kill()
+        started["proc"].wait()
+        os.unlink(Path(world["proc"]) / str(started["proc"].pid))
+        time.sleep(0.1)
+    assert _marker(world).exists()
+    assert not world["live"].exists()
+    _rollback(world)
+    assert db_swap.digest(world["live"]) == report["before_digest"]
 
 
 def test_cli(world, monkeypatch, capsys):
@@ -421,7 +547,8 @@ def test_cli(world, monkeypatch, capsys):
     args = ["swap", "--source", str(world["compact"]), "--sha", _sha(world["compact"]),
             "--target", str(world["live"]), "--report", str(out)]
     assert db_swap.main(args) == 0
-    assert db_swap.main(["finish", "--target", str(world["live"])]) == 0
+    assert db_swap.main(["finish", "--target", str(world["live"]),
+                         "--sha", _sha(world["compact"])]) == 0
     assert db_swap.main(["digest", "--db", str(world["live"])]) == 0
     with monkeypatch.context() as m:
         m.setattr(shutil, "copyfile", _boom)

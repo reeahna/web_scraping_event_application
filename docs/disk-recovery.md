@@ -171,8 +171,9 @@ python scripts/db_swap.py compare --before /tmp/app-backup.db --after /tmp/compa
 ```
 
 `execute` requires imports paused and at least 16 MiB free on the database's
-filesystem, here `/tmp`. `compare` is read-only and exits 0 only if both files
-pass `integrity_check`, the schema is the same, every table other than
+filesystem, here `/tmp`. `compare` is read-only and refuses files with a non-empty WAL or a journal
+beside them; it hashes each file before and after all its reads and fails if
+either changed. It exits 0 only if both files pass `integrity_check`, the schema is the same, every table other than
 `events`, `event_provenance` and `alert_deliveries` is identical row for row,
 no event or provenance row was added or changed, every removed event is in
 `events.txt` (so every kept and protected event is still there, unchanged),
@@ -190,10 +191,11 @@ A restart clears `/tmp`, so the swap happens without one:
 ```bash
 touch /tmp/bulletin-db-offline         # maintenance page; no new database connections
 curl -s -o /dev/null https://<site>/   # the web worker closes its pooled connections
+sleep 10                               # swap refuses within 10 s of offline mode starting
 python scripts/db_swap.py swap --source /tmp/compact.db --sha <approved sha256> \
     --target /data/app.db --report /tmp/compare.json
 # verify (step 7's first list), then:
-python scripts/db_swap.py finish --target /data/app.db
+python scripts/db_swap.py finish --target /data/app.db --sha <approved sha256>
 rm /tmp/bulletin-db-offline            # site back on the new file
 ```
 
@@ -203,10 +205,13 @@ middleware runs, the app refuses to open any new database connection (web
 worker, background tasks, scripts using the app's engine), visit counts are
 not written and the scheduler stays paused.
 
-`swap` refuses, changing nothing, unless: the offline and pause files exist;
-no other swap is running (`/tmp/bulletin-db-swap.lock`); the copy matches the
-approved sha256, passes `integrity_check` and is the copy the compare report
-approved; no process has `app.db` or its `-wal`, `-shm` or `-journal` open (a
+`swap` refuses, changing nothing, unless: the offline and pause files exist,
+the offline file for at least 10 seconds (any connection attempt that passed
+the app's offline check just before has opened by then, so the checks below
+see it);
+no other swap is running (`/tmp/bulletin-db-swap.lock`); the copy has no non-empty WAL or journal beside it (their data
+would not be covered by its sha256), matches the approved sha256 before and
+after `integrity_check`, and is the copy the compare report approved; no process has `app.db` or its `-wal`, `-shm` or `-journal` open (a
 scan of every process's open files, failing closed if any cannot be read);
 and it can take an exclusive SQLite lock on the live database. That lock
 cannot be taken while any other connection is open, and while it is held no
@@ -215,15 +220,23 @@ gone. Under the lock it computes the live database's digest and refuses
 unless it equals the backup's: any write since the backup (an update, a
 delete and re-insert, anything still in the WAL) stops the swap.
 
-Then it creates `/data/app.db.swap-in-progress`, removes the old database,
-WAL and shared-memory files, copies the new file in as `app.db.swap`, syncs
+Then it creates `/data/app.db.swap-in-progress` and syncs the file and the
+directory; if that fails the marker is removed and the swap stops with
+nothing changed. Still holding the lock it removes the old database,
+WAL and shared-memory files and checks open files again: a process that
+opened the database in between (it could not read it while the lock was
+held) stops the swap there, with the marker in place, before anything new is
+copied in. Otherwise it copies the new file in as `app.db.swap`, syncs
 it, checks its sha256 again, renames it into place, syncs the directory and
 runs `integrity_check`. The marker stays until `finish`. While it exists the
 site stays offline even if the container restarts (which clears `/tmp` and
 the offline file): `start.sh` sees the marker, skips migrations (which would
 otherwise create a new, empty database) and the scheduler, and the app serves
-only the maintenance page and opens no connection. `finish` removes it only
-with offline mode still on, the database present and `integrity_check` ok.
+only the maintenance page and opens no connection. `finish` takes the same
+lock (it never runs alongside a swap or rollback) and removes the marker only
+with offline mode still on, nobody holding the database, and the file in
+place exactly the approved one: the given sha256, before and after
+`integrity_check` ok, and no WAL or journal data beside it.
 
 If `swap` prints `FAILED`, the marker is in place and the partial copy has
 been removed: do not remove the offline file; roll back (below).
@@ -252,7 +265,7 @@ After `finish` and removing the offline file:
 - If it fails part way, or the result looks wrong, keep the site offline and
   put the original back with the same tool:
   `python scripts/db_swap.py swap --rollback --source /tmp/app-backup.db --sha
-  <backup sha256> --target /data/app.db`, then `finish`. Rollback works with
+  <backup sha256> --target /data/app.db`, then `finish --sha <backup sha256>`. Rollback works with
   the marker of an interrupted swap and with `app.db` missing, removes a
   leftover `app.db.swap` and counts its space, and needs no spare room: the
   original only has to fit where it was (the disk is then full again, exactly
