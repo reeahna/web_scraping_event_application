@@ -210,8 +210,12 @@ background tasks, scheduler, scripts using the app's engine, and migrations,
 whose own engine in `migrations/env.py` gets the same guard) holds a shared
 lock on `/tmp/bulletin-db.barrier` from before its offline check until the
 file is actually closed. No other code in the app opens the database
-directly (`scripts/db_swap.py`, `db_backup.py` and `wal_check.py` are the
-operator's own tools). `swap` takes that lock exclusively before any check and keeps it until
+directly. The operator's own tools, which do (`db_backup.py`, `wal_check.py`,
+`db_swap.py digest` and `compare`), hold the same lock shared for their whole
+run, so none of them can run during a swap and a swap cannot start while one
+runs; they do not refuse in offline mode, so the result can be checked before
+`finish`. Any other process (a shell `sqlite3`, say) is caught by the
+open-files scans and the exclusive SQLite lock. `swap` takes that lock exclusively before any check and keeps it until
 the new file is in place; `finish` takes it too. So the swap cannot start
 while any app process has a connection open or is part way through opening
 one (it says so; send another request to the offline site and retry), and no

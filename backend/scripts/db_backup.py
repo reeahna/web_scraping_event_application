@@ -27,7 +27,10 @@ import json
 import os
 import shutil
 import sqlite3
+import sys
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 COUNTED = ("events", "event_provenance", "extraction_runs", "saved_events", "users", "websites")
 
@@ -100,7 +103,10 @@ def main() -> int:
     v = sub.add_parser("verify")
     v.add_argument("--path", type=Path, required=True)
     args = parser.parse_args()
-    result = backup(args.source, args.to) if args.command == "backup" else verify(args.path)
+    from app.core.maintenance import operator_barrier
+
+    with operator_barrier():  # never alongside a database swap
+        result = backup(args.source, args.to) if args.command == "backup" else verify(args.path)
     print(json.dumps(result, indent=2))
     return 0 if result["integrity_check"] == "ok" else 1
 

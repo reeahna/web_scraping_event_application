@@ -757,3 +757,46 @@ def test_the_barrier_is_released_only_after_the_file_is_closed(world, monkeypatc
     eng.dispose()
     monkeypatch.setattr(os, "close", real_close)
     assert states and set(states) == {"closed"}, states
+
+
+def _tool(w, *args):
+    import subprocess
+
+    env = {**os.environ, "DB_BARRIER_FILE": w["barrier"]}
+    return subprocess.run([sys.executable, *args], cwd=_BACKEND, env=env,
+                          capture_output=True, text=True, timeout=120)
+
+
+@pytest.mark.parametrize("tool", ["backup", "verify", "wal", "digest"])
+def test_operator_tools_do_not_run_during_a_swap(world, tool):
+    """The operator's own tools open database files directly, outside the
+    app's engine; they take the same shared lock, so none can run while a
+    swap holds it."""
+    commands = {
+        "backup": ["scripts/db_backup.py", "backup", "--source", str(world["live"]),
+                   "--to", str(world["tmp"] / "tmp" / "b2.db")],
+        "verify": ["scripts/db_backup.py", "verify", "--path", str(world["live"])],
+        "wal": ["scripts/wal_check.py", str(world["live"])],
+        "digest": ["scripts/db_swap.py", "digest", "--db", str(world["live"])],
+    }
+    with db_swap.connection_barrier():
+        run = _tool(world, *commands[tool])
+    assert run.returncode != 0
+    assert "a database swap is running" in run.stdout + run.stderr
+    assert not (world["tmp"] / "tmp" / "b2.db").exists()
+
+
+def test_a_running_operator_tool_blocks_the_swap(world):
+    report = _compare(world)
+    holder = _app_process(world, (
+        "import time\nfrom app.core.maintenance import operator_barrier\n"
+        "with operator_barrier():\n    print('backing up', flush=True); time.sleep(30)\n"
+    ))
+    try:
+        assert holder.stdout.readline().strip() == "backing up"
+        with pytest.raises(db_swap.SwapRefused, match="still has a database connection"):
+            _swap(world, report=report)
+    finally:
+        holder.kill()
+        holder.wait()
+    assert not _marker(world).exists()

@@ -27,6 +27,9 @@ import os
 import struct
 import sys
 from dataclasses import dataclass
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 WAL_HEADER = 32
 FRAME_HEADER = 24
@@ -107,8 +110,11 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("db", help="path to the SQLite database, e.g. /data/app.db")
     args = parser.parse_args(argv)
+    from app.core.maintenance import operator_barrier
+
     try:
-        report = read_wal(args.db)
+        with operator_barrier():  # never alongside a database swap
+            report = read_wal(args.db)
     except (OSError, ValueError) as exc:
         print(f"cannot read the WAL: {exc}")
         return 2

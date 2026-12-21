@@ -636,16 +636,20 @@ def main(argv: list[str] | None = None) -> int:
     f.add_argument("--target", type=Path, required=True)
     f.add_argument("--sha", required=True, help="sha256 of the file that should be in place")
     args = parser.parse_args(argv)
+    from app.core.maintenance import operator_barrier
+
     try:
         if args.command == "digest":
-            print(digest(args.db))
+            with operator_barrier():  # never alongside a swap
+                print(digest(args.db))
             return 0
         if args.command == "compare":
             if args.out.exists():
                 print(f"refused: {args.out} exists")
                 return 2
-            report = compare(before=args.before, after=args.after, plan_dir=args.plan,
-                             confirm=args.confirm)
+            with operator_barrier():
+                report = compare(before=args.before, after=args.after, plan_dir=args.plan,
+                                 confirm=args.confirm)
             args.out.write_text(json.dumps(report, indent=2) + "\n")
             print(json.dumps(report, indent=2))
             return 0 if report["ok"] else 3

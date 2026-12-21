@@ -23,6 +23,7 @@ open a database connection (see ``refuse_while_offline`` in app.database).
 
 from __future__ import annotations
 
+import contextlib
 import os
 
 from starlette.responses import HTMLResponse
@@ -96,6 +97,27 @@ def acquire_shared_barrier() -> int | None:
         os.close(fd)
         raise sqlite3.OperationalError("database offline for maintenance (swap running)") from exc
     return fd
+
+
+@contextlib.contextmanager
+def operator_barrier():
+    """For the operator's own tools that open database files directly
+    (scripts/db_backup.py, wal_check.py, db_swap.py digest and compare): the
+    same shared lock app connections hold, for the tool's whole run. A tool
+    cannot run while a swap holds the lock, and a swap cannot start while a
+    tool runs. Unlike app connections they do not refuse in offline mode, so
+    the swapped-in file can be verified before db_swap.py finish."""
+    import sqlite3
+
+    try:
+        fd = acquire_shared_barrier()
+    except sqlite3.OperationalError as exc:
+        raise SystemExit(f"refused: a database swap is running ({exc}); retry after it") from exc
+    try:
+        yield
+    finally:
+        if fd is not None:
+            os.close(fd)
 
 
 def refuse_while_offline(database_url: str | None = None) -> None:
