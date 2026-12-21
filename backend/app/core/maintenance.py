@@ -66,8 +66,10 @@ def swap_marker(database_url: str | None = None) -> str:
     return path + SWAP_MARKER_SUFFIX if path else ""
 
 
-def database_offline() -> bool:
-    return any(path and os.path.exists(path) for path in (offline_file(), swap_marker()))
+def database_offline(database_url: str | None = None) -> bool:
+    return any(
+        path and os.path.exists(path) for path in (offline_file(), swap_marker(database_url))
+    )
 
 
 def barrier_file() -> str:
@@ -96,9 +98,9 @@ def acquire_shared_barrier() -> int | None:
     return fd
 
 
-def refuse_while_offline() -> None:
+def refuse_while_offline(database_url: str | None = None) -> None:
     """Raise instead of opening a database connection in offline mode."""
-    if database_offline():
+    if database_offline(database_url):
         import sqlite3
 
         raise sqlite3.OperationalError("database offline for maintenance")

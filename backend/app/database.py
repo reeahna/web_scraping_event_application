@@ -20,54 +20,69 @@ connect_args = (
 engine = create_engine(settings.database_url, connect_args=connect_args)
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 
-if _is_sqlite:
+def install_connection_barrier(target_engine, database_url: str) -> None:
+    """Database offline mode (app.core.maintenance) for one SQLite engine.
+
+    Every connection holds a shared lock on the barrier file from before its
+    offline check until the file is closed. A database swap holds that lock
+    exclusively, so no connection can be opening, or open, while the file is
+    replaced, and one that checks after the swap sees its marker and refuses.
+    Used for the app's engine and for the migrations' own engine
+    (migrations/env.py)."""
     import os
 
-    _BARRIER_FD = "bulletin_barrier_fd"
+    from app.core.maintenance import acquire_shared_barrier, refuse_while_offline
 
-    @event.listens_for(engine, "do_connect")
+    key = "bulletin_barrier_fd"
+    detached: dict[int, int] = {}
+
+    @event.listens_for(target_engine, "do_connect")
     def _connect_behind_barrier(dialect, conn_rec, cargs, cparams):
-        # Database offline mode (app.core.maintenance): every connection holds
-        # a shared lock on the barrier file from before its offline check
-        # until it is closed. A database swap holds that lock exclusively, so
-        # no connection can be opening, or open, while the file is replaced,
-        # and one that checks after the swap sees its marker and refuses.
-        from app.core.maintenance import acquire_shared_barrier, refuse_while_offline
-
         fd = acquire_shared_barrier()
         try:
-            refuse_while_offline()
+            refuse_while_offline(database_url)
             connection = dialect.connect(*cargs, **cparams)
         except BaseException:
             if fd is not None:
                 os.close(fd)
             raise
         if fd is not None:
-            stale = conn_rec.info.pop(_BARRIER_FD, None)
+            stale = conn_rec.info.pop(key, None)
             if stale is not None:
                 os.close(stale)
-            conn_rec.info[_BARRIER_FD] = fd
+            conn_rec.info[key] = fd
         return connection
 
-    _detached_barriers: dict[int, int] = {}
-
-    @event.listens_for(engine, "close")
+    # SQLAlchemy fires these just before it closes the DBAPI connection, so
+    # close it here first (closing twice is harmless): the lock is released
+    # only once the file is really closed.
+    @event.listens_for(target_engine, "close")
     def _release_barrier(dbapi_connection, conn_rec) -> None:
-        fd = conn_rec.info.pop(_BARRIER_FD, None)
+        fd = conn_rec.info.pop(key, None)
         if fd is not None:
-            os.close(fd)
+            try:
+                dbapi_connection.close()
+            finally:
+                os.close(fd)
 
-    @event.listens_for(engine, "detach")
+    @event.listens_for(target_engine, "detach")
     def _keep_barrier_with_detached(dbapi_connection, conn_rec) -> None:
-        fd = conn_rec.info.pop(_BARRIER_FD, None)
+        fd = conn_rec.info.pop(key, None)
         if fd is not None:
-            _detached_barriers[id(dbapi_connection)] = fd
+            detached[id(dbapi_connection)] = fd
 
-    @event.listens_for(engine, "close_detached")
+    @event.listens_for(target_engine, "close_detached")
     def _release_detached_barrier(dbapi_connection) -> None:
-        fd = _detached_barriers.pop(id(dbapi_connection), None)
+        fd = detached.pop(id(dbapi_connection), None)
         if fd is not None:
-            os.close(fd)
+            try:
+                dbapi_connection.close()
+            finally:
+                os.close(fd)
+
+
+if _is_sqlite:
+    install_connection_barrier(engine, settings.database_url)
 
     @event.listens_for(engine, "connect")
     def _configure_sqlite_connection(dbapi_connection, connection_record) -> None:

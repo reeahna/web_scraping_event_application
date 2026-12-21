@@ -206,9 +206,12 @@ worker, background tasks, scripts using the app's engine), visit counts are
 not written and the scheduler stays paused.
 
 The barrier: every database connection the app opens (web worker,
-background tasks, scheduler, scripts using the app's engine) holds a shared
-lock on `/tmp/bulletin-db.barrier` from before its offline check until it is
-closed. `swap` takes that lock exclusively before any check and keeps it until
+background tasks, scheduler, scripts using the app's engine, and migrations,
+whose own engine in `migrations/env.py` gets the same guard) holds a shared
+lock on `/tmp/bulletin-db.barrier` from before its offline check until the
+file is actually closed. No other code in the app opens the database
+directly (`scripts/db_swap.py`, `db_backup.py` and `wal_check.py` are the
+operator's own tools). `swap` takes that lock exclusively before any check and keeps it until
 the new file is in place; `finish` takes it too. So the swap cannot start
 while any app process has a connection open or is part way through opening
 one (it says so; send another request to the offline site and retry), and no

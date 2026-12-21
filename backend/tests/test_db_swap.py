@@ -668,3 +668,92 @@ def test_after_the_swap_the_marker_refuses_connections_until_finish(world):
     _finish(world)
     attempt = _app_process(world, _CONNECT)
     assert attempt.communicate(timeout=60)[0].strip() == "connected"
+
+
+def _alembic(w):
+    """`alembic upgrade head` on the live database, as start.sh runs it."""
+    import subprocess
+
+    env = {**os.environ, "DATABASE_URL": f"sqlite:///{w['live']}",
+           "DB_BARRIER_FILE": w["barrier"],
+           "DB_OFFLINE_FILE": str(w["tmp"] / "no-offline-file")}
+    return subprocess.run([sys.executable, "-m", "alembic", "upgrade", "head"], cwd=_BACKEND,
+                          env=env, capture_output=True, text=True, timeout=120)
+
+
+def test_a_migration_cannot_open_or_create_the_file_during_the_swap(world, monkeypatch):
+    report = _compare(world)
+    real_install = db_swap._install
+    seen = {}
+
+    def install_after_a_migration(source, sha, target):
+        seen["run"] = _alembic(world)
+        seen["created"] = target.exists()
+        real_install(source, sha, target)
+
+    monkeypatch.setattr(db_swap, "_install", install_after_a_migration)
+    _swap(world, report=report)
+    assert seen["run"].returncode != 0
+    assert "swap running" in seen["run"].stdout + seen["run"].stderr
+    assert seen["created"] is False
+
+
+def test_migrations_stay_out_until_finish(world):
+    _swap(world)
+    run = _alembic(world)
+    assert run.returncode != 0
+    assert "offline for maintenance" in run.stdout + run.stderr
+
+
+def test_a_migration_already_connected_blocks_the_swap(world):
+    """A startup whose migration passed start.sh's marker check before the
+    swap began, and still has its connection open: the swap cannot begin."""
+    report = _compare(world)
+    holder = _app_process(world, (
+        "import time\n"
+        "from sqlalchemy import engine_from_config, pool\n"
+        "from app.database import install_connection_barrier\n"
+        f"url = 'sqlite:///{world['live']}'\n"
+        "eng = engine_from_config({'sqlalchemy.url': url}, poolclass=pool.NullPool)\n"
+        "install_connection_barrier(eng, url)\n"
+        "c = eng.connect(); print('migrating', flush=True); time.sleep(30)\n"
+    ))
+    try:
+        assert holder.stdout.readline().strip() == "migrating"
+        with pytest.raises(db_swap.SwapRefused, match="still has a database connection"):
+            _swap(world, report=report)
+    finally:
+        holder.kill()
+        holder.wait()
+    assert not _marker(world).exists()
+
+
+def test_the_barrier_is_released_only_after_the_file_is_closed(world, monkeypatch):
+    from sqlalchemy import create_engine, event
+
+    from app.database import install_connection_barrier
+
+    monkeypatch.setattr(get_settings(), "db_offline_file", str(world["tmp"] / "none"))
+    url = f"sqlite:///{world['live']}"
+    eng = create_engine(url)
+    install_connection_barrier(eng, url)
+    raw = []
+    event.listen(eng, "connect", lambda dbapi_con, rec: raw.append(dbapi_con))
+    with eng.connect() as con:
+        con.exec_driver_sql("SELECT 1")
+    states = []
+    real_close = os.close
+
+    def close_spy(fd):
+        if raw:
+            try:
+                raw[0].execute("SELECT 1")
+                states.append("open")
+            except sqlite3.ProgrammingError:
+                states.append("closed")
+        return real_close(fd)
+
+    monkeypatch.setattr(os, "close", close_spy)
+    eng.dispose()
+    monkeypatch.setattr(os, "close", real_close)
+    assert states and set(states) == {"closed"}, states
