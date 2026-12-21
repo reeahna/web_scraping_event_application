@@ -123,6 +123,10 @@ class Settings(BaseSettings):
     # scheduler stays paused, so scripts/db_swap.py can replace the database
     # file without a restart. Empty turns it off.
     db_offline_file: str = "/tmp/bulletin-db-offline"
+    # Cross-process barrier for that swap: every database connection the app
+    # opens holds a shared lock on this file for its whole life, and the swap
+    # holds it exclusively, so neither can start while the other is active.
+    db_barrier_file: str = "/tmp/bulletin-db.barrier"
     # The web worker restarts itself once it is over `web_recycle_rss_mb`
     # after at least `web_recycle_min_uptime_seconds`. 0 (the default) turns
     # that off; start.sh turns it on, because only there does a gunicorn

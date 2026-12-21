@@ -99,11 +99,13 @@ def world(tmp_path, monkeypatch):
     monkeypatch.setattr(settings, "db_offline_file", str(offline))
     monkeypatch.setattr(settings, "scheduler_pause_file", str(pause))
     monkeypatch.setattr(db_swap, "SETTLE_SECONDS", 0)
+    barrier = scratch / "barrier"
+    monkeypatch.setattr(settings, "db_barrier_file", str(barrier))
     proc = tmp_path / "proc"
     (proc / "1" / "fd").mkdir(parents=True)
     return {"live": live, "backup": backup, "compact": compact, "plan": plan,
             "confirm": confirm, "offline": offline, "pause": pause, "proc": str(proc),
-            "lock": str(scratch / "swap.lock"), "tmp": tmp_path}
+            "lock": str(scratch / "swap.lock"), "barrier": str(barrier), "tmp": tmp_path}
 
 
 def _compare(w, after=None):
@@ -555,3 +557,114 @@ def test_cli(world, monkeypatch, capsys):
         assert db_swap.main(["swap", "--rollback", "--source", str(world["backup"]), "--sha",
                              _sha(world["backup"]), "--target", str(world["live"])]) == 3
     assert "Do not remove the offline file" in capsys.readouterr().out
+
+
+# --- the connection barrier ---------------------------------------------------------
+
+_BACKEND = Path(__file__).resolve().parents[1]
+
+
+def _app_process(w, code: str, *, offline_file: str | None = None):
+    """A separate process using the app's own engine on the live database."""
+    import subprocess
+
+    env = {**os.environ, "DATABASE_URL": f"sqlite:///{w['live']}",
+           "DB_BARRIER_FILE": w["barrier"],
+           "DB_OFFLINE_FILE": offline_file or str(w["tmp"] / "no-offline-file"),
+           "SCHEDULER_PAUSE_FILE": str(w["pause"])}
+    return subprocess.Popen([sys.executable, "-c", code], cwd=_BACKEND, env=env,
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+
+
+_CONNECT = (
+    "from app.database import engine\n"
+    "try:\n"
+    "    with engine.connect() as c:\n"
+    "        c.exec_driver_sql('SELECT 1').scalar()\n"
+    "    print('connected')\n"
+    "except Exception as exc:\n"
+    "    print('refused:', exc)\n"
+)
+
+
+def test_app_connections_hold_the_barrier_for_their_whole_life(world, monkeypatch):
+    import fcntl
+
+    from app.database import _is_sqlite, engine
+
+    if not _is_sqlite:
+        pytest.skip("the barrier guards the app's SQLite engine")
+
+    def exclusive_possible() -> bool:
+        fd = os.open(world["barrier"], os.O_RDWR | os.O_CREAT)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return True
+        except BlockingIOError:
+            return False
+        finally:
+            os.close(fd)
+
+    monkeypatch.setattr(get_settings(), "db_offline_file", str(world["tmp"] / "none"))
+    engine.dispose()
+    con = engine.connect()
+    try:
+        assert not exclusive_possible(), "an open connection must block a swap"
+    finally:
+        con.close()
+    assert not exclusive_possible(), "a pooled (idle) connection still blocks it"
+    engine.dispose()
+    assert exclusive_possible(), "closing the pool releases it"
+
+
+def test_a_paused_opener_blocks_the_swap(world):
+    """A process that took the barrier and passed the offline check, then
+    stalled before opening the file: the swap cannot begin."""
+    report = _compare(world)
+    holder = _app_process(world, (
+        "import time\nfrom app.core.maintenance import acquire_shared_barrier\n"
+        "fd = acquire_shared_barrier(); print('holding', flush=True); time.sleep(30)"
+    ))
+    try:
+        assert holder.stdout.readline().strip() == "holding"
+        with pytest.raises(db_swap.SwapRefused, match="still has a database connection"):
+            _swap(world, report=report)
+    finally:
+        holder.kill()
+        holder.wait()
+    assert not _marker(world).exists()
+    assert _count(world["live"]) == 10
+    _swap(world, report=report)  # once it is gone
+
+
+def test_no_app_process_can_open_or_create_the_file_during_the_swap(world, monkeypatch):
+    """While the old file is gone and the new one not yet in place, an app
+    process trying to connect (even with no offline file in its view) is
+    refused by the barrier, and so creates no empty database."""
+    report = _compare(world)
+    real_install = db_swap._install
+    seen = {}
+
+    def install_after_an_attempt(source, sha, target):
+        assert not target.exists()
+        attempt = _app_process(world, _CONNECT)
+        seen["out"] = attempt.communicate(timeout=60)[0]
+        seen["created"] = target.exists()
+        real_install(source, sha, target)
+
+    monkeypatch.setattr(db_swap, "_install", install_after_an_attempt)
+    _swap(world, report=report)
+    assert "refused: " in seen["out"] and "swap running" in seen["out"], seen["out"]
+    assert seen["created"] is False
+
+
+def test_after_the_swap_the_marker_refuses_connections_until_finish(world):
+    """Between swap and finish (and after any restart then) the barrier is
+    free, but every app process sees the marker and stays out."""
+    _swap(world)
+    attempt = _app_process(world, _CONNECT)
+    out = attempt.communicate(timeout=60)[0]
+    assert "offline for maintenance" in out, out
+    _finish(world)
+    attempt = _app_process(world, _CONNECT)
+    assert attempt.communicate(timeout=60)[0].strip() == "connected"

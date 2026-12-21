@@ -21,14 +21,53 @@ engine = create_engine(settings.database_url, connect_args=connect_args)
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 
 if _is_sqlite:
-    @event.listens_for(engine, "do_connect")
-    def _refuse_while_offline(dialect, conn_rec, cargs, cparams) -> None:
-        # Database offline mode (app.core.maintenance): no process in the app
-        # opens the file while it is being swapped, so a clean check of open
-        # files stays clean. Runs before the file is opened.
-        from app.core.maintenance import refuse_while_offline
+    import os
 
-        refuse_while_offline()
+    _BARRIER_FD = "bulletin_barrier_fd"
+
+    @event.listens_for(engine, "do_connect")
+    def _connect_behind_barrier(dialect, conn_rec, cargs, cparams):
+        # Database offline mode (app.core.maintenance): every connection holds
+        # a shared lock on the barrier file from before its offline check
+        # until it is closed. A database swap holds that lock exclusively, so
+        # no connection can be opening, or open, while the file is replaced,
+        # and one that checks after the swap sees its marker and refuses.
+        from app.core.maintenance import acquire_shared_barrier, refuse_while_offline
+
+        fd = acquire_shared_barrier()
+        try:
+            refuse_while_offline()
+            connection = dialect.connect(*cargs, **cparams)
+        except BaseException:
+            if fd is not None:
+                os.close(fd)
+            raise
+        if fd is not None:
+            stale = conn_rec.info.pop(_BARRIER_FD, None)
+            if stale is not None:
+                os.close(stale)
+            conn_rec.info[_BARRIER_FD] = fd
+        return connection
+
+    _detached_barriers: dict[int, int] = {}
+
+    @event.listens_for(engine, "close")
+    def _release_barrier(dbapi_connection, conn_rec) -> None:
+        fd = conn_rec.info.pop(_BARRIER_FD, None)
+        if fd is not None:
+            os.close(fd)
+
+    @event.listens_for(engine, "detach")
+    def _keep_barrier_with_detached(dbapi_connection, conn_rec) -> None:
+        fd = conn_rec.info.pop(_BARRIER_FD, None)
+        if fd is not None:
+            _detached_barriers[id(dbapi_connection)] = fd
+
+    @event.listens_for(engine, "close_detached")
+    def _release_detached_barrier(dbapi_connection) -> None:
+        fd = _detached_barriers.pop(id(dbapi_connection), None)
+        if fd is not None:
+            os.close(fd)
 
     @event.listens_for(engine, "connect")
     def _configure_sqlite_connection(dbapi_connection, connection_record) -> None:

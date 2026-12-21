@@ -70,6 +70,32 @@ def database_offline() -> bool:
     return any(path and os.path.exists(path) for path in (offline_file(), swap_marker()))
 
 
+def barrier_file() -> str:
+    from app.config import get_settings
+
+    return get_settings().db_barrier_file
+
+
+def acquire_shared_barrier() -> int | None:
+    """A shared lock on the barrier file, held by one database connection
+    for its whole life (released by closing the returned descriptor). It
+    cannot be taken while a swap holds the lock exclusively, and a swap
+    cannot start while any connection holds it."""
+    import fcntl
+    import sqlite3
+
+    path = barrier_file()
+    if not path:
+        return None
+    fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o644)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+    except BlockingIOError as exc:
+        os.close(fd)
+        raise sqlite3.OperationalError("database offline for maintenance (swap running)") from exc
+    return fd
+
+
 def refuse_while_offline() -> None:
     """Raise instead of opening a database connection in offline mode."""
     if database_offline():

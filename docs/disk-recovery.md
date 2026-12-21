@@ -205,10 +205,20 @@ middleware runs, the app refuses to open any new database connection (web
 worker, background tasks, scripts using the app's engine), visit counts are
 not written and the scheduler stays paused.
 
-`swap` refuses, changing nothing, unless: the offline and pause files exist,
-the offline file for at least 10 seconds (any connection attempt that passed
-the app's offline check just before has opened by then, so the checks below
-see it);
+The barrier: every database connection the app opens (web worker,
+background tasks, scheduler, scripts using the app's engine) holds a shared
+lock on `/tmp/bulletin-db.barrier` from before its offline check until it is
+closed. `swap` takes that lock exclusively before any check and keeps it until
+the new file is in place; `finish` takes it too. So the swap cannot start
+while any app process has a connection open or is part way through opening
+one (it says so; send another request to the offline site and retry), and no
+app process can start opening one while the file is replaced, so none can
+hold the old file or create an empty new one. A process that tries after the
+swap releases the lock sees the marker and refuses, until `finish`.
+
+`swap` refuses, changing nothing, unless: it gets the barrier; the offline and pause files exist,
+the offline file for at least 10 seconds (a margin only; the barrier is what
+stops connections);
 no other swap is running (`/tmp/bulletin-db-swap.lock`); the copy has no non-empty WAL or journal beside it (their data
 would not be covered by its sha256), matches the approved sha256 before and
 after `integrity_check`, and is the copy the compare report approved; no process has `app.db` or its `-wal`, `-shm` or `-journal` open (a

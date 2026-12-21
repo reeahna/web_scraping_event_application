@@ -25,10 +25,15 @@ added or changed, and every removed one in the plan (removed events' own
 provenance rows included); alert_deliveries identical except event_id set to
 NULL for removed events; no new foreign key problem.
 
-``swap`` refuses, changing nothing, unless offline mode and the import pause
-are on, no other swap is running, the copy matches the approved sha256, passes
-integrity_check and is the one the report approved, no process has the
-database or its side files open, and an exclusive SQLite lock on the live
+``swap`` holds the app's connection barrier exclusively from its first check
+until the new file is in place (every app database connection holds that
+file's lock shared, from before its offline check until it closes; see
+app.core.maintenance), so no app process can be opening, or have open, a
+connection meanwhile. It refuses, changing nothing, unless it gets the
+barrier, offline mode and the import pause are on, no other swap is running,
+the copy matches the approved sha256, passes integrity_check and is the one
+the report approved, no process has the database or its side files open,
+and an exclusive SQLite lock on the live
 database can be taken. Holding that lock (no other connection can open the
 database while it is held) it checks that the live database's digest equals
 the backup's, so nothing written since the backup is lost, then writes a
@@ -365,6 +370,34 @@ def swap_lock(path: str | None = None):
             os.remove(path)
 
 
+@contextlib.contextmanager
+def connection_barrier():
+    """The app's connection barrier (app.core.maintenance), held exclusively.
+    It cannot be taken while any app process has a database connection open
+    or is in the middle of opening one, and while it is held no app process
+    can start opening one. Released when the block ends (or the process
+    exits)."""
+    import fcntl
+
+    from app.config import get_settings
+
+    path = get_settings().db_barrier_file
+    if not path:
+        raise SwapRefused("no connection barrier file is configured (DB_BARRIER_FILE)")
+    fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o644)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise SwapRefused(
+                "an app process still has a database connection open (or is opening one); "
+                "send another request to the offline site and retry"
+            ) from exc
+        yield
+    finally:
+        os.close(fd)
+
+
 def _switches_on(*, settle: bool = True) -> list[str]:
     from app.config import get_settings
 
@@ -455,7 +488,7 @@ def swap(*, source: Path, expected_sha: str, target: Path, report: dict | None,
     of an interrupted swap and with the target missing."""
     marker = Path(str(target) + MARKER_SUFFIX)
     staging = Path(str(target) + STAGING_SUFFIX)
-    with swap_lock(lock_path):
+    with swap_lock(lock_path), connection_barrier():
         problems = _switches_on()
         if problems:
             raise SwapRefused("; ".join(problems))
@@ -559,7 +592,7 @@ def finish(*, target: Path, expected_sha: str, proc_root: str = "/proc",
     is exactly the approved one: same sha256, nothing in a WAL or journal
     beside it, integrity_check ok, nobody holding it."""
     marker = Path(str(target) + MARKER_SUFFIX)
-    with swap_lock(lock_path):
+    with swap_lock(lock_path), connection_barrier():
         if not marker.exists():
             raise SwapRefused(f"{marker} does not exist; there is nothing to finish")
         problems = _switches_on(settle=False)[:1]  # offline mode must still be on
