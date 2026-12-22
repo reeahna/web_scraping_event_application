@@ -240,9 +240,11 @@ scan of every process's open files, matched by path and by device and inode,
 failing closed if any cannot be read unless the owner approved that one
 process as described below);
 and it can take an exclusive SQLite lock on the live database. That lock
-cannot be taken while any other connection is open, and while it is held no
-connection can open the database, so the check holds until the old file is
-gone. Under the lock it computes the live database's digest and refuses
+cannot be taken while another SQLite connection holds a lock on the database
+(in WAL mode an open connection keeps a shared lock on the `-shm` file), and
+while it is held no SQLite connection can read or write it. It says nothing
+about an idle descriptor opened without SQLite's locks; only the open-files
+scan covers those. Under the lock it computes the live database's digest and refuses
 unless it equals the backup's: any write since the backup (an update, a
 delete and re-insert, anything still in the WAL) stops the swap.
 
@@ -281,31 +283,36 @@ open descriptor: one opened elsewhere can be inherited, passed over a socket
 or kept after a mount is gone. So the exception is explicit and bound to one
 process:
 
-1. Owner approval names the process exactly, as `PID:STARTTIME` (start time is
-   field 22 of `/proc/<pid>/stat`; read it with
-   `cut -d' ' -f22 /proc/11/stat`), with the read-only evidence above, and
-   says whether platform isolation evidence (for example from Render support)
-   is required first.
+1. Before any production use, there must be evidence the scan cannot give:
+   Render's written confirmation that this process cannot hold, inherit or be
+   passed a descriptor of files on the service's disk, or a maintenance
+   environment where every process's open files can be read. Then the owner
+   approves the exception itself, naming the process exactly as
+   `PID:STARTTIME` (start time is field 22 of `/proc/<pid>/stat`; read it with
+   `cut -d' ' -f22 /proc/11/stat`), separately from approving the swap.
 2. `swap`, `finish` and any rollback are run with
    `--allow-opaque-process PID:STARTTIME`. Without it nothing changes.
 3. On every scan (before the lock, after the old files are removed, after the
    new file is linked in, and in `finish`) the tool checks again that this pid
-   still has that start time, that its open files are unreadable with
-   permission denied only, that its mount table parses in the kernel's full
+   still has that start time, that its mount table parses in the kernel's full
    format and has no mount of the database's filesystem (`major:minor`), and
-   that this `major:minor` is in the swap process's own mount table. Any
-   other unreadable process, any other error, a restarted process or a
-   malformed table refuses. It names the process on stderr each time.
+   that this `major:minor` is in the swap process's own mount table. Only that
+   process's descriptors that fail with permission denied are skipped; every
+   one of its descriptors that can be read is still checked. Any other
+   unreadable process, any other error, a restarted process or a malformed
+   table refuses. It names the process on stderr each time.
 
 The scan also matches open files by device and inode, not just by path, so a
 readable descriptor of the database whose path reads differently (from another
-mount namespace) still blocks the swap. A test reproduces that with a real
+mount namespace) still blocks the swap. The swap records the old files'
+device and inode before removing them and keeps checking for those after the
+removal and after the new file is in place. Tests reproduce both with a real
 namespace.
 
-What this cannot rule out: a descriptor for the database that the opaque
-process got without a mount (inherited or passed in). The exclusive SQLite
-lock still refuses if any SQLite connection holds the file, and the swap links
-a new file into place rather than writing over the old one.
+What the tool itself cannot rule out: a descriptor for the database that the
+opaque process holds without a mount (inherited or passed in). The exclusive
+SQLite lock does not cover that either (an idle descriptor takes no lock).
+That is why step 1 requires outside evidence first.
 
 ### 7. Verify, then resume imports (owner approval)
 

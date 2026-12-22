@@ -548,7 +548,7 @@ def test_cli(world, monkeypatch, capsys):
     assert db_swap.main(base) == 2  # never overwrites a report
     seen = []
 
-    def no_holders(target, proc_root="/proc", allow_opaque=None):
+    def no_holders(target, proc_root="/proc", allow_opaque=None, known_ids=frozenset()):
         seen.append(allow_opaque)
         return []
 
@@ -658,12 +658,12 @@ def test_no_app_process_can_open_or_create_the_file_during_the_swap(world, monke
     real_install = db_swap._install
     seen = {}
 
-    def install_after_an_attempt(source, sha, target, proc_root, allow_opaque=None):
+    def install_after_an_attempt(source, sha, target, proc_root, *rest):
         assert not target.exists()
         attempt = _app_process(world, _CONNECT)
         seen["out"] = attempt.communicate(timeout=60)[0]
         seen["created"] = target.exists()
-        real_install(source, sha, target, proc_root, allow_opaque)
+        real_install(source, sha, target, proc_root, *rest)
 
     monkeypatch.setattr(db_swap, "_install", install_after_an_attempt)
     _swap(world, report=report)
@@ -699,10 +699,10 @@ def test_a_migration_cannot_open_or_create_the_file_during_the_swap(world, monke
     real_install = db_swap._install
     seen = {}
 
-    def install_after_a_migration(source, sha, target, proc_root, allow_opaque=None):
+    def install_after_a_migration(source, sha, target, proc_root, *rest):
         seen["run"] = _alembic(world)
         seen["created"] = target.exists()
-        real_install(source, sha, target, proc_root, allow_opaque)
+        real_install(source, sha, target, proc_root, *rest)
 
     monkeypatch.setattr(db_swap, "_install", install_after_a_migration)
     _swap(world, report=report)
@@ -1028,6 +1028,7 @@ def test_refuses_when_the_approved_process_can_see_the_database_filesystem(opaqu
     "a 1 0:2 / /m rw - ext4 /dev/x rw\n",             # mount id not numeric
     "20 1 0:2 m /m rw - ext4 /dev/x rw\n",            # root not absolute
     "20 1 0:2 / /m rw ext4 /dev/x rw\n",              # no separator
+    "20 1 0:2 / /m rw - ext4 /dev/x \n",              # empty super options
     "20 1 0:2 / /m rw - ext4 /dev/x rw\n20 1 :2 / /n rw - ext4 /dev/y rw\n",
 ])
 def test_refuses_when_its_mount_table_is_missing_empty_or_malformed(opaque, mounts):
@@ -1077,6 +1078,49 @@ def test_a_readable_holder_is_still_reported_next_to_the_approved_process(opaque
     (Path(opaque["proc"]) / "77" / "fd").mkdir(parents=True)
     os.symlink(str(opaque["live"]), Path(opaque["proc"]) / "77" / "fd" / "3")
     assert _scan(opaque) == [f"pid 77 has {opaque['live']} open"]
+
+
+def test_a_readable_descriptor_after_a_denied_one_is_still_checked(opaque, monkeypatch):
+    proc = Path(opaque["proc"])
+    os.symlink(str(opaque["live"]), proc / "11" / "fd" / "5")
+    real = db_swap.os.readlink
+
+    def readlink(path, *a, **k):
+        if str(path).endswith(f"{os.sep}11{os.sep}fd{os.sep}0"):
+            raise PermissionError(13, "Permission denied")
+        return real(path, *a, **k)
+
+    real_listdir = db_swap.os.listdir
+
+    def listdir(path="."):  # the denied descriptor first
+        found = real_listdir(path)
+        return sorted(found, key=int) if str(path).endswith(f"{os.sep}11{os.sep}fd") else found
+
+    opaque["deny"].clear()
+    monkeypatch.setattr(db_swap.os, "readlink", readlink)
+    monkeypatch.setattr(db_swap.os, "listdir", listdir)
+    assert _scan(opaque) == [f"pid 11 has {opaque['live']} open"]
+    with pytest.raises(db_swap.SwapRefused, match="pid 11 has"):
+        _swap(opaque, allow_opaque=("11", STARTED))
+    assert _count(opaque["live"]) == 10
+
+
+def test_scans_after_the_old_files_are_removed_still_know_them(world, monkeypatch):
+    before = db_swap.file_ids(world["live"])
+    assert before
+    seen = []
+    real = db_swap.open_handles
+
+    def recording(target, proc_root="/proc", allow_opaque=None, known_ids=frozenset()):
+        seen.append(known_ids)
+        return real(target, proc_root, allow_opaque, known_ids)
+
+    monkeypatch.setattr(db_swap, "open_handles", recording)
+    _swap(world)
+    assert len(seen) == 4  # before the lock, before the marker, after unlink, after install
+    assert seen[0] == frozenset()
+    assert before <= seen[1]  # plus any side file the lock's connection made
+    assert seen[2] == seen[3] == seen[1]
 
 
 def test_parse_opaque():
@@ -1141,6 +1185,12 @@ def test_a_descriptor_kept_after_its_mount_is_gone_is_still_found(tmp_path):
         assert len(holders) == 1
         assert holders[0].startswith(f"pid {child.pid} has ")
         assert "same file as the database" in holders[0]
+        # After the swap removes the file, only the recorded inode finds it.
+        known = db_swap.file_ids(db)
+        db.unlink()
+        assert db_swap.open_handles(db, str(proc)) == []
+        late = db_swap.open_handles(db, str(proc), known_ids=known)
+        assert len(late) == 1 and late[0].startswith(f"pid {child.pid} has ")
     finally:
         if child is not None:
             child.kill()

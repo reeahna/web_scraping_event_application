@@ -214,7 +214,7 @@ def _mount_devices(mountinfo: Path) -> set[str]:
                 or not fields[3].startswith("/")
                 or not fields[4].startswith("/")
                 or not all(fields[5:sep])
-                or not all(fields[sep + 1:sep + 3])):
+                or not all(fields[sep + 1:sep + 4])):
             raise ValueError(f"unexpected line in {mountinfo}: {line[:80]!r}")
         devices.add(fields[2])
     if not devices:
@@ -276,8 +276,21 @@ def _check_opaque(pid: str, allowed: tuple[str, str], target: Path, proc_root: s
           f"open files unreadable; its mounts do not include {device}", file=sys.stderr)
 
 
+def file_ids(target: Path) -> frozenset[tuple[int, int]]:
+    """Device and inode of the database and each side file that exists now.
+    The swap records them before removing the old files, so later scans still
+    recognise a descriptor of the old files whatever its path reads as."""
+    ids = set()
+    for path in (target, *(Path(str(target) + s) for s in SIDE_FILES)):
+        with contextlib.suppress(FileNotFoundError):
+            st = os.stat(path)
+            ids.add((st.st_dev, st.st_ino))
+    return frozenset(ids)
+
+
 def open_handles(target: Path, proc_root: str = "/proc",
-                 allow_opaque: tuple[str, str] | None = None) -> list[str]:
+                 allow_opaque: tuple[str, str] | None = None,
+                 known_ids: frozenset[tuple[int, int]] = frozenset()) -> list[str]:
     """Every other process with the database or one of its side files open,
     matched by path and by device and inode (so a descriptor whose path reads
     differently, for example from another mount namespace, still counts).
@@ -285,18 +298,21 @@ def open_handles(target: Path, proc_root: str = "/proc",
     read (a process that exits mid-scan is skipped). The one exception is
     ``allow_opaque`` (pid, start time), given by the operator from the owner's
     approval: that process alone may be unreadable (permission denied only)
-    while _check_opaque passes, rechecked on every scan."""
+    while _check_opaque passes, rechecked on every scan; only its unreadable
+    descriptors are skipped, every readable one is still checked.
+    ``known_ids`` adds files no longer at the path (the old database after
+    the swap removed it)."""
     watched = {str(target)} | {str(target) + suffix for suffix in SIDE_FILES}
-    watched_ids = set()
-    for path in watched:
-        with contextlib.suppress(FileNotFoundError):
-            st = os.stat(path)
-            watched_ids.add((st.st_dev, st.st_ino))
+    watched_ids = file_ids(target) | known_ids
+    checked_opaque = False
 
     def unreadable(pid: str, what: str, exc: OSError) -> None:
+        nonlocal checked_opaque
         if (allow_opaque is not None and pid == allow_opaque[0]
                 and isinstance(exc, PermissionError)):
-            _check_opaque(pid, allow_opaque, target, proc_root)
+            if not checked_opaque:
+                _check_opaque(pid, allow_opaque, target, proc_root)
+                checked_opaque = True
             return
         raise SwapRefused(f"cannot read {what} of process {pid}: {exc}") from exc
 
@@ -326,7 +342,7 @@ def open_handles(target: Path, proc_root: str = "/proc",
                 continue
             except OSError as exc:
                 unreadable(pid, f"fd {fd}", exc)
-                break
+                continue
             if link.removesuffix(" (deleted)") in watched:
                 holders.append(f"pid {pid} has {link} open")
                 continue
@@ -336,7 +352,7 @@ def open_handles(target: Path, proc_root: str = "/proc",
                 continue
             except OSError as exc:
                 unreadable(pid, f"fd {fd}", exc)
-                break
+                continue
             if (st.st_dev, st.st_ino) in watched_ids:
                 holders.append(f"pid {pid} has {link} open (same file as the database)")
     return holders
@@ -533,8 +549,9 @@ def _switches_on(*, settle: bool = True) -> list[str]:
 
 
 def _require_no_holders(target: Path, proc_root: str,
-                        allow_opaque: tuple[str, str] | None = None) -> None:
-    holders = open_handles(target, proc_root, allow_opaque)
+                        allow_opaque: tuple[str, str] | None = None,
+                        known_ids: frozenset[tuple[int, int]] = frozenset()) -> None:
+    holders = open_handles(target, proc_root, allow_opaque, known_ids)
     if holders:
         raise SwapRefused("; ".join(holders))
 
@@ -588,7 +605,8 @@ def _unexpected_files(target: Path) -> list[str]:
 
 
 def _install(source: Path, expected_sha: str, target: Path, proc_root: str,
-             allow_opaque: tuple[str, str] | None = None) -> None:
+             allow_opaque: tuple[str, str] | None = None,
+             known_ids: frozenset[tuple[int, int]] = frozenset()) -> None:
     """Copy the new file in under a temporary name and link it into place.
     Linking (not renaming) never overwrites: if anything has created the
     target, or a WAL or journal for it, since the old files were removed (a
@@ -617,7 +635,7 @@ def _install(source: Path, expected_sha: str, target: Path, proc_root: str,
             staging.unlink()
         raise
     try:
-        late = open_handles(target, proc_root, allow_opaque)
+        late = open_handles(target, proc_root, allow_opaque, known_ids)
     except SwapRefused as exc:
         raise SwapFailed(f"cannot recheck open files after the swap: {exc}") from exc
     if late:
@@ -683,7 +701,8 @@ def swap(*, source: Path, expected_sha: str, target: Path, report: dict | None,
                     f"after removing the old files {free_after} bytes would be free, not "
                     f"enough for a {size}-byte database plus {spare} spare; nothing was changed"
                 )
-            _require_no_holders(target, proc_root, allow_opaque)
+            old_ids = file_ids(target)
+            _require_no_holders(target, proc_root, allow_opaque, old_ids)
             state = {"started": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
                      "source": str(source), "sha256": expected_sha, "rollback": rollback}
             if not marker.exists():
@@ -704,7 +723,7 @@ def swap(*, source: Path, expected_sha: str, target: Path, report: dict | None,
             # between (a connection that did could not read it while the
             # lock is held, but could after). Removed files show as deleted.
             try:
-                late = open_handles(target, proc_root, allow_opaque)
+                late = open_handles(target, proc_root, allow_opaque, old_ids)
             except SwapRefused as exc:
                 raise SwapFailed(f"cannot recheck open files: {exc}") from exc
             if late:
@@ -718,7 +737,7 @@ def swap(*, source: Path, expected_sha: str, target: Path, report: dict | None,
         with contextlib.suppress(OSError):  # on a full disk the marker was left empty
             marker.write_text(json.dumps(state) + "\n")
         try:
-            _install(source, expected_sha, target, proc_root, allow_opaque)
+            _install(source, expected_sha, target, proc_root, allow_opaque, old_ids)
         except SwapFailed:
             raise
         except OSError as exc:
