@@ -236,8 +236,9 @@ stops connections);
 no other swap is running (`/tmp/bulletin-db-swap.lock`); the copy has no non-empty WAL or journal beside it (their data
 would not be covered by its sha256), matches the approved sha256 before and
 after `integrity_check`, and is the copy the compare report approved; no process has `app.db` or its `-wal`, `-shm` or `-journal` open (a
-scan of every process's open files, failing closed if any cannot be read,
-with one narrow exception described below);
+scan of every process's open files, matched by path and by device and inode,
+failing closed if any cannot be read unless the owner approved that one
+process as described below);
 and it can take an exclusive SQLite lock on the live database. That lock
 cannot be taken while any other connection is open, and while it is held no
 connection can open the database, so the check holds until the old file is
@@ -275,19 +276,36 @@ port watcher (uid 1000, parent pid 0, so it was started from outside the
 container). Reading its `/proc/11/fd` entries is refused with permission
 denied, and its mount table has no `/data` mount.
 
-A process can only open a file through a mount of that file's filesystem. So
-the scan skips a process whose open files are unreadable only when all of
-these hold, and names it on stderr:
+By default the scan still refuses on it. Not seeing a mount is not proof of no
+open descriptor: one opened elsewhere can be inherited, passed over a socket
+or kept after a mount is gone. So the exception is explicit and bound to one
+process:
 
-- the error is permission denied (any other error still refuses);
-- its `/proc/<pid>/mountinfo` can be read, is well formed and lists mounts;
-- the database's filesystem (`major:minor` of the directory holding it) is
-  not among them;
-- that same `major:minor` is in the swap process's own mount table, so the
-  comparison is meaningful.
+1. Owner approval names the process exactly, as `PID:STARTTIME` (start time is
+   field 22 of `/proc/<pid>/stat`; read it with
+   `cut -d' ' -f22 /proc/11/stat`), with the read-only evidence above, and
+   says whether platform isolation evidence (for example from Render support)
+   is required first.
+2. `swap`, `finish` and any rollback are run with
+   `--allow-opaque-process PID:STARTTIME`. Without it nothing changes.
+3. On every scan (before the lock, after the old files are removed, after the
+   new file is linked in, and in `finish`) the tool checks again that this pid
+   still has that start time, that its open files are unreadable with
+   permission denied only, that its mount table parses in the kernel's full
+   format and has no mount of the database's filesystem (`major:minor`), and
+   that this `major:minor` is in the swap process's own mount table. Any
+   other unreadable process, any other error, a restarted process or a
+   malformed table refuses. It names the process on stderr each time.
 
-Anything else refuses, as before. A process that sees the database's
-filesystem but hides its open files still blocks the swap.
+The scan also matches open files by device and inode, not just by path, so a
+readable descriptor of the database whose path reads differently (from another
+mount namespace) still blocks the swap. A test reproduces that with a real
+namespace.
+
+What this cannot rule out: a descriptor for the database that the opaque
+process got without a mount (inherited or passed in). The exclusive SQLite
+lock still refuses if any SQLite connection holds the file, and the swap links
+a new file into place rather than writing over the old one.
 
 ### 7. Verify, then resume imports (owner approval)
 

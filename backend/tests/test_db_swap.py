@@ -1,12 +1,14 @@
 """scripts/db_swap.py: compare a cleaned copy with its original, and put it
 in place of the live SQLite database only when nothing can be lost."""
 
+import argparse
 import hashlib
 import importlib.util
 import json
 import os
 import shutil
 import sqlite3
+import subprocess
 import sys
 from pathlib import Path
 
@@ -544,13 +546,24 @@ def test_cli(world, monkeypatch, capsys):
             "--plan", str(world["plan"]), "--confirm", world["confirm"], "--out", str(out)]
     assert db_swap.main(base) == 0
     assert db_swap.main(base) == 2  # never overwrites a report
-    monkeypatch.setattr(db_swap, "open_handles", lambda target, proc_root="/proc": [])
+    seen = []
+
+    def no_holders(target, proc_root="/proc", allow_opaque=None):
+        seen.append(allow_opaque)
+        return []
+
+    monkeypatch.setattr(db_swap, "open_handles", no_holders)
     monkeypatch.setattr(db_swap, "SWAP_LOCK_FILE", world["lock"])
     args = ["swap", "--source", str(world["compact"]), "--sha", _sha(world["compact"]),
             "--target", str(world["live"]), "--report", str(out)]
     assert db_swap.main(args) == 0
     assert db_swap.main(["finish", "--target", str(world["live"]),
-                         "--sha", _sha(world["compact"])]) == 0
+                         "--sha", _sha(world["compact"]),
+                         "--allow-opaque-process", "11:4242"]) == 0
+    assert seen[0] is None and seen[-1] == ("11", "4242")
+    with pytest.raises(SystemExit):
+        db_swap.main(["finish", "--target", str(world["live"]), "--sha", "x",
+                      "--allow-opaque-process", "11"])
     assert db_swap.main(["digest", "--db", str(world["live"])]) == 0
     with monkeypatch.context() as m:
         m.setattr(shutil, "copyfile", _boom)
@@ -645,12 +658,12 @@ def test_no_app_process_can_open_or_create_the_file_during_the_swap(world, monke
     real_install = db_swap._install
     seen = {}
 
-    def install_after_an_attempt(source, sha, target, proc_root):
+    def install_after_an_attempt(source, sha, target, proc_root, allow_opaque=None):
         assert not target.exists()
         attempt = _app_process(world, _CONNECT)
         seen["out"] = attempt.communicate(timeout=60)[0]
         seen["created"] = target.exists()
-        real_install(source, sha, target, proc_root)
+        real_install(source, sha, target, proc_root, allow_opaque)
 
     monkeypatch.setattr(db_swap, "_install", install_after_an_attempt)
     _swap(world, report=report)
@@ -686,10 +699,10 @@ def test_a_migration_cannot_open_or_create_the_file_during_the_swap(world, monke
     real_install = db_swap._install
     seen = {}
 
-    def install_after_a_migration(source, sha, target, proc_root):
+    def install_after_a_migration(source, sha, target, proc_root, allow_opaque=None):
         seen["run"] = _alembic(world)
         seen["created"] = target.exists()
-        real_install(source, sha, target, proc_root)
+        real_install(source, sha, target, proc_root, allow_opaque)
 
     monkeypatch.setattr(db_swap, "_install", install_after_a_migration)
     _swap(world, report=report)
@@ -898,7 +911,10 @@ def test_finish_refuses_while_a_raw_opener_holds_the_database(world):
     _finish(world)
 
 
-# --- processes whose open files cannot be read (Render's /portdetectorv2) --------
+
+# --- a process whose open files cannot be read (Render's /portdetectorv2) --------
+
+STARTED = "4242"
 
 
 def _device(path: Path) -> str:
@@ -907,12 +923,17 @@ def _device(path: Path) -> str:
 
 
 def _mountinfo(*devices: str) -> str:
-    return "".join(f"{20 + n} 1 {dev} / /m{n} rw - ext4 /dev/x{n} rw\n"
+    return "".join(f"{20 + n} 1 {dev} / /m{n} rw,relatime shared:{n} - ext4 /dev/x{n} rw\n"
                    for n, dev in enumerate(devices))
 
 
+def _stat_line(started: str) -> str:
+    rest = ["S", "0"] + ["0"] * 17 + [started, "0", "0"]
+    return "11 (portdetector v2) " + " ".join(rest) + "\n"
+
+
 @pytest.fixture
-def guarded(world, monkeypatch):
+def opaque(world, monkeypatch):
     """pid 11 exists but reading its open files is refused, as on Render."""
     proc = Path(world["proc"])
     (proc / "self").mkdir()
@@ -920,6 +941,7 @@ def guarded(world, monkeypatch):
     (proc / "11" / "fd").mkdir(parents=True)
     os.symlink("/dev/null", proc / "11" / "fd" / "0")
     (proc / "11" / "cmdline").write_bytes(b"/portdetectorv2\0")
+    (proc / "11" / "stat").write_text(_stat_line(STARTED))
     (proc / "11" / "mountinfo").write_text(_mountinfo("0:2", "0:3"))
     real_readlink, real_listdir = os.readlink, os.listdir
     world["deny"] = {"readlink": PermissionError(13, "Permission denied")}
@@ -939,67 +961,188 @@ def guarded(world, monkeypatch):
     return world
 
 
-def _scan(w):
-    return db_swap.open_handles(w["live"], w["proc"])
+def _scan(w, allow=("11", STARTED)):
+    return db_swap.open_handles(w["live"], w["proc"], allow)
 
 
-def test_skips_an_unreadable_process_outside_the_database_mounts(guarded, capsys):
-    assert _scan(guarded) == []
-    err = capsys.readouterr().err
-    assert "skipped pid 11 (/portdetectorv2)" in err
-    assert _device(guarded["live"].parent) in err
-
-
-def test_skips_it_when_even_its_fd_list_is_unreadable(guarded):
-    guarded["deny"]["listdir"] = PermissionError(13, "Permission denied")
-    assert _scan(guarded) == []
-
-
-def test_swap_and_finish_run_with_such_a_process_present(guarded):
-    _swap(guarded)
-    _finish(guarded)
-    assert _count(guarded["live"]) == 8
-
-
-def test_refuses_when_the_unreadable_process_can_see_the_database_filesystem(guarded):
-    (Path(guarded["proc"]) / "11" / "mountinfo").write_text(
-        _mountinfo("0:2", _device(guarded["live"].parent)))
+def test_an_unreadable_process_refuses_by_default(opaque):
     with pytest.raises(db_swap.SwapRefused, match="cannot read fd 0 of process 11"):
-        _scan(guarded)
+        _scan(opaque, allow=None)
     with pytest.raises(db_swap.SwapRefused, match="process 11"):
-        _swap(guarded)
-    assert _count(guarded["live"]) == 10
+        _swap(opaque)
+    assert _count(opaque["live"]) == 10
 
 
-@pytest.mark.parametrize("mounts", [None, "", "garbage\n"])
-def test_refuses_when_its_mount_table_is_missing_empty_or_odd(guarded, mounts):
-    path = Path(guarded["proc"]) / "11" / "mountinfo"
+def test_the_approved_process_is_allowed_and_named(opaque, capsys):
+    assert _scan(opaque) == []
+    err = capsys.readouterr().err
+    assert "allowed process 11 (/portdetectorv2, started 4242)" in err
+    assert _device(opaque["live"].parent) in err
+
+
+def test_allowed_when_even_its_fd_list_is_unreadable(opaque):
+    opaque["deny"]["listdir"] = PermissionError(13, "Permission denied")
+    assert _scan(opaque) == []
+
+
+def test_swap_and_finish_run_with_the_approved_process(opaque):
+    _swap(opaque, allow_opaque=("11", STARTED))
+    db_swap.finish(target=opaque["live"], expected_sha=_sha(opaque["compact"]),
+                   proc_root=opaque["proc"], lock_path=opaque["lock"],
+                   allow_opaque=("11", STARTED))
+    assert _count(opaque["live"]) == 8
+
+
+def test_finish_refuses_without_the_approval(opaque):
+    _swap(opaque, allow_opaque=("11", STARTED))
+    with pytest.raises(db_swap.SwapRefused, match="process 11"):
+        _finish(opaque)
+
+
+def test_another_pid_or_a_restarted_process_refuses(opaque):
+    with pytest.raises(db_swap.SwapRefused, match="cannot read fd 0 of process 11"):
+        _scan(opaque, allow=("12", STARTED))
+    with pytest.raises(db_swap.SwapRefused, match="started at 4242, not the approved 99"):
+        _scan(opaque, allow=("11", "99"))
+    (Path(opaque["proc"]) / "11" / "stat").unlink()
+    with pytest.raises(db_swap.SwapRefused, match="start time"):
+        _scan(opaque)
+
+
+def test_refuses_when_the_approved_process_can_see_the_database_filesystem(opaque):
+    (Path(opaque["proc"]) / "11" / "mountinfo").write_text(
+        _mountinfo("0:2", _device(opaque["live"].parent)))
+    with pytest.raises(db_swap.SwapRefused, match="can see the database's filesystem"):
+        _scan(opaque)
+    with pytest.raises(db_swap.SwapRefused, match="can see"):
+        _swap(opaque, allow_opaque=("11", STARTED))
+    assert _count(opaque["live"]) == 10
+
+
+@pytest.mark.parametrize("mounts", [
+    None,
+    "",
+    "garbage\n",
+    "20 1 0:2 / /m rw - ext4\n",                      # missing source and options
+    "20 1 0:x / /m rw - ext4 /dev/x rw\n",            # device not numeric
+    "a 1 0:2 / /m rw - ext4 /dev/x rw\n",             # mount id not numeric
+    "20 1 0:2 m /m rw - ext4 /dev/x rw\n",            # root not absolute
+    "20 1 0:2 / /m rw ext4 /dev/x rw\n",              # no separator
+    "20 1 0:2 / /m rw - ext4 /dev/x rw\n20 1 :2 / /n rw - ext4 /dev/y rw\n",
+])
+def test_refuses_when_its_mount_table_is_missing_empty_or_malformed(opaque, mounts):
+    path = Path(opaque["proc"]) / "11" / "mountinfo"
     if mounts is None:
         path.unlink()
     else:
         path.write_text(mounts)
-    with pytest.raises(db_swap.SwapRefused, match="process 11"):
-        _scan(guarded)
+    with pytest.raises(db_swap.SwapRefused, match="mounts of process 11"):
+        _scan(opaque)
 
 
-def test_only_permission_denied_is_excused(guarded):
-    guarded["deny"]["readlink"] = OSError(5, "Input/output error")
+def test_only_permission_denied_is_excused(opaque):
+    opaque["deny"]["readlink"] = OSError(5, "Input/output error")
     with pytest.raises(db_swap.SwapRefused, match="cannot read fd 0 of process 11"):
-        _scan(guarded)
+        _scan(opaque)
 
 
 @pytest.mark.parametrize("own", [None, "0:1"])
-def test_refuses_when_the_database_filesystem_is_not_in_our_own_mounts(guarded, own):
-    path = Path(guarded["proc"]) / "self" / "mountinfo"
+def test_refuses_when_the_database_filesystem_is_not_in_our_own_mounts(opaque, own):
+    path = Path(opaque["proc"]) / "self" / "mountinfo"
     if own is None:
         path.unlink()
     else:
         path.write_text(_mountinfo(own))
-    with pytest.raises(db_swap.SwapRefused, match="mount table|cannot confirm"):
-        _scan(guarded)
+    with pytest.raises(db_swap.SwapRefused, match="mounts of process 11|cannot confirm"):
+        _scan(opaque)
 
 
-def test_a_readable_holder_is_still_reported_alongside_a_skipped_process(guarded):
-    (Path(guarded["proc"]) / "77" / "fd").mkdir(parents=True)
-    os.symlink(str(guarded["live"]), Path(guarded["proc"]) / "77" / "fd" / "3")
-    assert _scan(guarded) == [f"pid 77 has {guarded['live']} open"]
+def test_a_second_unreadable_process_still_refuses(opaque, monkeypatch):
+    proc = Path(opaque["proc"])
+    (proc / "12" / "fd").mkdir(parents=True)
+    os.symlink("/dev/null", proc / "12" / "fd" / "0")
+    real = db_swap.os.readlink
+
+    def readlink(path, *a, **k):
+        if f"{os.sep}12{os.sep}fd" in str(path):
+            raise PermissionError(13, "Permission denied")
+        return real(path, *a, **k)
+
+    monkeypatch.setattr(db_swap.os, "readlink", readlink)
+    with pytest.raises(db_swap.SwapRefused, match="cannot read fd 0 of process 12"):
+        _scan(opaque)
+
+
+def test_a_readable_holder_is_still_reported_next_to_the_approved_process(opaque):
+    (Path(opaque["proc"]) / "77" / "fd").mkdir(parents=True)
+    os.symlink(str(opaque["live"]), Path(opaque["proc"]) / "77" / "fd" / "3")
+    assert _scan(opaque) == [f"pid 77 has {opaque['live']} open"]
+
+
+def test_parse_opaque():
+    assert db_swap.parse_opaque("11:4242") == ("11", "4242")
+    for bad in ("11", "11:", ":4242", "x:1", "11:4242:1", "-1:2"):
+        with pytest.raises(argparse.ArgumentTypeError):
+            db_swap.parse_opaque(bad)
+
+
+def test_the_real_mount_table_parses():
+    assert db_swap._mount_devices(Path("/proc/self/mountinfo"))
+
+
+# --- a real descriptor kept from another mount namespace --------------------------
+
+
+def _can_unshare() -> bool:
+    if os.geteuid() != 0 or not hasattr(os, "unshare") or not shutil.which("mount"):
+        return False
+    probe = subprocess.run(["unshare", "-m", "true"], capture_output=True)
+    return probe.returncode == 0
+
+
+@pytest.mark.skipif(not _can_unshare(), reason="needs root and mount namespaces")
+def test_a_descriptor_kept_after_its_mount_is_gone_is_still_found(tmp_path):
+    """A process in its own mount namespace opens the database through another
+    mount of its filesystem, then detaches both mounts there. Its descriptor's
+    path does not read as the database and the filesystem is not in its mount
+    table; the scan still finds it by device and inode."""
+    mnt = tmp_path / "mnt"
+    mnt.mkdir()
+    subprocess.run(["mount", "-t", "tmpfs", "tmpfs", str(mnt)], check=True)
+    child = None
+    try:
+        db = mnt / "app.db"
+        _sql(db, "CREATE TABLE t (x)")
+        alt = tmp_path / "elsewhere"
+        alt.mkdir()
+        script = (
+            "import os, subprocess, sys, time\n"
+            "os.unshare(os.CLONE_NEWNS)\n"
+            "subprocess.run(['mount', '--make-rprivate', '/'], check=True)\n"
+            f"subprocess.run(['mount', '--bind', {str(mnt)!r}, {str(alt)!r}], check=True)\n"
+            f"fd = os.open({str(alt / 'app.db')!r}, os.O_RDONLY)\n"
+            f"subprocess.run(['umount', '-l', {str(alt)!r}], check=True)\n"
+            f"subprocess.run(['umount', '-l', {str(mnt)!r}], check=True)\n"
+            "print('ready', flush=True)\n"
+            "time.sleep(60)\n"
+        )
+        child = subprocess.Popen([sys.executable, "-c", script], stdout=subprocess.PIPE, text=True)
+        assert child.stdout.readline().strip() == "ready"
+        proc = tmp_path / "proc"
+        proc.mkdir()
+        os.symlink(f"/proc/{child.pid}", proc / str(child.pid))
+        os.symlink("/proc/self", proc / "self")
+        links = [os.readlink(f"/proc/{child.pid}/fd/{fd}")
+                 for fd in os.listdir(f"/proc/{child.pid}/fd")]
+        assert str(db) not in links  # the path alone would miss it
+        assert _device(mnt) not in db_swap._mount_devices(
+            Path(f"/proc/{child.pid}/mountinfo"))
+        holders = db_swap.open_handles(db, str(proc))
+        assert len(holders) == 1
+        assert holders[0].startswith(f"pid {child.pid} has ")
+        assert "same file as the database" in holders[0]
+    finally:
+        if child is not None:
+            child.kill()
+            child.wait()
+        subprocess.run(["umount", "-l", str(mnt)], check=False)

@@ -53,6 +53,7 @@ import contextlib
 import hashlib
 import json
 import os
+import re
 import shutil
 import sqlite3
 import sys
@@ -189,14 +190,31 @@ def stable_sha256(path: Path) -> str:
     return sha256(path)
 
 
+_MOUNTINFO_ID = re.compile(r"[0-9]+")
+_MOUNTINFO_DEV = re.compile(r"[0-9]+:[0-9]+")
+
+
 def _mount_devices(mountinfo: Path) -> set[str]:
     """The ``major:minor`` of every filesystem mounted in a mount namespace,
-    from its ``/proc/<pid>/mountinfo``. Raises OSError when unreadable and
-    ValueError when empty or malformed."""
+    from its ``/proc/<pid>/mountinfo``. Every line must have the kernel's full
+    format (mount id, parent id, major:minor, root, mount point, options,
+    optional fields, ``-``, type, source, super options); anything else, or
+    an empty table, raises ValueError. Unreadable raises OSError."""
     devices = set()
     for line in mountinfo.read_text().splitlines():
-        fields = line.split()
-        if len(fields) < 5 or ":" not in fields[2]:
+        fields = line.split(" ")
+        try:
+            sep = fields.index("-", 6)
+        except ValueError:
+            raise ValueError(f"no separator in {mountinfo}: {line[:80]!r}") from None
+        if (len(fields) != sep + 4
+                or not _MOUNTINFO_ID.fullmatch(fields[0])
+                or not _MOUNTINFO_ID.fullmatch(fields[1])
+                or not _MOUNTINFO_DEV.fullmatch(fields[2])
+                or not fields[3].startswith("/")
+                or not fields[4].startswith("/")
+                or not all(fields[5:sep])
+                or not all(fields[sep + 1:sep + 3])):
             raise ValueError(f"unexpected line in {mountinfo}: {line[:80]!r}")
         devices.add(fields[2])
     if not devices:
@@ -204,36 +222,14 @@ def _mount_devices(mountinfo: Path) -> set[str]:
     return devices
 
 
-def _database_device(target: Path, proc_root: str) -> str:
-    """The ``major:minor`` of the filesystem holding the database, confirmed
-    against this process's own mount table (so a match elsewhere means
-    something). The directory is used, so this works with the file missing."""
-    st = os.stat(target.parent)
-    device = f"{os.major(st.st_dev)}:{os.minor(st.st_dev)}"
-    try:
-        own = _mount_devices(Path(proc_root) / "self" / "mountinfo")
-    except (OSError, ValueError) as exc:
-        raise SwapRefused(f"cannot read this process's mount table: {exc}") from exc
-    if device not in own:
-        raise SwapRefused(
-            f"cannot confirm the database's filesystem: {device} is not in this "
-            "process's mount table")
-    return device
-
-
-def _cannot_reach_database(pid: str, proc_root: str, target: Path, cache: dict) -> bool:
-    """For a process whose open files we may not read: True only when its mount
-    namespace has no mount of the database's filesystem, so it cannot have
-    opened the database by any path (Render's own /portdetectorv2 is such a
-    process: it runs in the container's pid namespace but not its mounts).
-    Anything unreadable or unexpected answers False, which refuses."""
-    if "device" not in cache:
-        cache["device"] = _database_device(target, proc_root)
-    try:
-        devices = _mount_devices(Path(proc_root) / pid / "mountinfo")
-    except (OSError, ValueError):
-        return False
-    return cache["device"] not in devices
+def _start_time(pid: str, proc_root: str) -> str:
+    """Field 22 of /proc/<pid>/stat: when the process started, in clock
+    ticks since boot. With the pid it names one process for good."""
+    raw = (Path(proc_root) / pid / "stat").read_text()
+    value = raw[raw.rindex(")") + 2:].split()[19]
+    if not value.isdigit():
+        raise ValueError(f"unexpected /proc/{pid}/stat")
+    return value
 
 
 def _process_name(pid: str, proc_root: str) -> str:
@@ -244,24 +240,64 @@ def _process_name(pid: str, proc_root: str) -> str:
     return raw.replace(b"\0", b" ").decode(errors="replace").strip()[:60] or "?"
 
 
-def open_handles(target: Path, proc_root: str = "/proc") -> list[str]:
-    """Every other process with the database or one of its side files open.
-    Fails closed when the process list or a process's open files cannot be
-    read (a process that exits mid-scan is skipped). The one exception: a
-    process whose open files are unreadable (permission denied) but whose
-    mount namespace has no mount of the database's filesystem cannot have the
-    database open, so it is skipped and named on stderr."""
-    watched = {str(target)} | {str(target) + suffix for suffix in SIDE_FILES}
-    cache: dict = {}
+def parse_opaque(value: str) -> tuple[str, str]:
+    """``PID:STARTTIME`` for --allow-opaque-process."""
+    pid, sep, started = value.partition(":")
+    if not (sep and pid.isdigit() and started.isdigit()):
+        raise argparse.ArgumentTypeError("expected PID:STARTTIME, both numbers")
+    return pid, started
 
-    def unreadable(pid: str, what: str, exc: OSError) -> bool:
-        """True to skip the process; raises to refuse."""
-        if isinstance(exc, PermissionError) and _cannot_reach_database(
-                pid, proc_root, target, cache):
-            print(f"skipped pid {pid} ({_process_name(pid, proc_root)}): its open files are "
-                  f"unreadable, but its mounts do not include the database's filesystem "
-                  f"({cache['device']})", file=sys.stderr)
-            return True
+
+def _check_opaque(pid: str, allowed: tuple[str, str], target: Path, proc_root: str) -> None:
+    """Rechecked on every scan for the one owner-approved process whose open
+    files the shell may not read (on Render: the platform's /portdetectorv2).
+    It must still be the same process (pid and start time), and its mount
+    table must have no mount of the database's filesystem, which must itself
+    be in this process's own mount table. Raises SwapRefused otherwise."""
+    try:
+        started = _start_time(pid, proc_root)
+    except (OSError, ValueError, IndexError) as exc:
+        raise SwapRefused(f"cannot confirm the start time of process {pid}: {exc}") from exc
+    if started != allowed[1]:
+        raise SwapRefused(f"process {pid} started at {started}, not the approved {allowed[1]}")
+    st = os.stat(target.parent)
+    device = f"{os.major(st.st_dev)}:{os.minor(st.st_dev)}"
+    try:
+        own = _mount_devices(Path(proc_root) / "self" / "mountinfo")
+        theirs = _mount_devices(Path(proc_root) / pid / "mountinfo")
+    except (OSError, ValueError) as exc:
+        raise SwapRefused(f"cannot check the mounts of process {pid}: {exc}") from exc
+    if device not in own:
+        raise SwapRefused(f"cannot confirm the database's filesystem ({device} is not in "
+                          "this process's mount table)")
+    if device in theirs:
+        raise SwapRefused(f"process {pid} can see the database's filesystem ({device})")
+    print(f"allowed process {pid} ({_process_name(pid, proc_root)}, started {started}): "
+          f"open files unreadable; its mounts do not include {device}", file=sys.stderr)
+
+
+def open_handles(target: Path, proc_root: str = "/proc",
+                 allow_opaque: tuple[str, str] | None = None) -> list[str]:
+    """Every other process with the database or one of its side files open,
+    matched by path and by device and inode (so a descriptor whose path reads
+    differently, for example from another mount namespace, still counts).
+    Fails closed when the process list or a process's open files cannot be
+    read (a process that exits mid-scan is skipped). The one exception is
+    ``allow_opaque`` (pid, start time), given by the operator from the owner's
+    approval: that process alone may be unreadable (permission denied only)
+    while _check_opaque passes, rechecked on every scan."""
+    watched = {str(target)} | {str(target) + suffix for suffix in SIDE_FILES}
+    watched_ids = set()
+    for path in watched:
+        with contextlib.suppress(FileNotFoundError):
+            st = os.stat(path)
+            watched_ids.add((st.st_dev, st.st_ino))
+
+    def unreadable(pid: str, what: str, exc: OSError) -> None:
+        if (allow_opaque is not None and pid == allow_opaque[0]
+                and isinstance(exc, PermissionError)):
+            _check_opaque(pid, allow_opaque, target, proc_root)
+            return
         raise SwapRefused(f"cannot read {what} of process {pid}: {exc}") from exc
 
     try:
@@ -280,18 +316,29 @@ def open_handles(target: Path, proc_root: str = "/proc") -> list[str]:
         except (FileNotFoundError, ProcessLookupError):
             continue
         except OSError as exc:
-            if unreadable(pid, "open files", exc):
-                continue
+            unreadable(pid, "open files", exc)
+            continue
         for fd in fds:
+            fd_path = os.path.join(fd_dir, fd)
             try:
-                link = os.readlink(os.path.join(fd_dir, fd))
+                link = os.readlink(fd_path)
             except (FileNotFoundError, ProcessLookupError):
                 continue
             except OSError as exc:
-                if unreadable(pid, f"fd {fd}", exc):
-                    break
+                unreadable(pid, f"fd {fd}", exc)
+                break
             if link.removesuffix(" (deleted)") in watched:
                 holders.append(f"pid {pid} has {link} open")
+                continue
+            try:
+                st = os.stat(fd_path)
+            except (FileNotFoundError, ProcessLookupError):
+                continue
+            except OSError as exc:
+                unreadable(pid, f"fd {fd}", exc)
+                break
+            if (st.st_dev, st.st_ino) in watched_ids:
+                holders.append(f"pid {pid} has {link} open (same file as the database)")
     return holders
 
 
@@ -485,8 +532,9 @@ def _switches_on(*, settle: bool = True) -> list[str]:
     return problems
 
 
-def _require_no_holders(target: Path, proc_root: str) -> None:
-    holders = open_handles(target, proc_root)
+def _require_no_holders(target: Path, proc_root: str,
+                        allow_opaque: tuple[str, str] | None = None) -> None:
+    holders = open_handles(target, proc_root, allow_opaque)
     if holders:
         raise SwapRefused("; ".join(holders))
 
@@ -539,7 +587,8 @@ def _unexpected_files(target: Path) -> list[str]:
     return [str(p) for p in (Path(str(target) + s) for s in ("", *SIDE_FILES)) if p.exists()]
 
 
-def _install(source: Path, expected_sha: str, target: Path, proc_root: str) -> None:
+def _install(source: Path, expected_sha: str, target: Path, proc_root: str,
+             allow_opaque: tuple[str, str] | None = None) -> None:
     """Copy the new file in under a temporary name and link it into place.
     Linking (not renaming) never overwrites: if anything has created the
     target, or a WAL or journal for it, since the old files were removed (a
@@ -568,7 +617,7 @@ def _install(source: Path, expected_sha: str, target: Path, proc_root: str) -> N
             staging.unlink()
         raise
     try:
-        late = open_handles(target, proc_root)
+        late = open_handles(target, proc_root, allow_opaque)
     except SwapRefused as exc:
         raise SwapFailed(f"cannot recheck open files after the swap: {exc}") from exc
     if late:
@@ -577,7 +626,8 @@ def _install(source: Path, expected_sha: str, target: Path, proc_root: str) -> N
 
 def swap(*, source: Path, expected_sha: str, target: Path, report: dict | None,
          rollback: bool = False, proc_root: str = "/proc",
-         lock_path: str | None = None) -> dict[str, object]:
+         lock_path: str | None = None,
+         allow_opaque: tuple[str, str] | None = None) -> dict[str, object]:
     """Put source in place of target. Forward (report given): the report
     from compare() must approve source and the live database must still have
     the backup's digest. Rollback: put the original back; no digest check,
@@ -612,7 +662,7 @@ def swap(*, source: Path, expected_sha: str, target: Path, report: dict | None,
                 raise SwapRefused(f"{staging} exists: an earlier swap left a partial copy")
             if not target.exists():
                 raise SwapRefused(f"{target} is missing")
-        _require_no_holders(target, proc_root)
+        _require_no_holders(target, proc_root, allow_opaque)
 
         lock = exclusive_lock(target) if target.exists() else None
         try:
@@ -633,7 +683,7 @@ def swap(*, source: Path, expected_sha: str, target: Path, report: dict | None,
                     f"after removing the old files {free_after} bytes would be free, not "
                     f"enough for a {size}-byte database plus {spare} spare; nothing was changed"
                 )
-            _require_no_holders(target, proc_root)
+            _require_no_holders(target, proc_root, allow_opaque)
             state = {"started": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
                      "source": str(source), "sha256": expected_sha, "rollback": rollback}
             if not marker.exists():
@@ -654,7 +704,7 @@ def swap(*, source: Path, expected_sha: str, target: Path, report: dict | None,
             # between (a connection that did could not read it while the
             # lock is held, but could after). Removed files show as deleted.
             try:
-                late = open_handles(target, proc_root)
+                late = open_handles(target, proc_root, allow_opaque)
             except SwapRefused as exc:
                 raise SwapFailed(f"cannot recheck open files: {exc}") from exc
             if late:
@@ -668,7 +718,7 @@ def swap(*, source: Path, expected_sha: str, target: Path, report: dict | None,
         with contextlib.suppress(OSError):  # on a full disk the marker was left empty
             marker.write_text(json.dumps(state) + "\n")
         try:
-            _install(source, expected_sha, target, proc_root)
+            _install(source, expected_sha, target, proc_root, allow_opaque)
         except SwapFailed:
             raise
         except OSError as exc:
@@ -682,7 +732,8 @@ def swap(*, source: Path, expected_sha: str, target: Path, report: dict | None,
 
 
 def finish(*, target: Path, expected_sha: str, proc_root: str = "/proc",
-           lock_path: str | None = None) -> dict[str, object]:
+           lock_path: str | None = None,
+           allow_opaque: tuple[str, str] | None = None) -> dict[str, object]:
     """After the swapped-in database is verified: remove the marker so the
     app can open it again once offline mode is switched off. Under the swap
     lock (never alongside a swap or rollback), and only if the file in place
@@ -697,7 +748,7 @@ def finish(*, target: Path, expected_sha: str, proc_root: str = "/proc",
             raise SwapRefused(problems[0])
         if not target.exists():
             raise SwapRefused(f"{target} is missing; roll back instead")
-        _require_no_holders(target, proc_root)
+        _require_no_holders(target, proc_root, allow_opaque)
         actual = stable_sha256(target)
         if actual != expected_sha:
             raise SwapRefused(f"{target} has sha256 {actual}, not the approved {expected_sha}")
@@ -732,6 +783,11 @@ def main(argv: list[str] | None = None) -> int:
     f = sub.add_parser("finish", help="end the swap after verifying the result")
     f.add_argument("--target", type=Path, required=True)
     f.add_argument("--sha", required=True, help="sha256 of the file that should be in place")
+    for cmd in (s, f):
+        cmd.add_argument(
+            "--allow-opaque-process", type=parse_opaque, metavar="PID:STARTTIME",
+            help="the one owner-approved process whose open files cannot be read "
+                 "(Render's /portdetectorv2); rechecked on every scan, see docs/disk-recovery.md")
     args = parser.parse_args(argv)
     from app.core.maintenance import operator_barrier
 
@@ -751,22 +807,29 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(report, indent=2))
             return 0 if report["ok"] else 3
         if args.command == "finish":
-            print(json.dumps(finish(target=args.target, expected_sha=args.sha), indent=2))
+            print(json.dumps(finish(target=args.target, expected_sha=args.sha,
+                                    allow_opaque=args.allow_opaque_process), indent=2))
             return 0
         report = None if args.rollback else json.loads(args.report.read_text())
         result = swap(source=args.source, expected_sha=args.sha, target=args.target,
-                      report=report, rollback=args.rollback)
+                      report=report, rollback=args.rollback,
+                      allow_opaque=args.allow_opaque_process)
     except SwapRefused as exc:
         print(f"refused: {exc}")
         return 2
     except SwapFailed as exc:
         print(f"FAILED: {exc}")
         print("The marker keeps the site offline. Do not remove the offline file. Roll back:")
+        opaque = getattr(args, "allow_opaque_process", None)
+        extra = f" --allow-opaque-process {opaque[0]}:{opaque[1]}" if opaque else ""
         print("  python scripts/db_swap.py swap --rollback --source <backup> "
-              f"--sha <backup sha256> --target {args.target}")
+              f"--sha <backup sha256> --target {args.target}{extra}")
         return 3
     print(json.dumps(result, indent=2))
-    print(f"Verify, then: python scripts/db_swap.py finish --target {args.target} --sha {args.sha}")
+    opaque = getattr(args, "allow_opaque_process", None)
+    extra = f" --allow-opaque-process {opaque[0]}:{opaque[1]}" if opaque else ""
+    print(f"Verify, then: python scripts/db_swap.py finish --target {args.target} "
+          f"--sha {args.sha}{extra}")
     return 0
 
 
