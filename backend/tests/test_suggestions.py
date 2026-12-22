@@ -518,5 +518,5 @@ def test_admin_filters_bug_reports(client, make_user, login, db_session):
     login("fb-admin@example.com")
     bugs = client.get("/admin/suggestions?kind=bug").text
     assert "Map is blank" in bugs and "Dark mode" not in bugs
-    assert "<td>Bug</td>" in bugs
+    assert '<td data-label="Type">Bug</td>' in bugs
     assert ">Fixed</option>" in bugs
