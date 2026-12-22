@@ -896,3 +896,110 @@ def test_finish_refuses_while_a_raw_opener_holds_the_database(world):
         os.unlink(Path(world["proc"]) / str(proc.pid))
     assert _marker(world).exists()
     _finish(world)
+
+
+# --- processes whose open files cannot be read (Render's /portdetectorv2) --------
+
+
+def _device(path: Path) -> str:
+    st = os.stat(path)
+    return f"{os.major(st.st_dev)}:{os.minor(st.st_dev)}"
+
+
+def _mountinfo(*devices: str) -> str:
+    return "".join(f"{20 + n} 1 {dev} / /m{n} rw - ext4 /dev/x{n} rw\n"
+                   for n, dev in enumerate(devices))
+
+
+@pytest.fixture
+def guarded(world, monkeypatch):
+    """pid 11 exists but reading its open files is refused, as on Render."""
+    proc = Path(world["proc"])
+    (proc / "self").mkdir()
+    (proc / "self" / "mountinfo").write_text(_mountinfo("0:1", _device(world["live"].parent)))
+    (proc / "11" / "fd").mkdir(parents=True)
+    os.symlink("/dev/null", proc / "11" / "fd" / "0")
+    (proc / "11" / "cmdline").write_bytes(b"/portdetectorv2\0")
+    (proc / "11" / "mountinfo").write_text(_mountinfo("0:2", "0:3"))
+    real_readlink, real_listdir = os.readlink, os.listdir
+    world["deny"] = {"readlink": PermissionError(13, "Permission denied")}
+
+    def readlink(path, *a, **k):
+        if f"{os.sep}11{os.sep}fd" in str(path) and "readlink" in world["deny"]:
+            raise world["deny"]["readlink"]
+        return real_readlink(path, *a, **k)
+
+    def listdir(path="."):
+        if str(path).endswith(f"{os.sep}11{os.sep}fd") and "listdir" in world["deny"]:
+            raise world["deny"]["listdir"]
+        return real_listdir(path)
+
+    monkeypatch.setattr(db_swap.os, "readlink", readlink)
+    monkeypatch.setattr(db_swap.os, "listdir", listdir)
+    return world
+
+
+def _scan(w):
+    return db_swap.open_handles(w["live"], w["proc"])
+
+
+def test_skips_an_unreadable_process_outside_the_database_mounts(guarded, capsys):
+    assert _scan(guarded) == []
+    err = capsys.readouterr().err
+    assert "skipped pid 11 (/portdetectorv2)" in err
+    assert _device(guarded["live"].parent) in err
+
+
+def test_skips_it_when_even_its_fd_list_is_unreadable(guarded):
+    guarded["deny"]["listdir"] = PermissionError(13, "Permission denied")
+    assert _scan(guarded) == []
+
+
+def test_swap_and_finish_run_with_such_a_process_present(guarded):
+    _swap(guarded)
+    _finish(guarded)
+    assert _count(guarded["live"]) == 8
+
+
+def test_refuses_when_the_unreadable_process_can_see_the_database_filesystem(guarded):
+    (Path(guarded["proc"]) / "11" / "mountinfo").write_text(
+        _mountinfo("0:2", _device(guarded["live"].parent)))
+    with pytest.raises(db_swap.SwapRefused, match="cannot read fd 0 of process 11"):
+        _scan(guarded)
+    with pytest.raises(db_swap.SwapRefused, match="process 11"):
+        _swap(guarded)
+    assert _count(guarded["live"]) == 10
+
+
+@pytest.mark.parametrize("mounts", [None, "", "garbage\n"])
+def test_refuses_when_its_mount_table_is_missing_empty_or_odd(guarded, mounts):
+    path = Path(guarded["proc"]) / "11" / "mountinfo"
+    if mounts is None:
+        path.unlink()
+    else:
+        path.write_text(mounts)
+    with pytest.raises(db_swap.SwapRefused, match="process 11"):
+        _scan(guarded)
+
+
+def test_only_permission_denied_is_excused(guarded):
+    guarded["deny"]["readlink"] = OSError(5, "Input/output error")
+    with pytest.raises(db_swap.SwapRefused, match="cannot read fd 0 of process 11"):
+        _scan(guarded)
+
+
+@pytest.mark.parametrize("own", [None, "0:1"])
+def test_refuses_when_the_database_filesystem_is_not_in_our_own_mounts(guarded, own):
+    path = Path(guarded["proc"]) / "self" / "mountinfo"
+    if own is None:
+        path.unlink()
+    else:
+        path.write_text(_mountinfo(own))
+    with pytest.raises(db_swap.SwapRefused, match="mount table|cannot confirm"):
+        _scan(guarded)
+
+
+def test_a_readable_holder_is_still_reported_alongside_a_skipped_process(guarded):
+    (Path(guarded["proc"]) / "77" / "fd").mkdir(parents=True)
+    os.symlink(str(guarded["live"]), Path(guarded["proc"]) / "77" / "fd" / "3")
+    assert _scan(guarded) == [f"pid 77 has {guarded['live']} open"]

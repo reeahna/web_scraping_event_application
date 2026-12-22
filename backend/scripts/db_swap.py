@@ -189,11 +189,81 @@ def stable_sha256(path: Path) -> str:
     return sha256(path)
 
 
+def _mount_devices(mountinfo: Path) -> set[str]:
+    """The ``major:minor`` of every filesystem mounted in a mount namespace,
+    from its ``/proc/<pid>/mountinfo``. Raises OSError when unreadable and
+    ValueError when empty or malformed."""
+    devices = set()
+    for line in mountinfo.read_text().splitlines():
+        fields = line.split()
+        if len(fields) < 5 or ":" not in fields[2]:
+            raise ValueError(f"unexpected line in {mountinfo}: {line[:80]!r}")
+        devices.add(fields[2])
+    if not devices:
+        raise ValueError(f"{mountinfo} lists no mounts")
+    return devices
+
+
+def _database_device(target: Path, proc_root: str) -> str:
+    """The ``major:minor`` of the filesystem holding the database, confirmed
+    against this process's own mount table (so a match elsewhere means
+    something). The directory is used, so this works with the file missing."""
+    st = os.stat(target.parent)
+    device = f"{os.major(st.st_dev)}:{os.minor(st.st_dev)}"
+    try:
+        own = _mount_devices(Path(proc_root) / "self" / "mountinfo")
+    except (OSError, ValueError) as exc:
+        raise SwapRefused(f"cannot read this process's mount table: {exc}") from exc
+    if device not in own:
+        raise SwapRefused(
+            f"cannot confirm the database's filesystem: {device} is not in this "
+            "process's mount table")
+    return device
+
+
+def _cannot_reach_database(pid: str, proc_root: str, target: Path, cache: dict) -> bool:
+    """For a process whose open files we may not read: True only when its mount
+    namespace has no mount of the database's filesystem, so it cannot have
+    opened the database by any path (Render's own /portdetectorv2 is such a
+    process: it runs in the container's pid namespace but not its mounts).
+    Anything unreadable or unexpected answers False, which refuses."""
+    if "device" not in cache:
+        cache["device"] = _database_device(target, proc_root)
+    try:
+        devices = _mount_devices(Path(proc_root) / pid / "mountinfo")
+    except (OSError, ValueError):
+        return False
+    return cache["device"] not in devices
+
+
+def _process_name(pid: str, proc_root: str) -> str:
+    try:
+        raw = (Path(proc_root) / pid / "cmdline").read_bytes()
+    except OSError:
+        return "?"
+    return raw.replace(b"\0", b" ").decode(errors="replace").strip()[:60] or "?"
+
+
 def open_handles(target: Path, proc_root: str = "/proc") -> list[str]:
     """Every other process with the database or one of its side files open.
     Fails closed when the process list or a process's open files cannot be
-    read (a process that exits mid-scan is skipped)."""
+    read (a process that exits mid-scan is skipped). The one exception: a
+    process whose open files are unreadable (permission denied) but whose
+    mount namespace has no mount of the database's filesystem cannot have the
+    database open, so it is skipped and named on stderr."""
     watched = {str(target)} | {str(target) + suffix for suffix in SIDE_FILES}
+    cache: dict = {}
+
+    def unreadable(pid: str, what: str, exc: OSError) -> bool:
+        """True to skip the process; raises to refuse."""
+        if isinstance(exc, PermissionError) and _cannot_reach_database(
+                pid, proc_root, target, cache):
+            print(f"skipped pid {pid} ({_process_name(pid, proc_root)}): its open files are "
+                  f"unreadable, but its mounts do not include the database's filesystem "
+                  f"({cache['device']})", file=sys.stderr)
+            return True
+        raise SwapRefused(f"cannot read {what} of process {pid}: {exc}") from exc
+
     try:
         pids = [entry for entry in os.listdir(proc_root) if entry.isdigit()]
     except OSError as exc:
@@ -210,14 +280,16 @@ def open_handles(target: Path, proc_root: str = "/proc") -> list[str]:
         except (FileNotFoundError, ProcessLookupError):
             continue
         except OSError as exc:
-            raise SwapRefused(f"cannot read open files of process {pid}: {exc}") from exc
+            if unreadable(pid, "open files", exc):
+                continue
         for fd in fds:
             try:
                 link = os.readlink(os.path.join(fd_dir, fd))
             except (FileNotFoundError, ProcessLookupError):
                 continue
             except OSError as exc:
-                raise SwapRefused(f"cannot read fd {fd} of process {pid}: {exc}") from exc
+                if unreadable(pid, f"fd {fd}", exc):
+                    break
             if link.removesuffix(" (deleted)") in watched:
                 holders.append(f"pid {pid} has {link} open")
     return holders

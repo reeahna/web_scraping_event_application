@@ -236,7 +236,8 @@ stops connections);
 no other swap is running (`/tmp/bulletin-db-swap.lock`); the copy has no non-empty WAL or journal beside it (their data
 would not be covered by its sha256), matches the approved sha256 before and
 after `integrity_check`, and is the copy the compare report approved; no process has `app.db` or its `-wal`, `-shm` or `-journal` open (a
-scan of every process's open files, failing closed if any cannot be read);
+scan of every process's open files, failing closed if any cannot be read,
+with one narrow exception described below);
 and it can take an exclusive SQLite lock on the live database. That lock
 cannot be taken while any other connection is open, and while it is held no
 connection can open the database, so the check holds until the old file is
@@ -265,6 +266,28 @@ place exactly the approved one: the given sha256, before and after
 
 If `swap` prints `FAILED`, the marker is in place and the partial copy has
 been removed: do not remove the offline file; roll back (below).
+
+#### The process Render's shell cannot read
+
+The read-only checks of Dec 22 found that the Render Shell (root) can read
+every process's open files except one: pid 11, `/portdetectorv2`, Render's own
+port watcher (uid 1000, parent pid 0, so it was started from outside the
+container). Reading its `/proc/11/fd` entries is refused with permission
+denied, and its mount table has no `/data` mount.
+
+A process can only open a file through a mount of that file's filesystem. So
+the scan skips a process whose open files are unreadable only when all of
+these hold, and names it on stderr:
+
+- the error is permission denied (any other error still refuses);
+- its `/proc/<pid>/mountinfo` can be read, is well formed and lists mounts;
+- the database's filesystem (`major:minor` of the directory holding it) is
+  not among them;
+- that same `major:minor` is in the swap process's own mount table, so the
+  comparison is meaningful.
+
+Anything else refuses, as before. A process that sees the database's
+filesystem but hides its open files still blocks the swap.
 
 ### 7. Verify, then resume imports (owner approval)
 
@@ -325,7 +348,8 @@ the real app running:
 Still not covered: Render's disk and CPU speed (digest of about 950 MiB plus
 copying and two sha256 reads of about 400 MiB: estimated a few minutes of
 offline time), whether the Render Shell can read every process's open files
-(the read-only part 4 check), and uploading the off-server copy back over SSH.
+(checked Dec 22: all but Render's port watcher, which is handled as described
+in step 6), and uploading the off-server copy back over SSH.
 
 ### Rehearsal (Dec 19, 2026, synthetic data on a full disk; tools since revised)
 
