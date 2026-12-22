@@ -1,12 +1,15 @@
 """scripts/db_swap.py: compare a cleaned copy with its original, and put it
 in place of the live SQLite database only when nothing can be lost."""
 
+import argparse
+import contextlib
 import hashlib
 import importlib.util
 import json
 import os
 import shutil
 import sqlite3
+import subprocess
 import sys
 from pathlib import Path
 
@@ -502,9 +505,10 @@ def test_marker_that_cannot_be_made_durable_stops_the_swap(world, monkeypatch, s
 
 def test_a_connection_opened_during_the_swap_is_caught(world, monkeypatch):
     """A connection that slipped past the app's offline check opens the file
-    after the first open-files check. It cannot read while the swap holds
-    the lock; the recheck after the old files go finds it, and the swap
-    stops with the marker in place instead of copying the new file in."""
+    after the first open-files check. Its open breaks the swap's kernel lease
+    (and waits until the swap lets go), the check after the old files go
+    finds that, and the swap stops with the marker in place instead of
+    copying the new file in."""
     import subprocess
     import time
 
@@ -517,25 +521,73 @@ def test_a_connection_opened_during_the_swap_is_caught(world, monkeypatch):
         target = world["live"]
         proc = subprocess.Popen([sys.executable, "-c", (
             "import sqlite3, sys, time; c = sqlite3.connect(sys.argv[1], timeout=30); "
+            "c.execute('SELECT 1 FROM events').fetchall(); "
             "print('open', flush=True); time.sleep(30)"), str(target)],
             stdout=subprocess.PIPE, text=True)
-        assert proc.stdout.readline().strip() == "open"
         started["proc"] = proc
+        deadline = time.monotonic() + 10
+        while not db_swap.leases_broken(held["fds"]) and time.monotonic() < deadline:
+            time.sleep(0.05)  # until its open reaches the kernel
         os.symlink(f"/proc/{proc.pid}", Path(world["proc"]) / str(proc.pid))
 
+    held = {}
+    real_leases = db_swap.exclusive_leases
+
+    @contextlib.contextmanager
+    def recording_leases(paths):
+        with real_leases(paths) as fds:
+            held["fds"] = fds
+            yield fds
+
+    monkeypatch.setattr(db_swap, "exclusive_leases", recording_leases)
     monkeypatch.setattr(db_swap, "_write_marker", marker_then_late_connection)
     try:
-        with pytest.raises(db_swap.SwapFailed, match="opened the database during the swap"):
+        with pytest.raises(db_swap.SwapRefused, match="just before removing .*lease broken"):
             _swap(world, report=report)
     finally:
         started["proc"].kill()
         started["proc"].wait()
         os.unlink(Path(world["proc"]) / str(started["proc"].pid))
         time.sleep(0.1)
-    assert _marker(world).exists()
-    assert not world["live"].exists()
-    _rollback(world)
+    assert not _marker(world).exists()  # refused before removing anything
     assert db_swap.digest(world["live"]) == report["before_digest"]
+
+
+def test_an_open_of_the_old_file_after_its_removal_is_caught(world, monkeypatch):
+    """Through another name for the same inode, after the old files are gone:
+    the open breaks the lease, the swap fails before copying anything in."""
+    import time
+
+    alias = _alias(world, monkeypatch)
+    real_scan = db_swap.open_handles
+    held, started = {}, {}
+    real_leases = db_swap.exclusive_leases
+
+    @contextlib.contextmanager
+    def recording_leases(paths):
+        with real_leases(paths) as fds:
+            held["fds"] = fds
+            yield fds
+
+    def scan(target, proc_root="/proc", allow_opaque=None, known_ids=frozenset()):
+        if not target.exists() and "proc" not in started:
+            started["proc"] = subprocess.Popen(
+                [sys.executable, "-c", "import os, sys, time; os.open(sys.argv[1], os.O_RDONLY); "
+                 "time.sleep(30)", str(alias)])
+            deadline = time.monotonic() + 10
+            while not db_swap.leases_broken(held["fds"]) and time.monotonic() < deadline:
+                time.sleep(0.05)
+        return real_scan(target, proc_root, allow_opaque, known_ids)
+
+    monkeypatch.setattr(db_swap, "exclusive_leases", recording_leases)
+    monkeypatch.setattr(db_swap, "open_handles", scan)
+    try:
+        with pytest.raises(db_swap.SwapFailed, match="lease broken on .*app.db"):
+            _swap(world)
+    finally:
+        started["proc"].kill()
+        started["proc"].wait()
+    assert _marker(world).exists() and not world["live"].exists()
 
 
 def test_cli(world, monkeypatch, capsys):
@@ -544,13 +596,24 @@ def test_cli(world, monkeypatch, capsys):
             "--plan", str(world["plan"]), "--confirm", world["confirm"], "--out", str(out)]
     assert db_swap.main(base) == 0
     assert db_swap.main(base) == 2  # never overwrites a report
-    monkeypatch.setattr(db_swap, "open_handles", lambda target, proc_root="/proc": [])
+    seen = []
+
+    def no_holders(target, proc_root="/proc", allow_opaque=None, known_ids=frozenset()):
+        seen.append(allow_opaque)
+        return []
+
+    monkeypatch.setattr(db_swap, "open_handles", no_holders)
     monkeypatch.setattr(db_swap, "SWAP_LOCK_FILE", world["lock"])
     args = ["swap", "--source", str(world["compact"]), "--sha", _sha(world["compact"]),
             "--target", str(world["live"]), "--report", str(out)]
     assert db_swap.main(args) == 0
     assert db_swap.main(["finish", "--target", str(world["live"]),
-                         "--sha", _sha(world["compact"])]) == 0
+                         "--sha", _sha(world["compact"]),
+                         "--allow-opaque-process", "11:4242"]) == 0
+    assert seen[0] is None and seen[-1] == ("11", "4242")
+    with pytest.raises(SystemExit):
+        db_swap.main(["finish", "--target", str(world["live"]), "--sha", "x",
+                      "--allow-opaque-process", "11"])
     assert db_swap.main(["digest", "--db", str(world["live"])]) == 0
     with monkeypatch.context() as m:
         m.setattr(shutil, "copyfile", _boom)
@@ -645,12 +708,12 @@ def test_no_app_process_can_open_or_create_the_file_during_the_swap(world, monke
     real_install = db_swap._install
     seen = {}
 
-    def install_after_an_attempt(source, sha, target, proc_root):
+    def install_after_an_attempt(source, sha, target, proc_root, *rest):
         assert not target.exists()
         attempt = _app_process(world, _CONNECT)
         seen["out"] = attempt.communicate(timeout=60)[0]
         seen["created"] = target.exists()
-        real_install(source, sha, target, proc_root)
+        real_install(source, sha, target, proc_root, *rest)
 
     monkeypatch.setattr(db_swap, "_install", install_after_an_attempt)
     _swap(world, report=report)
@@ -686,10 +749,10 @@ def test_a_migration_cannot_open_or_create_the_file_during_the_swap(world, monke
     real_install = db_swap._install
     seen = {}
 
-    def install_after_a_migration(source, sha, target, proc_root):
+    def install_after_a_migration(source, sha, target, proc_root, *rest):
         seen["run"] = _alembic(world)
         seen["created"] = target.exists()
-        real_install(source, sha, target, proc_root)
+        real_install(source, sha, target, proc_root, *rest)
 
     monkeypatch.setattr(db_swap, "_install", install_after_a_migration)
     _swap(world, report=report)
@@ -896,3 +959,770 @@ def test_finish_refuses_while_a_raw_opener_holds_the_database(world):
         os.unlink(Path(world["proc"]) / str(proc.pid))
     assert _marker(world).exists()
     _finish(world)
+
+
+
+# --- a process whose open files cannot be read (Render's /portdetectorv2) --------
+
+STARTED = "4242"
+
+
+def _device(path: Path) -> str:
+    st = os.stat(path)
+    return f"{os.major(st.st_dev)}:{os.minor(st.st_dev)}"
+
+
+def _mountinfo(*devices: str) -> str:
+    return "".join(f"{20 + n} 1 {dev} / /m{n} rw,relatime shared:{n} - ext4 /dev/x{n} rw\n"
+                   for n, dev in enumerate(devices))
+
+
+def _stat_line(started: str) -> str:
+    rest = ["S", "0"] + ["0"] * 17 + [started, "0", "0"]
+    return "11 (portdetector v2) " + " ".join(rest) + "\n"
+
+
+@pytest.fixture
+def opaque(world, monkeypatch):
+    """pid 11 exists but reading its open files is refused, as on Render."""
+    proc = Path(world["proc"])
+    (proc / "self").mkdir()
+    (proc / "self" / "mountinfo").write_text(_mountinfo("0:1", _device(world["live"].parent)))
+    (proc / "11" / "fd").mkdir(parents=True)
+    os.symlink("/dev/null", proc / "11" / "fd" / "0")
+    (proc / "11" / "cmdline").write_bytes(b"/portdetectorv2\0")
+    (proc / "11" / "stat").write_text(_stat_line(STARTED))
+    (proc / "11" / "mountinfo").write_text(_mountinfo("0:2", "0:3"))
+    real_readlink, real_listdir = os.readlink, os.listdir
+    world["deny"] = {"readlink": PermissionError(13, "Permission denied")}
+
+    def readlink(path, *a, **k):
+        if f"{os.sep}11{os.sep}fd" in str(path) and "readlink" in world["deny"]:
+            raise world["deny"]["readlink"]
+        return real_readlink(path, *a, **k)
+
+    def listdir(path="."):
+        if str(path).endswith(f"{os.sep}11{os.sep}fd") and "listdir" in world["deny"]:
+            raise world["deny"]["listdir"]
+        return real_listdir(path)
+
+    monkeypatch.setattr(db_swap.os, "readlink", readlink)
+    monkeypatch.setattr(db_swap.os, "listdir", listdir)
+    return world
+
+
+def _scan(w, allow=("11", STARTED)):
+    return db_swap.open_handles(w["live"], w["proc"], allow)
+
+
+def test_an_unreadable_process_refuses_by_default(opaque):
+    with pytest.raises(db_swap.SwapRefused, match="cannot read fd 0 of process 11"):
+        _scan(opaque, allow=None)
+    with pytest.raises(db_swap.SwapRefused, match="process 11"):
+        _swap(opaque)
+    assert _count(opaque["live"]) == 10
+
+
+def test_the_approved_process_is_allowed_and_named(opaque, capsys):
+    assert _scan(opaque) == []
+    err = capsys.readouterr().err
+    assert "allowed process 11 (/portdetectorv2, started 4242)" in err
+    assert _device(opaque["live"].parent) in err
+
+
+def test_allowed_when_even_its_fd_list_is_unreadable(opaque):
+    opaque["deny"]["listdir"] = PermissionError(13, "Permission denied")
+    assert _scan(opaque) == []
+
+
+def test_swap_and_finish_run_with_the_approved_process(opaque):
+    _swap(opaque, allow_opaque=("11", STARTED))
+    db_swap.finish(target=opaque["live"], expected_sha=_sha(opaque["compact"]),
+                   proc_root=opaque["proc"], lock_path=opaque["lock"],
+                   allow_opaque=("11", STARTED))
+    assert _count(opaque["live"]) == 8
+
+
+def test_finish_refuses_without_the_approval(opaque):
+    _swap(opaque, allow_opaque=("11", STARTED))
+    with pytest.raises(db_swap.SwapRefused, match="process 11"):
+        _finish(opaque)
+
+
+def test_another_pid_or_a_restarted_process_refuses(opaque):
+    with pytest.raises(db_swap.SwapRefused, match="cannot read fd 0 of process 11"):
+        _scan(opaque, allow=("12", STARTED))
+    with pytest.raises(db_swap.SwapRefused, match="started at 4242, not the approved 99"):
+        _scan(opaque, allow=("11", "99"))
+    (Path(opaque["proc"]) / "11" / "stat").unlink()
+    with pytest.raises(db_swap.SwapRefused, match="start time"):
+        _scan(opaque)
+
+
+def test_refuses_when_the_approved_process_can_see_the_database_filesystem(opaque):
+    (Path(opaque["proc"]) / "11" / "mountinfo").write_text(
+        _mountinfo("0:2", _device(opaque["live"].parent)))
+    with pytest.raises(db_swap.SwapRefused, match="can see the database's filesystem"):
+        _scan(opaque)
+    with pytest.raises(db_swap.SwapRefused, match="can see"):
+        _swap(opaque, allow_opaque=("11", STARTED))
+    assert _count(opaque["live"]) == 10
+
+
+@pytest.mark.parametrize("mounts", [
+    None,
+    "",
+    "garbage\n",
+    "20 1 0:2 / /m rw - ext4\n",                      # missing source and options
+    "20 1 0:x / /m rw - ext4 /dev/x rw\n",            # device not numeric
+    "a 1 0:2 / /m rw - ext4 /dev/x rw\n",             # mount id not numeric
+    "20 1 0:2 / m rw - ext4 /dev/x rw\n",             # mount point not absolute
+    "20 1 0:2 / /m rw ext4 /dev/x rw\n",              # no separator
+    "20 1 0:2 / /m rw - ext4 /dev/x \n",              # empty super options
+    "20 1 0:2 / /m rw - ext4 /dev/x rw\n20 1 :2 / /n rw - ext4 /dev/y rw\n",
+])
+def test_refuses_when_its_mount_table_is_missing_empty_or_malformed(opaque, mounts):
+    path = Path(opaque["proc"]) / "11" / "mountinfo"
+    if mounts is None:
+        path.unlink()
+    else:
+        path.write_text(mounts)
+    with pytest.raises(db_swap.SwapRefused, match="mounts of process 11"):
+        _scan(opaque)
+
+
+def test_only_permission_denied_is_excused(opaque):
+    opaque["deny"]["readlink"] = OSError(5, "Input/output error")
+    with pytest.raises(db_swap.SwapRefused, match="cannot read fd 0 of process 11"):
+        _scan(opaque)
+
+
+@pytest.mark.parametrize("own", [None, "0:1"])
+def test_refuses_when_the_database_filesystem_is_not_in_our_own_mounts(opaque, own):
+    path = Path(opaque["proc"]) / "self" / "mountinfo"
+    if own is None:
+        path.unlink()
+    else:
+        path.write_text(_mountinfo(own))
+    with pytest.raises(db_swap.SwapRefused, match="mounts of process 11|cannot confirm"):
+        _scan(opaque)
+
+
+def test_a_second_unreadable_process_still_refuses(opaque, monkeypatch):
+    proc = Path(opaque["proc"])
+    (proc / "12" / "fd").mkdir(parents=True)
+    os.symlink("/dev/null", proc / "12" / "fd" / "0")
+    real = db_swap.os.readlink
+
+    def readlink(path, *a, **k):
+        if f"{os.sep}12{os.sep}fd" in str(path):
+            raise PermissionError(13, "Permission denied")
+        return real(path, *a, **k)
+
+    monkeypatch.setattr(db_swap.os, "readlink", readlink)
+    with pytest.raises(db_swap.SwapRefused, match="cannot read fd 0 of process 12"):
+        _scan(opaque)
+
+
+def test_a_readable_holder_is_still_reported_next_to_the_approved_process(opaque):
+    (Path(opaque["proc"]) / "77" / "fd").mkdir(parents=True)
+    os.symlink(str(opaque["live"]), Path(opaque["proc"]) / "77" / "fd" / "3")
+    assert _scan(opaque) == [f"pid 77 has {opaque['live']} open"]
+
+
+def test_a_readable_descriptor_after_a_denied_one_is_still_checked(opaque, monkeypatch):
+    proc = Path(opaque["proc"])
+    os.symlink(str(opaque["live"]), proc / "11" / "fd" / "5")
+    real = db_swap.os.readlink
+
+    def readlink(path, *a, **k):
+        if str(path).endswith(f"{os.sep}11{os.sep}fd{os.sep}0"):
+            raise PermissionError(13, "Permission denied")
+        return real(path, *a, **k)
+
+    real_listdir = db_swap.os.listdir
+
+    def listdir(path="."):  # the denied descriptor first
+        found = real_listdir(path)
+        return sorted(found, key=int) if str(path).endswith(f"{os.sep}11{os.sep}fd") else found
+
+    opaque["deny"].clear()
+    monkeypatch.setattr(db_swap.os, "readlink", readlink)
+    monkeypatch.setattr(db_swap.os, "listdir", listdir)
+    assert _scan(opaque) == [f"pid 11 has {opaque['live']} open"]
+    with pytest.raises(db_swap.SwapRefused, match="pid 11 has"):
+        _swap(opaque, allow_opaque=("11", STARTED))
+    assert _count(opaque["live"]) == 10
+
+
+def test_scans_after_the_old_files_are_removed_still_know_them(world, monkeypatch):
+    before = db_swap.file_ids(world["live"])
+    assert before
+    seen = []
+    real = db_swap.open_handles
+
+    def recording(target, proc_root="/proc", allow_opaque=None, known_ids=frozenset()):
+        seen.append(known_ids)
+        return real(target, proc_root, allow_opaque, known_ids)
+
+    monkeypatch.setattr(db_swap, "open_handles", recording)
+    _swap(world)
+    assert len(seen) == 4  # before the lock, before the marker, after unlink, after install
+    assert seen[0] == frozenset()
+    assert before <= seen[1]  # plus any side file the lock's connection made
+    assert seen[2] == seen[3] == seen[1]
+
+
+def test_parse_opaque():
+    assert db_swap.parse_opaque("11:4242") == ("11", "4242")
+    for bad in ("11", "11:", ":4242", "x:1", "11:4242:1", "-1:2"):
+        with pytest.raises(argparse.ArgumentTypeError):
+            db_swap.parse_opaque(bad)
+
+
+def test_the_real_mount_table_parses(tmp_path):
+    assert db_swap._mount_devices(Path("/proc/self/mountinfo"))
+    nsfs = tmp_path / "mountinfo"  # as on a Docker host (CI runners)
+    nsfs.write_text("252 35 0:5 net:[4026532218] /run/docker/netns/a52f rw shared:188 "
+                    "- nsfs nsfs rw\n")
+    assert db_swap._mount_devices(nsfs) == {"0:5"}
+
+
+# --- a real descriptor kept from another mount namespace --------------------------
+
+
+def _can_unshare() -> bool:
+    if os.geteuid() != 0 or not hasattr(os, "unshare") or not shutil.which("mount"):
+        return False
+    probe = subprocess.run(["unshare", "-m", "true"], capture_output=True)
+    return probe.returncode == 0
+
+
+@pytest.mark.skipif(not _can_unshare(), reason="needs root and mount namespaces")
+def test_a_descriptor_kept_after_its_mount_is_gone_is_still_found(tmp_path):
+    """A process in its own mount namespace opens the database through another
+    mount of its filesystem, then detaches both mounts there. Its descriptor's
+    path does not read as the database and the filesystem is not in its mount
+    table; the scan still finds it by device and inode."""
+    mnt = tmp_path / "mnt"
+    mnt.mkdir()
+    subprocess.run(["mount", "-t", "tmpfs", "tmpfs", str(mnt)], check=True)
+    child = None
+    try:
+        db = mnt / "app.db"
+        _sql(db, "CREATE TABLE t (x)")
+        alt = tmp_path / "elsewhere"
+        alt.mkdir()
+        script = (
+            "import os, subprocess, sys, time\n"
+            "os.unshare(os.CLONE_NEWNS)\n"
+            "subprocess.run(['mount', '--make-rprivate', '/'], check=True)\n"
+            f"subprocess.run(['mount', '--bind', {str(mnt)!r}, {str(alt)!r}], check=True)\n"
+            f"fd = os.open({str(alt / 'app.db')!r}, os.O_RDONLY)\n"
+            f"subprocess.run(['umount', '-l', {str(alt)!r}], check=True)\n"
+            f"subprocess.run(['umount', '-l', {str(mnt)!r}], check=True)\n"
+            "print('ready', flush=True)\n"
+            "time.sleep(60)\n"
+        )
+        child = subprocess.Popen([sys.executable, "-c", script], stdout=subprocess.PIPE, text=True)
+        assert child.stdout.readline().strip() == "ready"
+        proc = tmp_path / "proc"
+        proc.mkdir()
+        os.symlink(f"/proc/{child.pid}", proc / str(child.pid))
+        os.symlink("/proc/self", proc / "self")
+        links = [os.readlink(f"/proc/{child.pid}/fd/{fd}")
+                 for fd in os.listdir(f"/proc/{child.pid}/fd")]
+        assert str(db) not in links  # the path alone would miss it
+        assert _device(mnt) not in db_swap._mount_devices(
+            Path(f"/proc/{child.pid}/mountinfo"))
+        holders = db_swap.open_handles(db, str(proc))
+        assert len(holders) == 1
+        assert holders[0].startswith(f"pid {child.pid} has ")
+        assert "same file as the database" in holders[0]
+        # After the swap removes the file, only the recorded inode finds it.
+        known = db_swap.file_ids(db)
+        db.unlink()
+        assert db_swap.open_handles(db, str(proc)) == []
+        late = db_swap.open_handles(db, str(proc), known_ids=known)
+        assert len(late) == 1 and late[0].startswith(f"pid {child.pid} has ")
+    finally:
+        if child is not None:
+            child.kill()
+            child.wait()
+        subprocess.run(["umount", "-l", str(mnt)], check=False)
+
+
+# --- the old files' inodes survive an interrupted swap -------------------------------
+
+
+def _ids_path(w) -> Path:
+    return Path(w["lock"] + ".ids.json")
+
+
+def _alias(w, monkeypatch=None) -> Path:
+    """A second name for the live database outside its folder, so the inode
+    outlives the swap's unlink (as a descriptor kept through another mount
+    would). The swap refuses a file with a second name (see the link count
+    tests); with monkeypatch the link count check is switched off so the
+    open-files scan behind it can be tested on its own."""
+    alias_dir = w["tmp"] / "data-alias"
+    alias_dir.mkdir(exist_ok=True)
+    alias = alias_dir / "other-name.db"
+    os.link(w["live"], alias)
+    if monkeypatch is not None:
+        monkeypatch.setattr(db_swap, "_other_names", lambda fds, expected: [])
+    return alias
+
+
+def _hold(w, path: Path, pid: str = "88") -> None:
+    (Path(w["proc"]) / pid / "fd").mkdir(parents=True, exist_ok=True)
+    os.symlink(str(path), Path(w["proc"]) / pid / "fd" / "3")
+
+
+def _interrupted_swap(w, monkeypatch, when: str = "install", **overrides) -> None:
+    """Kill the swap after the old files are removed: before the new copy
+    ("install", the release already proven) or right after the removal,
+    still holding the leases ("unlink", nothing proven)."""
+    def crash(*args, **kwargs):
+        raise SwapCrash("killed after the old files were removed")
+
+    real_scan = db_swap.open_handles
+
+    def scan(target, *args, **kwargs):
+        if not target.exists():
+            crash()
+        return real_scan(target, *args, **kwargs)
+
+    with monkeypatch.context() as m:
+        if when == "install":
+            m.setattr(db_swap, "_install", crash)
+        else:
+            m.setattr(db_swap, "open_handles", scan)
+        with pytest.raises(SwapCrash):
+            _swap(w, **overrides)
+    assert _marker(w).exists() and not w["live"].exists()
+
+
+class SwapCrash(BaseException):
+    pass
+
+
+def test_the_swap_records_the_old_files_before_removing_them(world, monkeypatch):
+    before = db_swap.file_ids(world["live"])
+    _interrupted_swap(world, monkeypatch)
+    record = json.loads(_ids_path(world).read_text())
+    assert record["target"] == str(world["live"])
+    assert before <= db_swap._decode_ids(record["ids"])
+    state = json.loads(_marker(world).read_text())
+    assert db_swap._decode_ids(state["old_ids"]) == db_swap._decode_ids(record["ids"])
+
+
+def test_rollback_after_an_interruption_finds_a_retained_alias(world, monkeypatch):
+    alias = _alias(world, monkeypatch)
+    _interrupted_swap(world, monkeypatch)
+    _hold(world, alias)
+    with pytest.raises(db_swap.SwapRefused, match="pid 88 has .*same file as the database"):
+        _rollback(world)
+    (Path(world["proc"]) / "88" / "fd" / "3").unlink()
+    _rollback(world)
+    _finish(world, sha=_sha(world["backup"]))
+    assert _count(world["live"]) == 10
+    assert not _ids_path(world).exists()
+
+
+@pytest.mark.parametrize("lost", ["marker", "tmp"])
+def test_either_record_alone_is_enough(world, monkeypatch, lost):
+    alias = _alias(world, monkeypatch)
+    _interrupted_swap(world, monkeypatch)
+    if lost == "marker":
+        _marker(world).write_text("")  # as left on a full disk
+    else:
+        _ids_path(world).unlink()  # as after a restart cleared /tmp
+    _hold(world, alias)
+    with pytest.raises(db_swap.SwapRefused, match="same file as the database"):
+        _rollback(world)
+
+
+def test_finish_finds_a_retained_alias_of_the_old_file(world, monkeypatch):
+    alias = _alias(world, monkeypatch)
+    _swap(world)
+    _hold(world, alias)
+    with pytest.raises(db_swap.SwapRefused, match="pid 88 has .*same file as the database"):
+        _finish(world)
+    assert _marker(world).exists()
+
+
+def test_refuses_when_both_records_are_missing(world, monkeypatch):
+    _interrupted_swap(world, monkeypatch)
+    _marker(world).write_text("")
+    _ids_path(world).unlink()
+    with pytest.raises(db_swap.SwapRefused, match="record of the old files is missing"):
+        _rollback(world)
+    with pytest.raises(db_swap.SwapRefused, match="record of the old files is missing"):
+        _finish(world)
+
+
+@pytest.mark.parametrize("where,content", [
+    ("tmp", "{not json"),
+    ("tmp", json.dumps({"target": "/elsewhere/app.db", "ids": [[1, 2]]})),
+    ("tmp", json.dumps({"target": "TARGET", "ids": [[1, "2"]]})),
+    ("tmp", json.dumps({"target": "TARGET", "ids": "1:2"})),
+    ("marker", "{not json"),
+    ("marker", json.dumps({"started": "x"})),
+    ("marker", json.dumps({"old_ids": [[1, -2]]})),
+])
+def test_refuses_on_a_corrupt_or_foreign_record(world, monkeypatch, where, content):
+    _interrupted_swap(world, monkeypatch)
+    path = _ids_path(world) if where == "tmp" else _marker(world)
+    path.write_text(content.replace("TARGET", str(world["live"])))
+    with pytest.raises(db_swap.SwapRefused, match="record"):
+        _rollback(world)
+    assert _marker(world).exists()
+
+
+def test_refuses_before_changing_anything_when_the_record_cannot_be_written(world, monkeypatch):
+    def fail(*args, **kwargs):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(db_swap, "_save_ids", fail)
+    with pytest.raises(db_swap.SwapRefused, match="cannot record the old files"):
+        _swap(world)
+    assert not _marker(world).exists()
+    assert _count(world["live"]) == 10
+
+
+# --- the kernel lease check: holders /proc does not show --------------------------
+
+
+def _hidden_holder(path: Path, how: str = "open"):
+    """A real process holding path, not in the test's process list, as a
+    process whose open files cannot be read would be."""
+    code = {
+        "open": "import os, sys, time; fd = os.open(sys.argv[1], os.O_RDONLY)",
+        "mmap": ("import mmap, os, sys, time; fd = os.open(sys.argv[1], os.O_RDONLY); "
+                 "m = mmap.mmap(fd, 0, prot=mmap.PROT_READ); os.close(fd)"),
+    }[how] + "; print('ready', flush=True); time.sleep(60)"
+    proc = subprocess.Popen([sys.executable, "-c", code, str(path)],
+                            stdout=subprocess.PIPE, text=True)
+    assert proc.stdout.readline().strip() == "ready"
+    return proc
+
+
+@pytest.mark.parametrize("how", ["open", "mmap"])
+def test_a_holder_the_process_scan_cannot_see_stops_the_swap(world, how):
+    holder = _hidden_holder(world["live"], how)
+    try:
+        with pytest.raises(db_swap.SwapRefused, match="another process has .*app.db open"):
+            _swap(world)
+    finally:
+        holder.kill()
+        holder.wait()
+    assert not _marker(world).exists()
+    assert _count(world["live"]) == 10
+    _swap(world)  # once it is gone
+
+
+def test_a_hidden_holder_of_a_side_file_stops_the_swap(world):
+    shm = Path(str(world["live"]) + "-shm")
+    if not shm.exists():
+        _sql(world["live"], "PRAGMA journal_mode=WAL")
+        shm.touch()
+    holder = _hidden_holder(shm)
+    try:
+        with pytest.raises(db_swap.SwapRefused, match="another process has .*-shm open"):
+            _swap(world)
+    finally:
+        holder.kill()
+        holder.wait()
+
+
+def test_finish_refuses_while_a_hidden_process_holds_the_new_file(world):
+    _swap(world)
+    holder = _hidden_holder(world["live"])
+    try:
+        with pytest.raises(db_swap.SwapRefused, match="another process has"):
+            _finish(world)
+    finally:
+        holder.kill()
+        holder.wait()
+    assert _marker(world).exists()
+    _finish(world)
+
+
+def test_refuses_when_leases_are_not_available(world, monkeypatch):
+    real = db_swap.fcntl.fcntl
+
+    def no_leases(fd, cmd, *args):
+        if cmd == db_swap.fcntl.F_SETLEASE and args and args[0] == db_swap.fcntl.F_WRLCK:
+            raise OSError(22, "Invalid argument")
+        return real(fd, cmd, *args)
+
+    monkeypatch.setattr(db_swap.fcntl, "fcntl", no_leases)
+    with pytest.raises(db_swap.SwapRefused, match="cannot take a kernel lease"):
+        _swap(world)
+    assert not _marker(world).exists()
+    assert _count(world["live"]) == 10
+
+
+def test_refuses_when_a_file_changed_between_the_lock_and_the_leases(world, monkeypatch):
+    real = db_swap._hash_bound
+    monkeypatch.setattr(db_swap, "_hash_bound", lambda path: (real(path)[0], "0" * 64))
+    with pytest.raises(db_swap.SwapRefused, match="after the checks: .*app.db changed"):
+        _swap(world)
+    assert not _marker(world).exists()
+    assert _count(world["live"]) == 10
+
+
+def test_closing_the_exclusive_lock_leaves_the_files_as_they_were(tmp_path):
+    db = tmp_path / "w.db"
+    con = sqlite3.connect(db, isolation_level=None)
+    con.setconfig(sqlite3.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, True)
+    con.execute("PRAGMA journal_mode=WAL")
+    con.execute("PRAGMA wal_autocheckpoint=0")
+    con.execute("CREATE TABLE t (x)")
+    con.execute("INSERT INTO t VALUES (1)")
+    con.close()
+    wal = Path(str(db) + "-wal")
+    assert wal.stat().st_size > 0
+    before = {p: _sha(p) for p in (db, wal)}
+    lock = db_swap.exclusive_lock(db)
+    db_swap.digest_connection(lock)
+    lock.close()
+    assert {p: _sha(p) for p in (db, wal)} == before
+
+
+@pytest.mark.skipif(not _can_unshare(), reason="needs root and mount namespaces")
+def test_a_hidden_holder_in_another_mount_namespace_stops_the_swap(world, tmp_path):
+    """Like Render's port watcher: a process in its own mount namespace, holding
+    the database through a mount that is gone there, and not in the process
+    list the scan reads. The kernel still counts its descriptor."""
+    alias = tmp_path / "alias"
+    alias.mkdir()
+    script = (
+        "import os, subprocess, time\n"
+        "os.unshare(os.CLONE_NEWNS)\n"
+        "subprocess.run(['mount', '--make-rprivate', '/'], check=True)\n"
+        f"subprocess.run(['mount', '--bind', {str(world['live'].parent)!r}, {str(alias)!r}],"
+        " check=True)\n"
+        f"fd = os.open({str(alias / world['live'].name)!r}, os.O_RDONLY)\n"
+        f"subprocess.run(['umount', '-l', {str(alias)!r}], check=True)\n"
+        "print('ready', flush=True)\n"
+        "time.sleep(60)\n"
+    )
+    holder = subprocess.Popen([sys.executable, "-c", script], stdout=subprocess.PIPE, text=True)
+    try:
+        assert holder.stdout.readline().strip() == "ready"
+        with pytest.raises(db_swap.SwapRefused, match="another process has .*app.db open"):
+            _swap(world)
+    finally:
+        holder.kill()
+        holder.wait()
+    assert _count(world["live"]) == 10
+
+
+# --- the leased files are the checked files; the release proof ---------------------
+
+
+def _during_leases(monkeypatch, action):
+    """Run action right after the leases are taken."""
+    real = db_swap.exclusive_leases
+
+    @contextlib.contextmanager
+    def wrapped(paths):
+        with real(paths) as fds:
+            action()
+            yield fds
+
+    monkeypatch.setattr(db_swap, "exclusive_leases", wrapped)
+
+
+def _replace_with_identical_bytes(path: Path, data: bytes | None = None) -> None:
+    """Same bytes, new inode. Give data when the file is leased: reading it
+    would wait for the lease."""
+    copy = path.with_name(path.name + ".copy")
+    copy.write_bytes(path.read_bytes() if data is None else data)
+    os.replace(copy, path)
+
+
+def test_refuses_when_the_database_was_replaced_by_identical_bytes(world, monkeypatch):
+    real = db_swap._hash_bound
+
+    def hash_then_replace(path):
+        result = real(path)
+        if path == world["live"]:
+            _replace_with_identical_bytes(path)
+        return result
+
+    monkeypatch.setattr(db_swap, "_hash_bound", hash_then_replace)
+    with pytest.raises(db_swap.SwapRefused, match="not the file that was checked|replaced"):
+        _swap(world)
+    assert not _marker(world).exists()
+    assert _count(world["live"]) == 10
+
+
+def test_refuses_when_a_side_file_appears_after_the_checks(world, monkeypatch):
+    journal = Path(str(world["live"]) + "-journal")
+    _during_leases(monkeypatch, journal.touch)
+    with pytest.raises(db_swap.SwapRefused, match="-journal appeared"):
+        _swap(world)
+    assert not _marker(world).exists()
+    assert _count(world["live"]) == 10
+
+
+def test_refuses_when_the_database_is_replaced_just_before_removal(world, monkeypatch):
+    real_marker = db_swap._write_marker
+    data = world["live"].read_bytes()
+
+    def marker_then_replace(marker, state):
+        real_marker(marker, state)
+        _replace_with_identical_bytes(world["live"], data)
+
+    monkeypatch.setattr(db_swap, "_write_marker", marker_then_replace)
+    with pytest.raises(db_swap.SwapRefused, match="just before removing .*replaced"):
+        _swap(world)
+    assert not _marker(world).exists()  # it removes the marker it created
+    assert _count(world["live"]) == 10
+
+
+def test_a_second_name_refuses_before_anything_is_removed(world):
+    alias = _alias(world)
+    with pytest.raises(db_swap.SwapRefused, match="app.db has 2 name.* expected 1"):
+        _swap(world)
+    assert not _marker(world).exists() and _count(world["live"]) == 10
+    alias.unlink()
+    _swap(world)
+
+
+def test_a_second_name_in_a_directory_nobody_can_read_still_counts(world):
+    """The link count is the filesystem's own, so a name the swap cannot see
+    (an unreadable directory, a mount it cannot reach) counts all the same."""
+    alias = _alias(world)
+    alias.parent.chmod(0)
+    try:
+        with pytest.raises(db_swap.SwapRefused, match="2 name"):
+            _swap(world)
+    finally:
+        alias.parent.chmod(0o755)
+    assert not _marker(world).exists()
+
+
+def test_a_name_added_during_the_removal_fails_before_the_copy(world, monkeypatch):
+    real_unlink = Path.unlink
+    alias = world["tmp"] / "late-name.db"
+
+    def link_then_unlink(self, *a, **k):
+        if self == world["live"]:
+            os.link(self, alias)
+        real_unlink(self, *a, **k)
+
+    with monkeypatch.context() as m:
+        m.setattr(Path, "unlink", link_then_unlink)
+        with pytest.raises(db_swap.SwapFailed, match="not provably released: .*1 name"):
+            _swap(world)
+    assert _marker(world).exists() and not world["live"].exists()
+    assert json.loads(_ids_path(world).read_text())["released"] is False
+    alias.unlink()
+    _rollback(world)
+    _finish(world, sha=_sha(world["backup"]))
+    assert _count(world["live"]) == 10
+
+
+def test_a_completed_swap_records_the_release(world):
+    _swap(world)
+    assert json.loads(_ids_path(world).read_text())["released"] is True
+    assert json.loads(_marker(world).read_text())["released"] is True
+    _finish(world)
+
+
+def test_the_release_does_not_depend_on_filesystem_usage(world, monkeypatch):
+    """Nothing in the release proof reads how much space is in use, so other
+    allocations coming and going on the filesystem cannot fake or hide it."""
+    real = os.statvfs
+    calls = {"n": 0}
+
+    def drifting(path):
+        calls["n"] += 1
+        return real(path)
+
+    monkeypatch.setattr(os, "statvfs", drifting)
+    _swap(world)
+    before = calls["n"]
+    _finish(world)
+    assert calls["n"] == before
+    assert not hasattr(db_swap, "hidden_bytes")
+
+
+def test_after_an_interruption_recovery_scans_every_process(world, monkeypatch):
+    _interrupted_swap(world, monkeypatch, when="unlink")
+    assert json.loads(_ids_path(world).read_text())["released"] is False
+    _rollback(world)  # the full scan can speak for the removed files
+    _finish(world, sha=_sha(world["backup"]))
+
+
+@pytest.mark.parametrize("record", [
+    {"released": "yes"},  # malformed
+    {"released": 1},      # malformed
+])
+def test_recovery_refuses_a_malformed_release_record(world, monkeypatch, record):
+    _interrupted_swap(world, monkeypatch, when="unlink")
+    _marker(world).write_text("")
+    data = json.loads(_ids_path(world).read_text())
+    data.update(record)
+    _ids_path(world).write_text(json.dumps(data))
+    with pytest.raises(db_swap.SwapRefused, match="not a valid record|bad released"):
+        _rollback(world)
+
+
+def test_finish_puts_the_marker_back_if_its_lease_breaks(world, monkeypatch):
+    _swap(world)
+    calls = {"n": 0}
+    real = db_swap.leases_broken
+
+    def broken_in_finish(fds):
+        calls["n"] += 1
+        return [str(world["live"])] if calls["n"] >= 2 else real(fds)
+
+    monkeypatch.setattr(db_swap, "leases_broken", broken_in_finish)
+    with pytest.raises(db_swap.SwapRefused, match="while finishing; the marker was put back"):
+        _finish(world)
+    assert _marker(world).exists()
+
+
+def test_finish_refuses_a_replaced_file(world, monkeypatch):
+    _swap(world)
+    real = db_swap.integrity_ok
+
+    def check_then_replace(path):
+        result = real(path)
+        _replace_with_identical_bytes(world["live"])
+        return result
+
+    monkeypatch.setattr(db_swap, "integrity_ok", check_then_replace)
+    with pytest.raises(db_swap.SwapRefused, match="replaced"):
+        _finish(world)
+    assert _marker(world).exists()
+
+
+
+
+def test_an_unproven_release_refuses_recovery_with_an_unreadable_process(opaque, monkeypatch):
+    """If the swap stopped between removing the old files and proving their
+    release, only a complete scan could show nobody holds them, and an
+    unreadable process makes the scan incomplete: refuse."""
+    _interrupted_swap(opaque, monkeypatch, when="unlink", allow_opaque=("11", STARTED))
+    with pytest.raises(db_swap.SwapRefused, match="did not prove the removed files were released"):
+        _rollback(opaque, allow_opaque=("11", STARTED))
+    assert _marker(opaque).exists()
+    with pytest.raises(db_swap.SwapRefused, match="process 11"):
+        _rollback(opaque)  # without the exception the scan refuses on its own
+
+
+
+def test_a_proven_release_lets_rollback_run_with_an_unreadable_process(opaque, monkeypatch):
+    _interrupted_swap(opaque, monkeypatch, when="install", allow_opaque=("11", STARTED))
+    assert json.loads(_ids_path(opaque).read_text())["released"] is True
+    _rollback(opaque, allow_opaque=("11", STARTED))
+    db_swap.finish(target=opaque["live"], expected_sha=_sha(opaque["backup"]),
+                   proc_root=opaque["proc"], lock_path=opaque["lock"],
+                   allow_opaque=("11", STARTED))
+    assert _count(opaque["live"]) == 10

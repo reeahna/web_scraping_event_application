@@ -44,16 +44,25 @@ link into place, never over a file that appeared meanwhile, directory fsync,
 open-files recheck, integrity_check). The marker stays until ``finish``,
 run after the result is verified. Any failure after the marker leaves it in
 place and prints how to roll back.
+
+Before removing anything it also takes a kernel write lease on the database
+and each side file (granted only when no other process anywhere has the file
+open or mapped, whatever /proc shows) and keeps them until the old files are
+gone; see exclusive_leases().
 """
 
 from __future__ import annotations
 
 import argparse
 import contextlib
+import errno
+import fcntl
 import hashlib
 import json
 import os
+import re
 import shutil
+import signal
 import sqlite3
 import sys
 import time
@@ -189,11 +198,132 @@ def stable_sha256(path: Path) -> str:
     return sha256(path)
 
 
-def open_handles(target: Path, proc_root: str = "/proc") -> list[str]:
-    """Every other process with the database or one of its side files open.
+_MOUNTINFO_ID = re.compile(r"[0-9]+")
+_MOUNTINFO_DEV = re.compile(r"[0-9]+:[0-9]+")
+
+
+def _mount_devices(mountinfo: Path) -> set[str]:
+    """The ``major:minor`` of every filesystem mounted in a mount namespace,
+    from its ``/proc/<pid>/mountinfo``. Every line must have the kernel's full
+    format (mount id, parent id, major:minor, root, absolute mount point, options,
+    optional fields, ``-``, type, source, super options); anything else, or
+    an empty table, raises ValueError. Unreadable raises OSError."""
+    devices = set()
+    for line in mountinfo.read_text().splitlines():
+        fields = line.split(" ")
+        try:
+            sep = fields.index("-", 6)
+        except ValueError:
+            raise ValueError(f"no separator in {mountinfo}: {line[:80]!r}") from None
+        if (len(fields) != sep + 4
+                or not _MOUNTINFO_ID.fullmatch(fields[0])
+                or not _MOUNTINFO_ID.fullmatch(fields[1])
+                or not _MOUNTINFO_DEV.fullmatch(fields[2])
+                or not fields[3]  # usually a path; nsfs mounts show e.g. net:[4026532218]
+                or not fields[4].startswith("/")
+                or not all(fields[5:sep])
+                or not all(fields[sep + 1:sep + 4])):
+            raise ValueError(f"unexpected line in {mountinfo}: {line[:80]!r}")
+        devices.add(fields[2])
+    if not devices:
+        raise ValueError(f"{mountinfo} lists no mounts")
+    return devices
+
+
+def _start_time(pid: str, proc_root: str) -> str:
+    """Field 22 of /proc/<pid>/stat: when the process started, in clock
+    ticks since boot. With the pid it names one process for good."""
+    raw = (Path(proc_root) / pid / "stat").read_text()
+    value = raw[raw.rindex(")") + 2:].split()[19]
+    if not value.isdigit():
+        raise ValueError(f"unexpected /proc/{pid}/stat")
+    return value
+
+
+def _process_name(pid: str, proc_root: str) -> str:
+    try:
+        raw = (Path(proc_root) / pid / "cmdline").read_bytes()
+    except OSError:
+        return "?"
+    return raw.replace(b"\0", b" ").decode(errors="replace").strip()[:60] or "?"
+
+
+def parse_opaque(value: str) -> tuple[str, str]:
+    """``PID:STARTTIME`` for --allow-opaque-process."""
+    pid, sep, started = value.partition(":")
+    if not (sep and pid.isdigit() and started.isdigit()):
+        raise argparse.ArgumentTypeError("expected PID:STARTTIME, both numbers")
+    return pid, started
+
+
+def _check_opaque(pid: str, allowed: tuple[str, str], target: Path, proc_root: str) -> None:
+    """Rechecked on every scan for the one owner-approved process whose open
+    files the shell may not read (on Render: the platform's /portdetectorv2).
+    It must still be the same process (pid and start time), and its mount
+    table must have no mount of the database's filesystem, which must itself
+    be in this process's own mount table. Raises SwapRefused otherwise."""
+    try:
+        started = _start_time(pid, proc_root)
+    except (OSError, ValueError, IndexError) as exc:
+        raise SwapRefused(f"cannot confirm the start time of process {pid}: {exc}") from exc
+    if started != allowed[1]:
+        raise SwapRefused(f"process {pid} started at {started}, not the approved {allowed[1]}")
+    st = os.stat(target.parent)
+    device = f"{os.major(st.st_dev)}:{os.minor(st.st_dev)}"
+    try:
+        own = _mount_devices(Path(proc_root) / "self" / "mountinfo")
+        theirs = _mount_devices(Path(proc_root) / pid / "mountinfo")
+    except (OSError, ValueError) as exc:
+        raise SwapRefused(f"cannot check the mounts of process {pid}: {exc}") from exc
+    if device not in own:
+        raise SwapRefused(f"cannot confirm the database's filesystem ({device} is not in "
+                          "this process's mount table)")
+    if device in theirs:
+        raise SwapRefused(f"process {pid} can see the database's filesystem ({device})")
+    print(f"allowed process {pid} ({_process_name(pid, proc_root)}, started {started}): "
+          f"open files unreadable; its mounts do not include {device}", file=sys.stderr)
+
+
+def file_ids(target: Path) -> frozenset[tuple[int, int]]:
+    """Device and inode of the database and each side file that exists now.
+    The swap records them before removing the old files, so later scans still
+    recognise a descriptor of the old files whatever its path reads as."""
+    ids = set()
+    for path in (target, *(Path(str(target) + s) for s in SIDE_FILES)):
+        with contextlib.suppress(FileNotFoundError):
+            st = os.stat(path)
+            ids.add((st.st_dev, st.st_ino))
+    return frozenset(ids)
+
+
+def open_handles(target: Path, proc_root: str = "/proc",
+                 allow_opaque: tuple[str, str] | None = None,
+                 known_ids: frozenset[tuple[int, int]] = frozenset()) -> list[str]:
+    """Every other process with the database or one of its side files open,
+    matched by path and by device and inode (so a descriptor whose path reads
+    differently, for example from another mount namespace, still counts).
     Fails closed when the process list or a process's open files cannot be
-    read (a process that exits mid-scan is skipped)."""
+    read (a process that exits mid-scan is skipped). The one exception is
+    ``allow_opaque`` (pid, start time), given by the operator from the owner's
+    approval: that process alone may be unreadable (permission denied only)
+    while _check_opaque passes, rechecked on every scan; only its unreadable
+    descriptors are skipped, every readable one is still checked.
+    ``known_ids`` adds files no longer at the path (the old database after
+    the swap removed it)."""
     watched = {str(target)} | {str(target) + suffix for suffix in SIDE_FILES}
+    watched_ids = file_ids(target) | known_ids
+    checked_opaque = False
+
+    def unreadable(pid: str, what: str, exc: OSError) -> None:
+        nonlocal checked_opaque
+        if (allow_opaque is not None and pid == allow_opaque[0]
+                and isinstance(exc, PermissionError)):
+            if not checked_opaque:
+                _check_opaque(pid, allow_opaque, target, proc_root)
+                checked_opaque = True
+            return
+        raise SwapRefused(f"cannot read {what} of process {pid}: {exc}") from exc
+
     try:
         pids = [entry for entry in os.listdir(proc_root) if entry.isdigit()]
     except OSError as exc:
@@ -210,16 +340,29 @@ def open_handles(target: Path, proc_root: str = "/proc") -> list[str]:
         except (FileNotFoundError, ProcessLookupError):
             continue
         except OSError as exc:
-            raise SwapRefused(f"cannot read open files of process {pid}: {exc}") from exc
+            unreadable(pid, "open files", exc)
+            continue
         for fd in fds:
+            fd_path = os.path.join(fd_dir, fd)
             try:
-                link = os.readlink(os.path.join(fd_dir, fd))
+                link = os.readlink(fd_path)
             except (FileNotFoundError, ProcessLookupError):
                 continue
             except OSError as exc:
-                raise SwapRefused(f"cannot read fd {fd} of process {pid}: {exc}") from exc
+                unreadable(pid, f"fd {fd}", exc)
+                continue
             if link.removesuffix(" (deleted)") in watched:
                 holders.append(f"pid {pid} has {link} open")
+                continue
+            try:
+                st = os.stat(fd_path)
+            except (FileNotFoundError, ProcessLookupError):
+                continue
+            except OSError as exc:
+                unreadable(pid, f"fd {fd}", exc)
+                continue
+            if (st.st_dev, st.st_ino) in watched_ids:
+                holders.append(f"pid {pid} has {link} open (same file as the database)")
     return holders
 
 
@@ -413,8 +556,10 @@ def _switches_on(*, settle: bool = True) -> list[str]:
     return problems
 
 
-def _require_no_holders(target: Path, proc_root: str) -> None:
-    holders = open_handles(target, proc_root)
+def _require_no_holders(target: Path, proc_root: str,
+                        allow_opaque: tuple[str, str] | None = None,
+                        known_ids: frozenset[tuple[int, int]] = frozenset()) -> None:
+    holders = open_handles(target, proc_root, allow_opaque, known_ids)
     if holders:
         raise SwapRefused("; ".join(holders))
 
@@ -425,6 +570,9 @@ def exclusive_lock(target: Path) -> sqlite3.Connection:
     connection can open it."""
     con = sqlite3.connect(str(target), timeout=0.5, isolation_level=None)
     try:
+        # Closing it must not checkpoint or remove the WAL: the swap closes it
+        # before taking the kernel leases and checks the files are unchanged.
+        con.setconfig(sqlite3.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, True)
         con.execute("PRAGMA locking_mode=EXCLUSIVE")
         con.execute("BEGIN EXCLUSIVE")
         con.execute("SELECT count(*) FROM sqlite_master").fetchone()
@@ -432,6 +580,109 @@ def exclusive_lock(target: Path) -> sqlite3.Connection:
         con.close()
         raise SwapRefused(f"cannot lock {target} exclusively: {exc}") from exc
     return con
+
+
+# --- kernel leases: no other open descriptor anywhere ---------------------------
+
+
+def _identity(st: os.stat_result) -> tuple[int, int]:
+    return (st.st_dev, st.st_ino)
+
+
+def _hash_bound(path: Path) -> tuple[tuple[int, int], str]:
+    """sha256 of a file together with the identity of the very inode read."""
+    fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW)
+    try:
+        return _identity(os.fstat(fd)), _fd_sha256(fd)
+    finally:
+        os.close(fd)
+
+
+def _same_files(expected: dict[Path, tuple[int, int]], candidates: list[Path]) -> list[str]:
+    """Differences between the files now at the candidate paths and the
+    expected {path: identity}: a file replaced (even by identical bytes, as a
+    new inode), removed, or added."""
+    problems = []
+    for path in candidates:
+        try:
+            now = _identity(os.lstat(path))
+        except FileNotFoundError:
+            if path in expected:
+                problems.append(f"{path} disappeared")
+            continue
+        if path not in expected:
+            problems.append(f"{path} appeared")
+        elif now != expected[path]:
+            problems.append(f"{path} was replaced")
+    return problems
+
+
+def _fd_sha256(fd: int) -> str:
+    digest = hashlib.sha256()
+    offset = 0
+    while block := os.pread(fd, 1 << 20, offset):
+        digest.update(block)
+        offset += len(block)
+    return digest.hexdigest()
+
+
+@contextlib.contextmanager
+def exclusive_leases(paths: list[Path]):
+    """Hold a kernel write lease (fcntl F_SETLEASE F_WRLCK) on each file.
+
+    The kernel grants one only when the caller's own descriptor is the only
+    open one of that inode, counted by the kernel itself, so it proves no
+    other process anywhere has the file open or mapped: in any namespace,
+    by any name, including processes whose open files /proc does not let us
+    read. While a lease is held any other open of the file, by any name,
+    breaks it (the opener waits) and that shows in F_GETLEASE; see
+    leases_broken(). Refuses, holding nothing, if any lease is not granted
+    (another holder, or leases not available). Yields {path: fd}."""
+    previous = signal.signal(signal.SIGIO, signal.SIG_IGN)  # a break signals us
+    fds: dict[Path, int] = {}
+    try:
+        for path in paths:
+            try:
+                fds[path] = os.open(path, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW)
+            except OSError as exc:
+                raise SwapRefused(f"cannot open {path} for the lease check: {exc}") from exc
+            try:
+                fcntl.fcntl(fds[path], fcntl.F_SETLEASE, fcntl.F_WRLCK)
+            except OSError as exc:
+                if exc.errno in (errno.EAGAIN, errno.EBUSY):
+                    raise SwapRefused(f"another process has {path} open (the kernel refused "
+                                      "an exclusive lease)") from exc
+                raise SwapRefused(f"cannot take a kernel lease on {path}: {exc}; "
+                                  "the swap needs one") from exc
+        yield fds
+    finally:
+        for fd in fds.values():
+            with contextlib.suppress(OSError):
+                fcntl.fcntl(fd, fcntl.F_SETLEASE, fcntl.F_UNLCK)
+            os.close(fd)
+        signal.signal(signal.SIGIO, previous)
+
+
+def leases_broken(fds: dict[Path, int]) -> list[str]:
+    """Files whose lease another open has broken (or that lost it)."""
+    broken = []
+    for path, fd in fds.items():
+        try:
+            state = fcntl.fcntl(fd, fcntl.F_GETLEASE)
+        except OSError as exc:
+            broken.append(f"{path} ({exc})")
+            continue
+        if state != fcntl.F_WRLCK:
+            broken.append(str(path))
+    return broken
+
+
+def _require_unopened(paths: list[Path]) -> None:
+    """A quick lease check: take and release, for files nothing may hold."""
+    with exclusive_leases(paths) as fds:
+        broken = leases_broken(fds)
+    if broken:
+        raise SwapRefused("a process opened " + ", ".join(broken) + " during the lease check")
 
 
 def _fsync_dir(path: Path) -> None:
@@ -463,11 +714,133 @@ def _write_marker(marker: Path, state: dict) -> None:
         raise
 
 
+def _ids_file(lock_path: str | None) -> Path:
+    """Where the old files' device and inode are recorded during a swap: next
+    to the swap lock in /tmp, a different filesystem from the database, so it
+    can be written when the database's disk is full."""
+    return Path((lock_path or SWAP_LOCK_FILE) + ".ids.json")
+
+
+def _encode_ids(ids: frozenset[tuple[int, int]]) -> list[list[int]]:
+    return sorted([dev, ino] for dev, ino in ids)
+
+
+def _decode_ids(raw: object) -> frozenset[tuple[int, int]]:
+    if not isinstance(raw, list):
+        raise ValueError("no list of inodes")
+    ids = set()
+    for item in raw:
+        if (not isinstance(item, list) or len(item) != 2
+                or not all(type(n) is int and n >= 0 for n in item)):
+            raise ValueError(f"bad inode record {item!r}")
+        ids.add((item[0], item[1]))
+    return frozenset(ids)
+
+
+def _save_ids(path: Path, target: Path, ids: frozenset[tuple[int, int]],
+              **extra: object) -> None:
+    """Durably record the old files' ids for ``target`` (write, fsync, rename,
+    directory fsync), then read the record back and compare. ``extra`` adds
+    the release proof field (released)."""
+    record = {"target": str(target), "ids": _encode_ids(ids), **extra}
+    staging = path.with_name(path.name + ".new")
+    with open(staging, "w") as fh:
+        fh.write(json.dumps(record) + "\n")
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(staging, path)
+    _fsync_dir(path.parent)
+    if _decode_ids(json.loads(path.read_text()).get("ids")) != ids:
+        raise OSError(f"{path} does not read back as written")
+
+
+def _recorded_ids(target: Path, marker: Path, ids_path: Path) -> frozenset[tuple[int, int]]:
+    return _recorded(target, marker, ids_path)["ids"]
+
+
+def _proof_fields(source: dict, where: str, into: dict) -> None:
+    released = source.get("released", False)
+    if type(released) is not bool:
+        raise ValueError(f"bad released in {where}")
+    into["released"] = into["released"] or released
+
+
+def _recorded(target: Path, marker: Path, ids_path: Path) -> dict:
+    """What an unfinished swap or rollback of ``target`` recorded, from the
+    marker and the /tmp record combined: the old files' ids, and whether their
+    release was proven. Either source may be missing (the marker can be left empty on a
+    full disk; /tmp is cleared by a restart), but not both, and neither may
+    be unreadable, corrupt or for another database. Refuses otherwise, so a
+    later rollback or finish never runs without them."""
+    found: set[tuple[int, int]] = set()
+    proof: dict = {"released": False}
+    sources = []
+    try:
+        text = marker.read_text()
+    except OSError as exc:
+        raise SwapRefused(f"cannot read {marker}: {exc}") from exc
+    if text.strip():
+        try:
+            state = json.loads(text)
+            found |= _decode_ids(state["old_ids"])
+            _proof_fields(state, str(marker), proof)
+        except (ValueError, KeyError, TypeError, AttributeError) as exc:
+            raise SwapRefused(f"{marker} has no valid record of the old files: {exc}") from exc
+        sources.append(str(marker))
+    if ids_path.exists():
+        try:
+            record = json.loads(ids_path.read_text())
+            if record.get("target") != str(target):
+                raise ValueError(f"it is for {record.get('target')!r}")
+            found |= _decode_ids(record.get("ids"))
+            _proof_fields(record, str(ids_path), proof)
+        except (OSError, ValueError, AttributeError) as exc:
+            raise SwapRefused(f"{ids_path} is not a valid record for {target}: {exc}") from exc
+        sources.append(str(ids_path))
+    if not sources:
+        raise SwapRefused(
+            f"the unfinished swap's record of the old files is missing ({marker} is empty "
+            f"and {ids_path} is gone); see docs/disk-recovery.md, Rollback")
+    return {"ids": frozenset(found), **proof}
+
+
+def _other_names(fds: dict, expected: int) -> list[str]:
+    """The files whose link count is not ``expected``: 1 before the removal
+    (only the name the swap removes), 0 after it. The count covers every name
+    on the filesystem, also in directories the swap cannot read and in mounts
+    it cannot see, so a file at 0 can never be opened again once its lease
+    is let go."""
+    problems = []
+    for path, fd in fds.items():
+        links = os.fstat(fd).st_nlink
+        if links != expected:
+            problems.append(f"{path} has {links} name(s) on its filesystem, expected {expected}")
+    return problems
+
+
+def _require_released(record: dict, allow_opaque: tuple[str, str] | None) -> None:
+    """For a rollback over an unfinished swap, and for finish. The swap proves
+    the removed files are held by nobody only per inode: its leases were
+    intact up to just before it let go of them and none had another name
+    left (st_nlink 0), so nothing could open them afterwards. That is
+    recorded as released. Without that record (the swap was interrupted in
+    between) only a complete open-files scan can speak for them, so the
+    exception for a process whose open files cannot be read is refused."""
+    if record["released"] or allow_opaque is None:
+        return
+    raise SwapRefused(
+        "the unfinished swap did not prove the removed files were released, and with "
+        "--allow-opaque-process the open-files scan cannot see every process; refusing. "
+        "See docs/disk-recovery.md, Rollback")
+
+
 def _unexpected_files(target: Path) -> list[str]:
     return [str(p) for p in (Path(str(target) + s) for s in ("", *SIDE_FILES)) if p.exists()]
 
 
-def _install(source: Path, expected_sha: str, target: Path, proc_root: str) -> None:
+def _install(source: Path, expected_sha: str, target: Path, proc_root: str,
+             allow_opaque: tuple[str, str] | None = None,
+             known_ids: frozenset[tuple[int, int]] = frozenset()) -> None:
     """Copy the new file in under a temporary name and link it into place.
     Linking (not renaming) never overwrites: if anything has created the
     target, or a WAL or journal for it, since the old files were removed (a
@@ -496,16 +869,21 @@ def _install(source: Path, expected_sha: str, target: Path, proc_root: str) -> N
             staging.unlink()
         raise
     try:
-        late = open_handles(target, proc_root)
+        late = open_handles(target, proc_root, allow_opaque, known_ids)
     except SwapRefused as exc:
         raise SwapFailed(f"cannot recheck open files after the swap: {exc}") from exc
     if late:
         raise SwapFailed("a process opened the database during the swap: " + "; ".join(late))
+    try:
+        _require_unopened([target])
+    except SwapRefused as exc:
+        raise SwapFailed(f"after the swap: {exc}") from exc
 
 
 def swap(*, source: Path, expected_sha: str, target: Path, report: dict | None,
          rollback: bool = False, proc_root: str = "/proc",
-         lock_path: str | None = None) -> dict[str, object]:
+         lock_path: str | None = None,
+         allow_opaque: tuple[str, str] | None = None) -> dict[str, object]:
     """Put source in place of target. Forward (report given): the report
     from compare() must approve source and the live database must still have
     the backup's digest. Rollback: put the original back; no digest check,
@@ -513,6 +891,7 @@ def swap(*, source: Path, expected_sha: str, target: Path, report: dict | None,
     of an interrupted swap and with the target missing."""
     marker = Path(str(target) + MARKER_SUFFIX)
     staging = Path(str(target) + STAGING_SUFFIX)
+    ids_path = _ids_file(lock_path)
     with swap_lock(lock_path), connection_barrier():
         problems = _switches_on()
         if problems:
@@ -540,7 +919,14 @@ def swap(*, source: Path, expected_sha: str, target: Path, report: dict | None,
                 raise SwapRefused(f"{staging} exists: an earlier swap left a partial copy")
             if not target.exists():
                 raise SwapRefused(f"{target} is missing")
-        _require_no_holders(target, proc_root)
+        # A rollback over an unfinished swap keeps checking for the files
+        # that swap removed.
+        prior = frozenset()
+        if marker.exists():
+            record = _recorded(target, marker, ids_path)
+            _require_released(record, allow_opaque)
+            prior = record["ids"]
+        _require_no_holders(target, proc_root, allow_opaque, prior)
 
         lock = exclusive_lock(target) if target.exists() else None
         try:
@@ -561,42 +947,89 @@ def swap(*, source: Path, expected_sha: str, target: Path, report: dict | None,
                     f"after removing the old files {free_after} bytes would be free, not "
                     f"enough for a {size}-byte database plus {spare} spare; nothing was changed"
                 )
-            _require_no_holders(target, proc_root)
+            old_ids = file_ids(target) | prior
+            _require_no_holders(target, proc_root, allow_opaque, old_ids)
+            present = [path for path in old_files if path.exists()]
+            hashed = {path: _hash_bound(path) for path in present}  # under the SQLite lock
+            if lock is not None:
+                lock.close()  # our own descriptors would block the leases
+                lock = None
+            leases = contextlib.ExitStack()
+            fds = leases.enter_context(exclusive_leases(present))
+        except BaseException:
+            if lock is not None:
+                lock.close()
+            raise
+        identities = {path: ident for path, (ident, _) in hashed.items()}
+        with leases:
+            # Nothing else has these files open anywhere, and any open from now
+            # on breaks a lease. The leased inodes must be the very ones hashed
+            # under the lock, with the same bytes, and the set of files the same.
+            problems = [f"{p} is not the file that was checked" for p, fd in fds.items()
+                        if _identity(os.fstat(fd)) != identities[p]]
+            problems += [f"{p} changed" for p, fd in fds.items() if _fd_sha256(fd) != hashed[p][1]]
+            problems += _same_files(identities, old_files)
+            if problems:
+                raise SwapRefused("after the checks: " + "; ".join(problems)
+                                  + "; nothing was changed")
             state = {"started": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-                     "source": str(source), "sha256": expected_sha, "rollback": rollback}
-            if not marker.exists():
+                     "source": str(source), "sha256": expected_sha, "rollback": rollback,
+                     "old_ids": _encode_ids(old_ids), "released": False}
+            try:
+                _save_ids(ids_path, target, old_ids, released=False)
+            except (OSError, ValueError) as exc:
+                raise SwapRefused(
+                    f"cannot record the old files in {ids_path}: {exc}; nothing was changed"
+                ) from exc
+            created_marker = not marker.exists()
+            if created_marker:
                 try:
                     _write_marker(marker, state)
                 except OSError as exc:
                     raise SwapRefused(
                         f"cannot create {marker}: {exc}; nothing was changed"
                     ) from exc
+            # Last look before removing anything: same files, same inodes.
+            problems = _same_files(identities, old_files) + _other_names(fds, 1) + [
+                f"lease broken on {b}" for b in leases_broken(fds)]
+            if problems:
+                if created_marker:
+                    marker.unlink()
+                    _fsync_dir(marker.parent)
+                raise SwapRefused("just before removing the old files: " + "; ".join(problems)
+                                  + "; nothing was changed")
             # From here on the marker keeps the app offline, also across a restart.
             try:
-                for path in old_files:
-                    if path.exists():
-                        path.unlink()
+                for path in present:
+                    path.unlink()
             except OSError as exc:
                 raise SwapFailed(f"removing the old files failed: {exc}") from exc
-            # Still holding the lock: nobody may have opened the old file in
-            # between (a connection that did could not read it while the
-            # lock is held, but could after). Removed files show as deleted.
+            # Still holding the leases: an open of the old files by any name
+            # since they were taken shows as a broken lease.
+            broken = leases_broken(fds)
             try:
-                late = open_handles(target, proc_root)
+                late = open_handles(target, proc_root, allow_opaque, old_ids)
             except SwapRefused as exc:
                 raise SwapFailed(f"cannot recheck open files: {exc}") from exc
-            if late:
+            named = _other_names(fds, 0)
+            broken += [b for b in leases_broken(fds) if b not in broken]  # right before release
+            if broken or late or named:
                 raise SwapFailed(
-                    "a process opened the database during the swap: " + "; ".join(late)
+                    "the old files are not provably released: "
+                    + "; ".join([*(f"lease broken on {b}" for b in broken), *late, *named])
                     + ". Nothing new was copied in; stop that process, then roll back"
                 )
-        finally:
-            if lock is not None:
-                lock.close()  # the old files are gone; this only releases the lock
+            # Proven per inode: no other open since the leases were taken, and
+            # no name left to open them by once they are let go.
+            state["released"] = True
+            try:
+                _save_ids(ids_path, target, old_ids, released=True)
+            except (OSError, ValueError) as exc:
+                raise SwapFailed(f"cannot record the release in {ids_path}: {exc}") from exc
         with contextlib.suppress(OSError):  # on a full disk the marker was left empty
             marker.write_text(json.dumps(state) + "\n")
         try:
-            _install(source, expected_sha, target, proc_root)
+            _install(source, expected_sha, target, proc_root, allow_opaque, old_ids)
         except SwapFailed:
             raise
         except OSError as exc:
@@ -610,32 +1043,61 @@ def swap(*, source: Path, expected_sha: str, target: Path, report: dict | None,
 
 
 def finish(*, target: Path, expected_sha: str, proc_root: str = "/proc",
-           lock_path: str | None = None) -> dict[str, object]:
+           lock_path: str | None = None,
+           allow_opaque: tuple[str, str] | None = None) -> dict[str, object]:
     """After the swapped-in database is verified: remove the marker so the
     app can open it again once offline mode is switched off. Under the swap
     lock (never alongside a swap or rollback), and only if the file in place
     is exactly the approved one: same sha256, nothing in a WAL or journal
     beside it, integrity_check ok, nobody holding it."""
     marker = Path(str(target) + MARKER_SUFFIX)
+    ids_path = _ids_file(lock_path)
     with swap_lock(lock_path), connection_barrier():
         if not marker.exists():
             raise SwapRefused(f"{marker} does not exist; there is nothing to finish")
+        record = _recorded(target, marker, ids_path)
+        recorded = record["ids"]
         problems = _switches_on(settle=False)[:1]  # offline mode must still be on
         if problems:
             raise SwapRefused(problems[0])
         if not target.exists():
             raise SwapRefused(f"{target} is missing; roll back instead")
-        _require_no_holders(target, proc_root)
-        actual = stable_sha256(target)
+        _require_released(record, allow_opaque)
+        _require_no_holders(target, proc_root, allow_opaque, recorded)
+        side = [Path(str(target) + x) for x in SIDE_FILES]
+        _require_unopened([p for p in (target, *side) if p.exists()])
+        require_standalone(target)  # data in a WAL or journal is not covered by the sha256
+        ident, actual = _hash_bound(target)
         if actual != expected_sha:
             raise SwapRefused(f"{target} has sha256 {actual}, not the approved {expected_sha}")
-        check = integrity_ok(target)
+        check = integrity_ok(target)  # opens the file, so before the leases below
         if check != "ok":
             raise SwapRefused(f"integrity_check: {check}; roll back instead")
-        if stable_sha256(target) != expected_sha:
-            raise SwapRefused(f"{target} changed while it was being checked")
-        marker.unlink()
-        _fsync_dir(target.parent)
+        require_standalone(target)
+        files = [p for p in (target, *side) if p.exists()]  # integrity_check may add -shm
+        identities = {p: _identity(os.lstat(p)) for p in files}
+        if identities[target] != ident:
+            raise SwapRefused(f"{target} was replaced while it was being checked")
+        with exclusive_leases(files) as fds:
+            # From here until the marker is gone nothing else may open them.
+            problems = _same_files(identities, [target, *side])
+            problems += [f"{p} is not the file that was checked" for p, fd in fds.items()
+                         if _identity(os.fstat(fd)) != identities[p]]
+            if _fd_sha256(fds[target]) != expected_sha:
+                problems.append(f"{target} changed while it was being checked")
+            if problems:
+                raise SwapRefused("; ".join(problems))
+            marker.unlink()
+            _fsync_dir(target.parent)
+            broken = leases_broken(fds)  # right before release
+            if broken:
+                _write_marker(marker, {"finish_interrupted": True,
+                                       "old_ids": _encode_ids(recorded),
+                                       "released": record["released"]})
+                raise SwapRefused("a process opened " + ", ".join(broken)
+                                  + " while finishing; the marker was put back")
+        with contextlib.suppress(FileNotFoundError):
+            ids_path.unlink()
         return {"target": str(target), "integrity_check": check, "sha256": actual}
 
 
@@ -660,6 +1122,11 @@ def main(argv: list[str] | None = None) -> int:
     f = sub.add_parser("finish", help="end the swap after verifying the result")
     f.add_argument("--target", type=Path, required=True)
     f.add_argument("--sha", required=True, help="sha256 of the file that should be in place")
+    for cmd in (s, f):
+        cmd.add_argument(
+            "--allow-opaque-process", type=parse_opaque, metavar="PID:STARTTIME",
+            help="the one owner-approved process whose open files cannot be read "
+                 "(Render's /portdetectorv2); rechecked on every scan, see docs/disk-recovery.md")
     args = parser.parse_args(argv)
     from app.core.maintenance import operator_barrier
 
@@ -679,22 +1146,29 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(report, indent=2))
             return 0 if report["ok"] else 3
         if args.command == "finish":
-            print(json.dumps(finish(target=args.target, expected_sha=args.sha), indent=2))
+            print(json.dumps(finish(target=args.target, expected_sha=args.sha,
+                                    allow_opaque=args.allow_opaque_process), indent=2))
             return 0
         report = None if args.rollback else json.loads(args.report.read_text())
         result = swap(source=args.source, expected_sha=args.sha, target=args.target,
-                      report=report, rollback=args.rollback)
+                      report=report, rollback=args.rollback,
+                      allow_opaque=args.allow_opaque_process)
     except SwapRefused as exc:
         print(f"refused: {exc}")
         return 2
     except SwapFailed as exc:
         print(f"FAILED: {exc}")
         print("The marker keeps the site offline. Do not remove the offline file. Roll back:")
+        opaque = getattr(args, "allow_opaque_process", None)
+        extra = f" --allow-opaque-process {opaque[0]}:{opaque[1]}" if opaque else ""
         print("  python scripts/db_swap.py swap --rollback --source <backup> "
-              f"--sha <backup sha256> --target {args.target}")
+              f"--sha <backup sha256> --target {args.target}{extra}")
         return 3
     print(json.dumps(result, indent=2))
-    print(f"Verify, then: python scripts/db_swap.py finish --target {args.target} --sha {args.sha}")
+    opaque = getattr(args, "allow_opaque_process", None)
+    extra = f" --allow-opaque-process {opaque[0]}:{opaque[1]}" if opaque else ""
+    print(f"Verify, then: python scripts/db_swap.py finish --target {args.target} "
+          f"--sha {args.sha}{extra}")
     return 0
 
 

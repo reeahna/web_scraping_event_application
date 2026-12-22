@@ -236,11 +236,15 @@ stops connections);
 no other swap is running (`/tmp/bulletin-db-swap.lock`); the copy has no non-empty WAL or journal beside it (their data
 would not be covered by its sha256), matches the approved sha256 before and
 after `integrity_check`, and is the copy the compare report approved; no process has `app.db` or its `-wal`, `-shm` or `-journal` open (a
-scan of every process's open files, failing closed if any cannot be read);
+scan of every process's open files, matched by path and by device and inode,
+failing closed if any cannot be read unless the owner approved that one
+process as described below);
 and it can take an exclusive SQLite lock on the live database. That lock
-cannot be taken while any other connection is open, and while it is held no
-connection can open the database, so the check holds until the old file is
-gone. Under the lock it computes the live database's digest and refuses
+cannot be taken while another SQLite connection holds a lock on the database
+(in WAL mode an open connection keeps a shared lock on the `-shm` file), and
+while it is held no SQLite connection can read or write it. It says nothing
+about an idle descriptor opened without SQLite's locks; only the open-files
+scan covers those. Under the lock it computes the live database's digest and refuses
 unless it equals the backup's: any write since the backup (an update, a
 delete and re-insert, anything still in the WAL) stops the swap.
 
@@ -265,6 +269,136 @@ place exactly the approved one: the given sha256, before and after
 
 If `swap` prints `FAILED`, the marker is in place and the partial copy has
 been removed: do not remove the offline file; roll back (below).
+
+#### The process Render's shell cannot read
+
+The read-only checks of Dec 22 found that the Render Shell (root) can read
+every process's open files except one: pid 11, `/portdetectorv2`, Render's own
+port watcher (uid 1000, parent pid 0, so it was started from outside the
+container). Reading its `/proc/11/fd` entries is refused with permission
+denied, and its mount table has no `/data` mount.
+
+By default the scan still refuses on it. Not seeing a mount is not proof of no
+open descriptor: one opened elsewhere can be inherited, passed over a socket
+or kept after a mount is gone. So the exception is explicit and bound to one
+process:
+
+1. Before any production use, there must be evidence the scan cannot give.
+   The swap's kernel lease check (below) is that evidence: it covers every
+   process, this one included. The read-only
+   `measure_readonly_part6.sh` must first show leases working on Render
+   (`/data/app.db` refused with EAGAIN while the web server has it open, a
+   scratch file in `/tmp` granted). Then the owner approves the exception
+   itself, naming the process exactly as `PID:STARTTIME` (start time is field
+   22 of `/proc/<pid>/stat`; read it with `cut -d' ' -f22 /proc/11/stat`),
+   separately from approving the swap.
+2. `swap`, `finish` and any rollback are run with
+   `--allow-opaque-process PID:STARTTIME`. Without it nothing changes.
+3. On every scan (before the lock, after the old files are removed, after the
+   new file is linked in, and in `finish`) the tool checks again that this pid
+   still has that start time, that its mount table parses in the kernel's full
+   format and has no mount of the database's filesystem (`major:minor`), and
+   that this `major:minor` is in the swap process's own mount table. Only that
+   process's descriptors that fail with permission denied are skipped; every
+   one of its descriptors that can be read is still checked. Any other
+   unreadable process, any other error, a restarted process or a malformed
+   table refuses. It names the process on stderr each time.
+
+The scan also matches open files by device and inode, not just by path, so a
+readable descriptor of the database whose path reads differently (from another
+mount namespace) still blocks the swap. The swap records the old files'
+device and inode before removing them and keeps checking for those after the
+removal and after the new file is in place, and records them durably for a
+later rollback or `finish` (see Rollback). Tests reproduce the path alias
+with a real namespace, and an interrupted swap followed by a separate
+rollback and `finish` with a retained alias.
+
+#### The kernel lease check
+
+The open-files scan can only see what `/proc` shows. So the swap also asks
+the kernel directly. A write lease (`fcntl(F_SETLEASE, F_WRLCK)`) is granted
+only when the caller's own descriptor is the only open one of that file,
+counted by the kernel for the inode itself. It therefore covers every
+process on the machine, in any namespace, by any name, open or mapped,
+including the port watcher and anything `/proc` hides. While a lease is held,
+any other open of the file by any name breaks it (the opener waits) and that
+shows when the swap checks. A lease is about one inode and only while it is
+held, so the swap binds everything to inodes:
+
+1. Holding the connection barrier and the exclusive SQLite lock, it checks
+   the digest, then hashes each old file through a descriptor and records
+   that descriptor's inode with the hash.
+2. It closes its SQLite connection (set not to checkpoint or remove the WAL
+   on close) and takes a lease on each of those files. A refused lease means
+   another holder somewhere: it refuses, nothing changed. Leases not
+   available also refuse.
+3. Holding the leases, it checks that each leased descriptor is the inode
+   that was hashed, hashes it again, and checks that the set of files at the
+   database's paths is unchanged: no file replaced (identical bytes in a new
+   inode count as replaced), removed or added (a new `-journal`, say).
+4. It records the old files in `/tmp` and in the marker, then checks the set
+   of files and the leases once more, and that each file has exactly one
+   name on its filesystem (its link count is 1). It refuses, removing the
+   marker it created, if anything differs.
+5. It removes exactly the leased files, runs the open-files scan, checks
+   that each removed file now has no name at all (link count 0), and checks
+   the leases again right before letting go. Any break or leftover name
+   fails the swap before anything new is copied in.
+
+#### The release proof
+
+The swap proves, per file, that nothing holds the removed files once it lets
+go of them. Two facts held together give that:
+
+- the leases were intact from before the removal to the instant of release,
+  so no process anywhere opened or mapped the files in between (an open by
+  any name breaks a lease, and a holder from before refuses one);
+- each removed file's link count was 0 before release. The link count is
+  kept by the filesystem itself and counts every name, including names in
+  directories the swap cannot read and in mounts it cannot see. With no
+  name left and no descriptor but the swap's own, nothing can open the file
+  again.
+
+Only then does the swap record the release as proven, in `/tmp` and in the
+marker. It does not measure free or used space for this: other files
+growing or shrinking on the same filesystem cannot fake or hide it.
+
+If the swap stops between removing the old files and recording that proof
+(a crash in that short window), the release is unproven. A rollback over
+that swap then relies on the open-files scan alone, which is complete only
+without `--allow-opaque-process`. So with that exception the rollback
+refuses. The site stays offline behind the marker, the off-server backup is
+untouched, and the next step is the owner's decision. Without the exception
+the full scan runs with the recorded inode ids as usual.
+
+#### What finish proves
+
+`finish` first runs the open-files scan and a quick lease check. It then
+hashes the database through a descriptor, records its inode, and runs
+`integrity_check`, which opens the file and so must come before any lease.
+Then it takes leases on the database and its side files. It checks that they
+are the same inodes, hashes the database again under the lease, removes the
+marker while holding the leases, and checks that the leases were not broken
+before letting go. If one was, it puts the marker back and refuses. The
+checks before the leases are bound to the file by inode and by the second
+hash. Exclusivity is only claimed from the leases to the marker's removal.
+
+Tests cover holders that the open-files scan cannot see: an open descriptor,
+a memory map, a side file, and a process in another mount namespace holding
+the database through a mount that is gone there. They also cover:
+
+- a late opener, both before and after the old files are removed (through
+  another name);
+- the database replaced by identical bytes;
+- a side file appearing after the checks;
+- leases not available;
+- a second name for the database, also in a directory nobody can read,
+  which refuses before anything is removed;
+- a name added during the removal, which fails the swap before the copy;
+- an interrupted swap with an unproven release, which refuses recovery with
+  the port watcher exception and runs it with a full scan;
+- a malformed release record;
+- a broken lease in `finish`.
 
 ### 7. Verify, then resume imports (owner approval)
 
@@ -298,6 +432,19 @@ After `finish` and removing the offline file:
 - If `/tmp` was lost (a restart), the marker keeps the site offline; restore
   from the off-server copy (step 3): upload it to `/tmp` over SSH, check its
   sha256 and digest, then the rollback command above.
+- Before removing the old files, `swap` records their device and inode in
+  `/tmp/bulletin-db-swap.lock.ids.json` (synced and read back; the swap
+  refuses, changing nothing, if it cannot) and in the marker (filled in once
+  the removal frees space on a full disk). A later rollback or `finish` reads
+  both, combines them and keeps checking for a descriptor of the old files,
+  whatever its path reads as. Either record alone is enough. If both are
+  missing, or either is corrupt or for another database, rollback and
+  `finish` refuse: keep the site offline and ask the owner how to proceed;
+  do not edit or remove the marker or the record by hand.
+- The records also say whether the swap proved the old files were released
+  (see "The release proof"). If it did not and the rollback needs
+  `--allow-opaque-process`, the rollback refuses: keep the site offline and
+  ask the owner how to proceed.
 
 ### Rehearsal (Dec 20, 2026, revised tools, synthetic data on a full disk)
 
@@ -325,7 +472,8 @@ the real app running:
 Still not covered: Render's disk and CPU speed (digest of about 950 MiB plus
 copying and two sha256 reads of about 400 MiB: estimated a few minutes of
 offline time), whether the Render Shell can read every process's open files
-(the read-only part 4 check), and uploading the off-server copy back over SSH.
+(checked Dec 22: all but Render's port watcher, which is handled as described
+in step 6), and uploading the off-server copy back over SSH.
 
 ### Rehearsal (Dec 19, 2026, synthetic data on a full disk; tools since revised)
 
