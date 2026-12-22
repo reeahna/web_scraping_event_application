@@ -205,7 +205,7 @@ _MOUNTINFO_DEV = re.compile(r"[0-9]+:[0-9]+")
 def _mount_devices(mountinfo: Path) -> set[str]:
     """The ``major:minor`` of every filesystem mounted in a mount namespace,
     from its ``/proc/<pid>/mountinfo``. Every line must have the kernel's full
-    format (mount id, parent id, major:minor, root, mount point, options,
+    format (mount id, parent id, major:minor, root, absolute mount point, options,
     optional fields, ``-``, type, source, super options); anything else, or
     an empty table, raises ValueError. Unreadable raises OSError."""
     devices = set()
@@ -219,7 +219,7 @@ def _mount_devices(mountinfo: Path) -> set[str]:
                 or not _MOUNTINFO_ID.fullmatch(fields[0])
                 or not _MOUNTINFO_ID.fullmatch(fields[1])
                 or not _MOUNTINFO_DEV.fullmatch(fields[2])
-                or not fields[3].startswith("/")
+                or not fields[3]  # usually a path; nsfs mounts show e.g. net:[4026532218]
                 or not fields[4].startswith("/")
                 or not all(fields[5:sep])
                 or not all(fields[sep + 1:sep + 4])):

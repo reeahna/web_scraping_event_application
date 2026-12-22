@@ -1041,7 +1041,7 @@ def test_refuses_when_the_approved_process_can_see_the_database_filesystem(opaqu
     "20 1 0:2 / /m rw - ext4\n",                      # missing source and options
     "20 1 0:x / /m rw - ext4 /dev/x rw\n",            # device not numeric
     "a 1 0:2 / /m rw - ext4 /dev/x rw\n",             # mount id not numeric
-    "20 1 0:2 m /m rw - ext4 /dev/x rw\n",            # root not absolute
+    "20 1 0:2 / m rw - ext4 /dev/x rw\n",             # mount point not absolute
     "20 1 0:2 / /m rw ext4 /dev/x rw\n",              # no separator
     "20 1 0:2 / /m rw - ext4 /dev/x \n",              # empty super options
     "20 1 0:2 / /m rw - ext4 /dev/x rw\n20 1 :2 / /n rw - ext4 /dev/y rw\n",
@@ -1145,8 +1145,12 @@ def test_parse_opaque():
             db_swap.parse_opaque(bad)
 
 
-def test_the_real_mount_table_parses():
+def test_the_real_mount_table_parses(tmp_path):
     assert db_swap._mount_devices(Path("/proc/self/mountinfo"))
+    nsfs = tmp_path / "mountinfo"  # as on a Docker host (CI runners)
+    nsfs.write_text("252 35 0:5 net:[4026532218] /run/docker/netns/a52f rw shared:188 "
+                    "- nsfs nsfs rw\n")
+    assert db_swap._mount_devices(nsfs) == {"0:5"}
 
 
 # --- a real descriptor kept from another mount namespace --------------------------
