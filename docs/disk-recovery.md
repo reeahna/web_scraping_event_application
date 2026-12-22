@@ -319,28 +319,78 @@ The open-files scan can only see what `/proc` shows. So the swap also asks
 the kernel directly. A write lease (`fcntl(F_SETLEASE, F_WRLCK)`) is granted
 only when the caller's own descriptor is the only open one of that file,
 counted by the kernel for the inode itself. It therefore covers every
-process on the machine, in any namespace, by any name, mapped or open,
+process on the machine, in any namespace, by any name, open or mapped,
 including the port watcher and anything `/proc` hides. While a lease is held,
 any other open of the file by any name breaks it (the opener waits) and that
-shows up when the swap checks.
+shows when the swap checks. A lease is about one inode and only while it is
+held, so the swap binds everything to inodes:
 
-`swap`, holding the connection barrier and the exclusive SQLite lock, checks
-the digest and hashes the old files. It then closes its SQLite connection
-(set not to checkpoint or remove the WAL on close, so the files stay as they
-are) and takes a lease on the database and every side file. If any lease is
-refused, another process has that file open somewhere: the swap refuses with
-nothing changed. It also refuses if leases are not available at all. Holding
-the leases it hashes the files again through its own descriptors and refuses
-unless they match, writes the record and the marker, removes the old files,
-and checks that no lease was broken before letting go. After the new file is
-linked in, and in `finish`, a lease is taken and released once more on the
-new file and its side files.
+1. Holding the connection barrier and the exclusive SQLite lock, it checks
+   the digest, then hashes each old file through a descriptor and records
+   that descriptor's inode with the hash.
+2. It closes its SQLite connection (set not to checkpoint or remove the WAL
+   on close) and takes a lease on each of those files. A refused lease means
+   another holder somewhere: it refuses, nothing changed. Leases not
+   available also refuse.
+3. Holding the leases, it checks that each leased descriptor is the inode
+   that was hashed, hashes it again, and checks that the set of files at the
+   database's paths is unchanged: no file replaced (identical bytes in a new
+   inode count as replaced), removed or added (a new `-journal`, say).
+4. It records the old files and the filesystem's hidden usage (below) in
+   `/tmp` and in the marker, then checks the set of files and the leases
+   once more and refuses, removing the marker it created, if anything
+   differs.
+5. It removes exactly the leased files, runs the open-files scan, and checks
+   the leases again right before letting go. Any break fails the swap before
+   anything new is copied in.
 
-Tests cover holders that the process scan cannot see: an open descriptor, a
-memory map, a side file, and a process in another mount namespace holding
-the database through a mount that is gone there. They also cover a late
-opener that breaks the lease during the swap, leases not available, and a
-file changed between the lock and the leases.
+#### The space proof
+
+Once the leases are released a lease can prove nothing more: the removed
+files have no name left to take one on. What can still be checked is space.
+A removed file that any process still holds keeps its blocks allocated with
+no name. `hidden_bytes()` is the filesystem's used space minus everything
+reachable by name from its mount point (hard links counted once, other
+filesystems skipped). The swap records it before removing the old files.
+After letting go of the leases it syncs and waits up to 20 seconds for it to
+come back within 8 KiB of that value. If it does not, some process still
+holds the old files: the swap fails before copying anything in and records
+that the release was not proven. Otherwise it records the release as proven.
+
+A rollback over an unfinished swap, and `finish`, require that proof. Either
+the record says the release was proven, or the hidden usage is back to what
+was recorded. Otherwise they refuse, the port watcher exception included. So
+an interrupted swap is never continued on the strength of the open-files
+scan alone. The 8 KiB allowance means an old file smaller than that (an empty
+WAL or journal) is not covered by this proof. It is covered by the leases up
+to their release.
+
+#### What finish proves
+
+`finish` first runs the open-files scan and a quick lease check. It then
+hashes the database through a descriptor, records its inode, and runs
+`integrity_check`, which opens the file and so must come before any lease.
+Then it takes leases on the database and its side files. It checks that they
+are the same inodes, hashes the database again under the lease, removes the
+marker while holding the leases, and checks that the leases were not broken
+before letting go. If one was, it puts the marker back and refuses. The
+checks before the leases are bound to the file by inode and by the second
+hash. Exclusivity is only claimed from the leases to the marker's removal.
+
+Tests cover holders that the open-files scan cannot see: an open descriptor,
+a memory map, a side file, and a process in another mount namespace holding
+the database through a mount that is gone there. They also cover:
+
+- a late opener, both before and after the old files are removed (through
+  another name);
+- the database replaced by identical bytes;
+- a side file appearing after the checks;
+- leases not available;
+- a holder left after the leases;
+- recovery without a valid or matching space proof;
+- a broken lease in `finish`;
+- the hidden-usage measure on a real filesystem with a removed file still
+  open.
 
 ### 7. Verify, then resume imports (owner approval)
 

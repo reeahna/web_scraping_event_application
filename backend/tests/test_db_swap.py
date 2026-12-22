@@ -106,7 +106,13 @@ def world(tmp_path, monkeypatch):
     monkeypatch.setattr(settings, "db_barrier_file", str(barrier))
     proc = tmp_path / "proc"
     (proc / "1" / "fd").mkdir(parents=True)
-    return {"live": live, "backup": backup, "compact": compact, "plan": plan,
+    # The space proof walks the database's whole filesystem; here that is the
+    # test machine's, so it is modelled: "hidden" is what it would report.
+    hidden = {"bytes": 0}
+    monkeypatch.setattr(db_swap, "fs_root", lambda target, proc_root="/proc": data)
+    monkeypatch.setattr(db_swap, "hidden_bytes", lambda root: hidden["bytes"])
+    monkeypatch.setattr(db_swap, "SPACE_WAIT_SECONDS", 0.2)
+    return {"hidden": hidden, "live": live, "backup": backup, "compact": compact, "plan": plan,
             "confirm": confirm, "offline": offline, "pause": pause, "proc": str(proc),
             "lock": str(scratch / "swap.lock"), "barrier": str(barrier), "tmp": tmp_path}
 
@@ -542,17 +548,52 @@ def test_a_connection_opened_during_the_swap_is_caught(world, monkeypatch):
     monkeypatch.setattr(db_swap, "exclusive_leases", recording_leases)
     monkeypatch.setattr(db_swap, "_write_marker", marker_then_late_connection)
     try:
-        with pytest.raises(db_swap.SwapFailed, match="lease broken on .*app.db"):
+        with pytest.raises(db_swap.SwapRefused, match="just before removing .*lease broken"):
             _swap(world, report=report)
     finally:
         started["proc"].kill()
         started["proc"].wait()
         os.unlink(Path(world["proc"]) / str(started["proc"].pid))
         time.sleep(0.1)
-    assert _marker(world).exists()
-    assert not world["live"].exists()
-    _rollback(world)
+    assert not _marker(world).exists()  # refused before removing anything
     assert db_swap.digest(world["live"]) == report["before_digest"]
+
+
+def test_an_open_of_the_old_file_after_its_removal_is_caught(world, monkeypatch):
+    """Through another name for the same inode, after the old files are gone:
+    the open breaks the lease, the swap fails before copying anything in."""
+    import time
+
+    alias = _alias(world)
+    real_scan = db_swap.open_handles
+    held, started = {}, {}
+    real_leases = db_swap.exclusive_leases
+
+    @contextlib.contextmanager
+    def recording_leases(paths):
+        with real_leases(paths) as fds:
+            held["fds"] = fds
+            yield fds
+
+    def scan(target, proc_root="/proc", allow_opaque=None, known_ids=frozenset()):
+        if not target.exists() and "proc" not in started:
+            started["proc"] = subprocess.Popen(
+                [sys.executable, "-c", "import os, sys, time; os.open(sys.argv[1], os.O_RDONLY); "
+                 "time.sleep(30)", str(alias)])
+            deadline = time.monotonic() + 10
+            while not db_swap.leases_broken(held["fds"]) and time.monotonic() < deadline:
+                time.sleep(0.05)
+        return real_scan(target, proc_root, allow_opaque, known_ids)
+
+    monkeypatch.setattr(db_swap, "exclusive_leases", recording_leases)
+    monkeypatch.setattr(db_swap, "open_handles", scan)
+    try:
+        with pytest.raises(db_swap.SwapFailed, match="lease broken on .*app.db"):
+            _swap(world)
+    finally:
+        started["proc"].kill()
+        started["proc"].wait()
+    assert _marker(world).exists() and not world["live"].exists()
 
 
 def test_cli(world, monkeypatch, capsys):
@@ -1240,12 +1281,25 @@ def _hold(w, path: Path, pid: str = "88") -> None:
     os.symlink(str(path), Path(w["proc"]) / pid / "fd" / "3")
 
 
-def _interrupted_swap(w, monkeypatch) -> None:
+def _interrupted_swap(w, monkeypatch, when: str = "install") -> None:
+    """Kill the swap after the old files are removed: before the new copy
+    ("install", the release already proven) or right after the removal,
+    still holding the leases ("unlink", nothing proven)."""
     def crash(*args, **kwargs):
         raise SwapCrash("killed after the old files were removed")
 
+    real_scan = db_swap.open_handles
+
+    def scan(target, *args, **kwargs):
+        if not target.exists():
+            crash()
+        return real_scan(target, *args, **kwargs)
+
     with monkeypatch.context() as m:
-        m.setattr(db_swap, "_install", crash)
+        if when == "install":
+            m.setattr(db_swap, "_install", crash)
+        else:
+            m.setattr(db_swap, "open_handles", scan)
         with pytest.raises(SwapCrash):
             _swap(w)
     assert _marker(w).exists() and not w["live"].exists()
@@ -1413,8 +1467,9 @@ def test_refuses_when_leases_are_not_available(world, monkeypatch):
 
 
 def test_refuses_when_a_file_changed_between_the_lock_and_the_leases(world, monkeypatch):
-    monkeypatch.setattr(db_swap, "_fd_sha256", lambda fd: "0" * 64)
-    with pytest.raises(db_swap.SwapRefused, match="changed after the checks"):
+    real = db_swap._hash_bound
+    monkeypatch.setattr(db_swap, "_hash_bound", lambda path: (real(path)[0], "0" * 64))
+    with pytest.raises(db_swap.SwapRefused, match="after the checks: .*app.db changed"):
         _swap(world)
     assert not _marker(world).exists()
     assert _count(world["live"]) == 10
@@ -1465,3 +1520,207 @@ def test_a_hidden_holder_in_another_mount_namespace_stops_the_swap(world, tmp_pa
         holder.kill()
         holder.wait()
     assert _count(world["live"]) == 10
+
+
+# --- the leased files are the checked files; the space proof -------------------------
+
+
+def _during_leases(monkeypatch, action):
+    """Run action right after the leases are taken."""
+    real = db_swap.exclusive_leases
+
+    @contextlib.contextmanager
+    def wrapped(paths):
+        with real(paths) as fds:
+            action()
+            yield fds
+
+    monkeypatch.setattr(db_swap, "exclusive_leases", wrapped)
+
+
+def _replace_with_identical_bytes(path: Path, data: bytes | None = None) -> None:
+    """Same bytes, new inode. Give data when the file is leased: reading it
+    would wait for the lease."""
+    copy = path.with_name(path.name + ".copy")
+    copy.write_bytes(path.read_bytes() if data is None else data)
+    os.replace(copy, path)
+
+
+def test_refuses_when_the_database_was_replaced_by_identical_bytes(world, monkeypatch):
+    real = db_swap._hash_bound
+
+    def hash_then_replace(path):
+        result = real(path)
+        if path == world["live"]:
+            _replace_with_identical_bytes(path)
+        return result
+
+    monkeypatch.setattr(db_swap, "_hash_bound", hash_then_replace)
+    with pytest.raises(db_swap.SwapRefused, match="not the file that was checked|replaced"):
+        _swap(world)
+    assert not _marker(world).exists()
+    assert _count(world["live"]) == 10
+
+
+def test_refuses_when_a_side_file_appears_after_the_checks(world, monkeypatch):
+    journal = Path(str(world["live"]) + "-journal")
+    _during_leases(monkeypatch, journal.touch)
+    with pytest.raises(db_swap.SwapRefused, match="-journal appeared"):
+        _swap(world)
+    assert not _marker(world).exists()
+    assert _count(world["live"]) == 10
+
+
+def test_refuses_when_the_database_is_replaced_just_before_removal(world, monkeypatch):
+    real_marker = db_swap._write_marker
+    data = world["live"].read_bytes()
+
+    def marker_then_replace(marker, state):
+        real_marker(marker, state)
+        _replace_with_identical_bytes(world["live"], data)
+
+    monkeypatch.setattr(db_swap, "_write_marker", marker_then_replace)
+    with pytest.raises(db_swap.SwapRefused, match="just before removing .*replaced"):
+        _swap(world)
+    assert not _marker(world).exists()  # it removes the marker it created
+    assert _count(world["live"]) == 10
+
+
+def _hidden_after_unlink(world, monkeypatch, held: int) -> None:
+    """From the old files' removal on, the filesystem reports held bytes with no name."""
+    real_unlink = Path.unlink
+
+    def unlink(self, *a, **k):
+        real_unlink(self, *a, **k)
+        if self == world["live"]:
+            world["hidden"]["bytes"] = held
+
+    monkeypatch.setattr(Path, "unlink", unlink)
+
+
+def test_a_holder_left_after_the_leases_fails_the_swap_before_the_copy(world, monkeypatch):
+    with monkeypatch.context() as m:
+        _hidden_after_unlink(world, m, 10 ** 6)
+        with pytest.raises(db_swap.SwapFailed, match="1000000 bytes .* still held"):
+            _swap(world)
+    assert _marker(world).exists() and not world["live"].exists()
+    record = json.loads(_ids_path(world).read_text())
+    assert record["released"] is False and record["hidden_before"] == 0
+    # Recovery waits for the space to come back.
+    with pytest.raises(db_swap.SwapRefused, match="still held"):
+        _rollback(world)
+    world["hidden"]["bytes"] = 0
+    _rollback(world)
+    _finish(world, sha=_sha(world["backup"]))
+    assert _count(world["live"]) == 10
+
+
+def test_a_completed_swap_records_the_release(world):
+    _swap(world)
+    assert json.loads(_ids_path(world).read_text())["released"] is True
+    assert json.loads(_marker(world).read_text())["released"] is True
+    world["hidden"]["bytes"] = 10 ** 6  # proven already; a later change is not the old files
+    _finish(world)
+
+
+def test_after_an_interruption_recovery_needs_the_space_proof(world, monkeypatch):
+    _interrupted_swap(world, monkeypatch, when="unlink")
+    assert json.loads(_ids_path(world).read_text())["released"] is False
+    world["hidden"]["bytes"] = 10 ** 6
+    with pytest.raises(db_swap.SwapRefused, match="still held"):
+        _rollback(world)
+    world["hidden"]["bytes"] = db_swap.HIDDEN_TOLERANCE  # within tolerance
+    _rollback(world)
+
+
+@pytest.mark.parametrize("record", [
+    {"hidden_before": None},           # no space proof recorded
+    {"hidden_before": "0"},            # malformed
+    {"released": "yes"},               # malformed
+])
+def test_recovery_refuses_without_a_valid_space_proof(world, monkeypatch, record):
+    _interrupted_swap(world, monkeypatch, when="unlink")
+    _marker(world).write_text("")
+    data = json.loads(_ids_path(world).read_text())
+    for key, value in record.items():
+        if value is None:
+            data.pop(key, None)
+        else:
+            data[key] = value
+    _ids_path(world).write_text(json.dumps(data))
+    with pytest.raises(db_swap.SwapRefused, match="space proof|not a valid record"):
+        _rollback(world)
+
+
+def test_recovery_refuses_when_the_records_disagree(world, monkeypatch):
+    _interrupted_swap(world, monkeypatch)
+    data = json.loads(_ids_path(world).read_text())
+    data["hidden_before"] = 12345
+    _ids_path(world).write_text(json.dumps(data))
+    with pytest.raises(db_swap.SwapRefused, match="disagree"):
+        _rollback(world)
+
+
+def test_finish_puts_the_marker_back_if_its_lease_breaks(world, monkeypatch):
+    _swap(world)
+    calls = {"n": 0}
+    real = db_swap.leases_broken
+
+    def broken_in_finish(fds):
+        calls["n"] += 1
+        return [str(world["live"])] if calls["n"] >= 2 else real(fds)
+
+    monkeypatch.setattr(db_swap, "leases_broken", broken_in_finish)
+    with pytest.raises(db_swap.SwapRefused, match="while finishing; the marker was put back"):
+        _finish(world)
+    assert _marker(world).exists()
+
+
+def test_finish_refuses_a_replaced_file(world, monkeypatch):
+    _swap(world)
+    real = db_swap.integrity_ok
+
+    def check_then_replace(path):
+        result = real(path)
+        _replace_with_identical_bytes(world["live"])
+        return result
+
+    monkeypatch.setattr(db_swap, "integrity_ok", check_then_replace)
+    with pytest.raises(db_swap.SwapRefused, match="replaced"):
+        _finish(world)
+    assert _marker(world).exists()
+
+
+# --- the space proof on a real filesystem ----------------------------------------------
+
+
+@pytest.mark.skipif(not _can_unshare(), reason="needs root to mount a filesystem")
+def test_hidden_bytes_sees_a_removed_file_that_is_still_open(tmp_path, monkeypatch):
+    monkeypatch.setattr(db_swap, "SPACE_WAIT_SECONDS", 1)
+    mnt = tmp_path / "fs"
+    mnt.mkdir()
+    subprocess.run(["mount", "-t", "tmpfs", "-o", "size=64m", "tmpfs", str(mnt)], check=True)
+    holder = None
+    try:
+        (mnt / "sub").mkdir()
+        db = mnt / "sub" / "app.db"
+        db.write_bytes(os.urandom(4 * 1024 * 1024))
+        assert db_swap.fs_root(db) == mnt
+        before = db_swap.hidden_bytes(mnt)
+        holder = _hidden_holder(db)
+        db.unlink()
+        assert db_swap.hidden_bytes(mnt) - before >= 4 * 1024 * 1024
+        assert db_swap._space_released(mnt, before) >= 4 * 1024 * 1024
+        holder.kill()
+        holder.wait()
+        holder = None
+        assert db_swap._space_released(mnt, before) == 0
+    finally:
+        if holder is not None:
+            holder.kill()
+            holder.wait()
+        subprocess.run(["umount", "-l", str(mnt)], check=False)
+
+
+def test_mount_point_escapes():
+    assert db_swap._unescape_mount(r"/data/with\040space") == "/data/with space"

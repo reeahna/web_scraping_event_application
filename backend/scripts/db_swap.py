@@ -585,6 +585,38 @@ def exclusive_lock(target: Path) -> sqlite3.Connection:
 # --- kernel leases: no other open descriptor anywhere ---------------------------
 
 
+def _identity(st: os.stat_result) -> tuple[int, int]:
+    return (st.st_dev, st.st_ino)
+
+
+def _hash_bound(path: Path) -> tuple[tuple[int, int], str]:
+    """sha256 of a file together with the identity of the very inode read."""
+    fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW)
+    try:
+        return _identity(os.fstat(fd)), _fd_sha256(fd)
+    finally:
+        os.close(fd)
+
+
+def _same_files(expected: dict[Path, tuple[int, int]], candidates: list[Path]) -> list[str]:
+    """Differences between the files now at the candidate paths and the
+    expected {path: identity}: a file replaced (even by identical bytes, as a
+    new inode), removed, or added."""
+    problems = []
+    for path in candidates:
+        try:
+            now = _identity(os.lstat(path))
+        except FileNotFoundError:
+            if path in expected:
+                problems.append(f"{path} disappeared")
+            continue
+        if path not in expected:
+            problems.append(f"{path} appeared")
+        elif now != expected[path]:
+            problems.append(f"{path} was replaced")
+    return problems
+
+
 def _fd_sha256(fd: int) -> str:
     digest = hashlib.sha256()
     offset = 0
@@ -705,10 +737,12 @@ def _decode_ids(raw: object) -> frozenset[tuple[int, int]]:
     return frozenset(ids)
 
 
-def _save_ids(path: Path, target: Path, ids: frozenset[tuple[int, int]]) -> None:
+def _save_ids(path: Path, target: Path, ids: frozenset[tuple[int, int]],
+              **extra: object) -> None:
     """Durably record the old files' ids for ``target`` (write, fsync, rename,
-    directory fsync), then read the record back and compare."""
-    record = {"target": str(target), "ids": _encode_ids(ids)}
+    directory fsync), then read the record back and compare. ``extra`` adds
+    the space proof fields (hidden_before, released)."""
+    record = {"target": str(target), "ids": _encode_ids(ids), **extra}
     staging = path.with_name(path.name + ".new")
     with open(staging, "w") as fh:
         fh.write(json.dumps(record) + "\n")
@@ -721,13 +755,33 @@ def _save_ids(path: Path, target: Path, ids: frozenset[tuple[int, int]]) -> None
 
 
 def _recorded_ids(target: Path, marker: Path, ids_path: Path) -> frozenset[tuple[int, int]]:
-    """The old files' ids recorded by an unfinished swap or rollback of
-    ``target``: from the marker and the /tmp record, combined. Either may be
-    missing (the marker can be left empty on a full disk; /tmp is cleared by
-    a restart), but not both, and neither may be unreadable, corrupt or for
-    another database. Refuses otherwise, so a later rollback or finish never
-    runs without them."""
+    return _recorded(target, marker, ids_path)["ids"]
+
+
+def _proof_fields(source: dict, where: str, into: dict) -> None:
+    hidden = source.get("hidden_before")
+    if hidden is not None:
+        if type(hidden) is not int:
+            raise ValueError(f"bad hidden_before in {where}")
+        if into["hidden_before"] is not None and into["hidden_before"] != hidden:
+            raise ValueError("the marker and the /tmp record disagree on hidden_before")
+        into["hidden_before"] = hidden
+    released = source.get("released", False)
+    if type(released) is not bool:
+        raise ValueError(f"bad released in {where}")
+    into["released"] = into["released"] or released
+
+
+def _recorded(target: Path, marker: Path, ids_path: Path) -> dict:
+    """What an unfinished swap or rollback of ``target`` recorded, from the
+    marker and the /tmp record combined: the old files' ids, the filesystem's
+    hidden usage before they were removed, and whether their release was
+    proven. Either source may be missing (the marker can be left empty on a
+    full disk; /tmp is cleared by a restart), but not both, and neither may
+    be unreadable, corrupt or for another database. Refuses otherwise, so a
+    later rollback or finish never runs without them."""
     found: set[tuple[int, int]] = set()
+    proof: dict = {"hidden_before": None, "released": False}
     sources = []
     try:
         text = marker.read_text()
@@ -737,7 +791,8 @@ def _recorded_ids(target: Path, marker: Path, ids_path: Path) -> frozenset[tuple
         try:
             state = json.loads(text)
             found |= _decode_ids(state["old_ids"])
-        except (ValueError, KeyError, TypeError) as exc:
+            _proof_fields(state, str(marker), proof)
+        except (ValueError, KeyError, TypeError, AttributeError) as exc:
             raise SwapRefused(f"{marker} has no valid record of the old files: {exc}") from exc
         sources.append(str(marker))
     if ids_path.exists():
@@ -746,6 +801,7 @@ def _recorded_ids(target: Path, marker: Path, ids_path: Path) -> frozenset[tuple
             if record.get("target") != str(target):
                 raise ValueError(f"it is for {record.get('target')!r}")
             found |= _decode_ids(record.get("ids"))
+            _proof_fields(record, str(ids_path), proof)
         except (OSError, ValueError, AttributeError) as exc:
             raise SwapRefused(f"{ids_path} is not a valid record for {target}: {exc}") from exc
         sources.append(str(ids_path))
@@ -753,7 +809,93 @@ def _recorded_ids(target: Path, marker: Path, ids_path: Path) -> frozenset[tuple
         raise SwapRefused(
             f"the unfinished swap's record of the old files is missing ({marker} is empty "
             f"and {ids_path} is gone); see docs/disk-recovery.md, Rollback")
-    return frozenset(found)
+    return {"ids": frozenset(found), **proof}
+
+
+# --- space proof: nothing anywhere still holds the removed files -------------------
+
+HIDDEN_TOLERANCE = 8 * 1024
+SPACE_WAIT_SECONDS = 20
+
+
+def _unescape_mount(path: str) -> str:
+    return re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), path)
+
+
+def fs_root(target: Path, proc_root: str = "/proc") -> Path:
+    """The mount point of the filesystem holding the database (from this
+    process's mount table; the deepest one with the same device)."""
+    st = os.stat(target.parent)
+    device = f"{os.major(st.st_dev)}:{os.minor(st.st_dev)}"
+    best = None
+    for line in (Path(proc_root) / "self" / "mountinfo").read_text().splitlines():
+        fields = line.split(" ")
+        if len(fields) > 4 and fields[2] == device:
+            point = Path(_unescape_mount(fields[4]))
+            inside = target.parent.resolve() == point or point in target.parent.resolve().parents
+            if inside and (best is None or len(str(point)) > len(str(best))):
+                best = point
+    if best is None:
+        raise SwapRefused(f"cannot find the mount point of {target.parent} ({device})")
+    return best
+
+
+def hidden_bytes(root: Path) -> int:
+    """Space the filesystem uses beyond every file and directory that has a
+    name on it: (blocks - free blocks) minus the allocated size of everything
+    reachable from its root, hard links counted once. Its own metadata keeps
+    this steady; a removed file that some process (any process, in any
+    namespace) still holds open or mapped keeps its blocks allocated with no
+    name, so it shows up here until that process lets go."""
+    st = os.statvfs(root)
+    used = (st.f_blocks - st.f_bfree) * st.f_frsize
+    device = os.lstat(root).st_dev
+    seen: set[int] = set()
+    visible = 0
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = [d for d in dirnames
+                       if os.lstat(os.path.join(dirpath, d)).st_dev == device]
+        for name in (".", *dirnames, *filenames):
+            try:
+                entry = os.lstat(os.path.join(dirpath, name))
+            except FileNotFoundError:
+                continue
+            if entry.st_dev == device and entry.st_ino not in seen:
+                seen.add(entry.st_ino)
+                visible += entry.st_blocks * 512
+    return used - visible
+
+
+def _space_released(root: Path, hidden_before: int) -> int:
+    """0 once the hidden usage is back to what it was before the old files
+    were removed (after syncing, waiting up to SPACE_WAIT_SECONDS for the
+    filesystem to free their blocks); otherwise the bytes still held."""
+    deadline = time.monotonic() + SPACE_WAIT_SECONDS
+    while True:
+        os.sync()
+        held = hidden_bytes(root) - hidden_before
+        if held <= HIDDEN_TOLERANCE:
+            return 0
+        if time.monotonic() >= deadline:
+            return held
+        time.sleep(0.5)
+
+
+def _require_released(target: Path, record: dict, proc_root: str) -> None:
+    """For a rollback over an unfinished swap, and for finish: the files that
+    swap removed must provably be held by nobody. Either the swap proved it
+    when it let go of them (released), or the filesystem's hidden usage is
+    back to what it was before they were removed. A lease cannot prove this
+    any more: the removed files have no name to take one on."""
+    if record["released"]:
+        return
+    if record["hidden_before"] is None:
+        raise SwapRefused("the unfinished swap recorded no space proof; the removed files "
+                          "may still be held; see docs/disk-recovery.md, Rollback")
+    held = _space_released(fs_root(target, proc_root), record["hidden_before"])
+    if held:
+        raise SwapRefused(f"{held} bytes of the removed files are still held by some "
+                          "process; wait for it to let go, then retry")
 
 
 def _unexpected_files(target: Path) -> list[str]:
@@ -843,7 +985,11 @@ def swap(*, source: Path, expected_sha: str, target: Path, report: dict | None,
                 raise SwapRefused(f"{target} is missing")
         # A rollback over an unfinished swap keeps checking for the files
         # that swap removed.
-        prior = _recorded_ids(target, marker, ids_path) if marker.exists() else frozenset()
+        prior = frozenset()
+        if marker.exists():
+            record = _recorded(target, marker, ids_path)
+            _require_released(target, record, proc_root)
+            prior = record["ids"]
         _require_no_holders(target, proc_root, allow_opaque, prior)
 
         lock = exclusive_lock(target) if target.exists() else None
@@ -868,7 +1014,7 @@ def swap(*, source: Path, expected_sha: str, target: Path, report: dict | None,
             old_ids = file_ids(target) | prior
             _require_no_holders(target, proc_root, allow_opaque, old_ids)
             present = [path for path in old_files if path.exists()]
-            hashed = {path: sha256(path) for path in present}  # under the SQLite lock
+            hashed = {path: _hash_bound(path) for path in present}  # under the SQLite lock
             if lock is not None:
                 lock.close()  # our own descriptors would block the leases
                 lock = None
@@ -878,34 +1024,52 @@ def swap(*, source: Path, expected_sha: str, target: Path, report: dict | None,
             if lock is not None:
                 lock.close()
             raise
+        identities = {path: ident for path, (ident, _) in hashed.items()}
         with leases:
             # Nothing else has these files open anywhere, and any open from now
-            # on breaks a lease. They must be exactly as checked under the lock.
-            changed = [str(p) for p, fd in fds.items() if _fd_sha256(fd) != hashed[p]]
-            if changed:
-                raise SwapRefused("changed after the checks: " + ", ".join(changed)
+            # on breaks a lease. The leased inodes must be the very ones hashed
+            # under the lock, with the same bytes, and the set of files the same.
+            problems = [f"{p} is not the file that was checked" for p, fd in fds.items()
+                        if _identity(os.fstat(fd)) != identities[p]]
+            problems += [f"{p} changed" for p, fd in fds.items() if _fd_sha256(fd) != hashed[p][1]]
+            problems += _same_files(identities, old_files)
+            if problems:
+                raise SwapRefused("after the checks: " + "; ".join(problems)
                                   + "; nothing was changed")
+            root = fs_root(target, proc_root)
+            hidden_before = hidden_bytes(root)
             state = {"started": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
                      "source": str(source), "sha256": expected_sha, "rollback": rollback,
-                     "old_ids": _encode_ids(old_ids)}
+                     "old_ids": _encode_ids(old_ids), "hidden_before": hidden_before,
+                     "released": False}
             try:
-                _save_ids(ids_path, target, old_ids)
+                _save_ids(ids_path, target, old_ids, hidden_before=hidden_before,
+                          released=False)
             except (OSError, ValueError) as exc:
                 raise SwapRefused(
                     f"cannot record the old files in {ids_path}: {exc}; nothing was changed"
                 ) from exc
-            if not marker.exists():
+            created_marker = not marker.exists()
+            if created_marker:
                 try:
                     _write_marker(marker, state)
                 except OSError as exc:
                     raise SwapRefused(
                         f"cannot create {marker}: {exc}; nothing was changed"
                     ) from exc
+            # Last look before removing anything: same files, same inodes.
+            problems = _same_files(identities, old_files) + [
+                f"lease broken on {b}" for b in leases_broken(fds)]
+            if problems:
+                if created_marker:
+                    marker.unlink()
+                    _fsync_dir(marker.parent)
+                raise SwapRefused("just before removing the old files: " + "; ".join(problems)
+                                  + "; nothing was changed")
             # From here on the marker keeps the app offline, also across a restart.
             try:
-                for path in old_files:
-                    if path.exists():
-                        path.unlink()
+                for path in present:
+                    path.unlink()
             except OSError as exc:
                 raise SwapFailed(f"removing the old files failed: {exc}") from exc
             # Still holding the leases: an open of the old files by any name
@@ -915,12 +1079,25 @@ def swap(*, source: Path, expected_sha: str, target: Path, report: dict | None,
                 late = open_handles(target, proc_root, allow_opaque, old_ids)
             except SwapRefused as exc:
                 raise SwapFailed(f"cannot recheck open files: {exc}") from exc
+            broken += [b for b in leases_broken(fds) if b not in broken]  # right before release
             if broken or late:
                 raise SwapFailed(
                     "a process opened the database during the swap: "
                     + "; ".join([*(f"lease broken on {b}" for b in broken), *late])
                     + ". Nothing new was copied in; stop that process, then roll back"
                 )
+        # The leases are gone and so are the names. Whatever might have opened
+        # the files in the last instant would now keep their blocks allocated.
+        held = _space_released(root, hidden_before)
+        if held:
+            raise SwapFailed(
+                f"{held} bytes of the removed files are still held by some process. "
+                "Nothing new was copied in; once it lets go, roll back")
+        state["released"] = True
+        try:
+            _save_ids(ids_path, target, old_ids, hidden_before=hidden_before, released=True)
+        except (OSError, ValueError) as exc:
+            raise SwapFailed(f"cannot record the release in {ids_path}: {exc}") from exc
         with contextlib.suppress(OSError):  # on a full disk the marker was left empty
             marker.write_text(json.dumps(state) + "\n")
         try:
@@ -950,25 +1127,48 @@ def finish(*, target: Path, expected_sha: str, proc_root: str = "/proc",
     with swap_lock(lock_path), connection_barrier():
         if not marker.exists():
             raise SwapRefused(f"{marker} does not exist; there is nothing to finish")
-        recorded = _recorded_ids(target, marker, ids_path)
+        record = _recorded(target, marker, ids_path)
+        recorded = record["ids"]
         problems = _switches_on(settle=False)[:1]  # offline mode must still be on
         if problems:
             raise SwapRefused(problems[0])
         if not target.exists():
             raise SwapRefused(f"{target} is missing; roll back instead")
+        _require_released(target, record, proc_root)
         _require_no_holders(target, proc_root, allow_opaque, recorded)
-        _require_unopened([p for p in (target, *(Path(str(target) + x) for x in SIDE_FILES))
-                           if p.exists()])
-        actual = stable_sha256(target)
+        side = [Path(str(target) + x) for x in SIDE_FILES]
+        _require_unopened([p for p in (target, *side) if p.exists()])
+        require_standalone(target)  # data in a WAL or journal is not covered by the sha256
+        ident, actual = _hash_bound(target)
         if actual != expected_sha:
             raise SwapRefused(f"{target} has sha256 {actual}, not the approved {expected_sha}")
-        check = integrity_ok(target)
+        check = integrity_ok(target)  # opens the file, so before the leases below
         if check != "ok":
             raise SwapRefused(f"integrity_check: {check}; roll back instead")
-        if stable_sha256(target) != expected_sha:
-            raise SwapRefused(f"{target} changed while it was being checked")
-        marker.unlink()
-        _fsync_dir(target.parent)
+        require_standalone(target)
+        files = [p for p in (target, *side) if p.exists()]  # integrity_check may add -shm
+        identities = {p: _identity(os.lstat(p)) for p in files}
+        if identities[target] != ident:
+            raise SwapRefused(f"{target} was replaced while it was being checked")
+        with exclusive_leases(files) as fds:
+            # From here until the marker is gone nothing else may open them.
+            problems = _same_files(identities, [target, *side])
+            problems += [f"{p} is not the file that was checked" for p, fd in fds.items()
+                         if _identity(os.fstat(fd)) != identities[p]]
+            if _fd_sha256(fds[target]) != expected_sha:
+                problems.append(f"{target} changed while it was being checked")
+            if problems:
+                raise SwapRefused("; ".join(problems))
+            marker.unlink()
+            _fsync_dir(target.parent)
+            broken = leases_broken(fds)  # right before release
+            if broken:
+                _write_marker(marker, {"finish_interrupted": True,
+                                       "old_ids": _encode_ids(recorded),
+                                       "hidden_before": record["hidden_before"],
+                                       "released": record["released"]})
+                raise SwapRefused("a process opened " + ", ".join(broken)
+                                  + " while finishing; the marker was put back")
         with contextlib.suppress(FileNotFoundError):
             ids_path.unlink()
         return {"target": str(target), "integrity_check": check, "sha256": actual}
