@@ -600,6 +600,80 @@ def _write_marker(marker: Path, state: dict) -> None:
         raise
 
 
+def _ids_file(lock_path: str | None) -> Path:
+    """Where the old files' device and inode are recorded during a swap: next
+    to the swap lock in /tmp, a different filesystem from the database, so it
+    can be written when the database's disk is full."""
+    return Path((lock_path or SWAP_LOCK_FILE) + ".ids.json")
+
+
+def _encode_ids(ids: frozenset[tuple[int, int]]) -> list[list[int]]:
+    return sorted([dev, ino] for dev, ino in ids)
+
+
+def _decode_ids(raw: object) -> frozenset[tuple[int, int]]:
+    if not isinstance(raw, list):
+        raise ValueError("no list of inodes")
+    ids = set()
+    for item in raw:
+        if (not isinstance(item, list) or len(item) != 2
+                or not all(type(n) is int and n >= 0 for n in item)):
+            raise ValueError(f"bad inode record {item!r}")
+        ids.add((item[0], item[1]))
+    return frozenset(ids)
+
+
+def _save_ids(path: Path, target: Path, ids: frozenset[tuple[int, int]]) -> None:
+    """Durably record the old files' ids for ``target`` (write, fsync, rename,
+    directory fsync), then read the record back and compare."""
+    record = {"target": str(target), "ids": _encode_ids(ids)}
+    staging = path.with_name(path.name + ".new")
+    with open(staging, "w") as fh:
+        fh.write(json.dumps(record) + "\n")
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(staging, path)
+    _fsync_dir(path.parent)
+    if _decode_ids(json.loads(path.read_text()).get("ids")) != ids:
+        raise OSError(f"{path} does not read back as written")
+
+
+def _recorded_ids(target: Path, marker: Path, ids_path: Path) -> frozenset[tuple[int, int]]:
+    """The old files' ids recorded by an unfinished swap or rollback of
+    ``target``: from the marker and the /tmp record, combined. Either may be
+    missing (the marker can be left empty on a full disk; /tmp is cleared by
+    a restart), but not both, and neither may be unreadable, corrupt or for
+    another database. Refuses otherwise, so a later rollback or finish never
+    runs without them."""
+    found: set[tuple[int, int]] = set()
+    sources = []
+    try:
+        text = marker.read_text()
+    except OSError as exc:
+        raise SwapRefused(f"cannot read {marker}: {exc}") from exc
+    if text.strip():
+        try:
+            state = json.loads(text)
+            found |= _decode_ids(state["old_ids"])
+        except (ValueError, KeyError, TypeError) as exc:
+            raise SwapRefused(f"{marker} has no valid record of the old files: {exc}") from exc
+        sources.append(str(marker))
+    if ids_path.exists():
+        try:
+            record = json.loads(ids_path.read_text())
+            if record.get("target") != str(target):
+                raise ValueError(f"it is for {record.get('target')!r}")
+            found |= _decode_ids(record.get("ids"))
+        except (OSError, ValueError, AttributeError) as exc:
+            raise SwapRefused(f"{ids_path} is not a valid record for {target}: {exc}") from exc
+        sources.append(str(ids_path))
+    if not sources:
+        raise SwapRefused(
+            f"the unfinished swap's record of the old files is missing ({marker} is empty "
+            f"and {ids_path} is gone); see docs/disk-recovery.md, Rollback")
+    return frozenset(found)
+
+
 def _unexpected_files(target: Path) -> list[str]:
     return [str(p) for p in (Path(str(target) + s) for s in ("", *SIDE_FILES)) if p.exists()]
 
@@ -653,6 +727,7 @@ def swap(*, source: Path, expected_sha: str, target: Path, report: dict | None,
     of an interrupted swap and with the target missing."""
     marker = Path(str(target) + MARKER_SUFFIX)
     staging = Path(str(target) + STAGING_SUFFIX)
+    ids_path = _ids_file(lock_path)
     with swap_lock(lock_path), connection_barrier():
         problems = _switches_on()
         if problems:
@@ -680,7 +755,10 @@ def swap(*, source: Path, expected_sha: str, target: Path, report: dict | None,
                 raise SwapRefused(f"{staging} exists: an earlier swap left a partial copy")
             if not target.exists():
                 raise SwapRefused(f"{target} is missing")
-        _require_no_holders(target, proc_root, allow_opaque)
+        # A rollback over an unfinished swap keeps checking for the files
+        # that swap removed.
+        prior = _recorded_ids(target, marker, ids_path) if marker.exists() else frozenset()
+        _require_no_holders(target, proc_root, allow_opaque, prior)
 
         lock = exclusive_lock(target) if target.exists() else None
         try:
@@ -701,10 +779,17 @@ def swap(*, source: Path, expected_sha: str, target: Path, report: dict | None,
                     f"after removing the old files {free_after} bytes would be free, not "
                     f"enough for a {size}-byte database plus {spare} spare; nothing was changed"
                 )
-            old_ids = file_ids(target)
+            old_ids = file_ids(target) | prior
             _require_no_holders(target, proc_root, allow_opaque, old_ids)
             state = {"started": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-                     "source": str(source), "sha256": expected_sha, "rollback": rollback}
+                     "source": str(source), "sha256": expected_sha, "rollback": rollback,
+                     "old_ids": _encode_ids(old_ids)}
+            try:
+                _save_ids(ids_path, target, old_ids)
+            except (OSError, ValueError) as exc:
+                raise SwapRefused(
+                    f"cannot record the old files in {ids_path}: {exc}; nothing was changed"
+                ) from exc
             if not marker.exists():
                 try:
                     _write_marker(marker, state)
@@ -759,15 +844,17 @@ def finish(*, target: Path, expected_sha: str, proc_root: str = "/proc",
     is exactly the approved one: same sha256, nothing in a WAL or journal
     beside it, integrity_check ok, nobody holding it."""
     marker = Path(str(target) + MARKER_SUFFIX)
+    ids_path = _ids_file(lock_path)
     with swap_lock(lock_path), connection_barrier():
         if not marker.exists():
             raise SwapRefused(f"{marker} does not exist; there is nothing to finish")
+        recorded = _recorded_ids(target, marker, ids_path)
         problems = _switches_on(settle=False)[:1]  # offline mode must still be on
         if problems:
             raise SwapRefused(problems[0])
         if not target.exists():
             raise SwapRefused(f"{target} is missing; roll back instead")
-        _require_no_holders(target, proc_root, allow_opaque)
+        _require_no_holders(target, proc_root, allow_opaque, recorded)
         actual = stable_sha256(target)
         if actual != expected_sha:
             raise SwapRefused(f"{target} has sha256 {actual}, not the approved {expected_sha}")
@@ -778,6 +865,8 @@ def finish(*, target: Path, expected_sha: str, proc_root: str = "/proc",
             raise SwapRefused(f"{target} changed while it was being checked")
         marker.unlink()
         _fsync_dir(target.parent)
+        with contextlib.suppress(FileNotFoundError):
+            ids_path.unlink()
         return {"target": str(target), "integrity_check": check, "sha256": actual}
 
 

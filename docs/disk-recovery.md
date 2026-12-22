@@ -306,8 +306,10 @@ The scan also matches open files by device and inode, not just by path, so a
 readable descriptor of the database whose path reads differently (from another
 mount namespace) still blocks the swap. The swap records the old files'
 device and inode before removing them and keeps checking for those after the
-removal and after the new file is in place. Tests reproduce both with a real
-namespace.
+removal and after the new file is in place, and records them durably for a
+later rollback or `finish` (see Rollback). Tests reproduce the path alias
+with a real namespace, and an interrupted swap followed by a separate
+rollback and `finish` with a retained alias.
 
 What the tool itself cannot rule out: a descriptor for the database that the
 opaque process holds without a mount (inherited or passed in). The exclusive
@@ -346,6 +348,15 @@ After `finish` and removing the offline file:
 - If `/tmp` was lost (a restart), the marker keeps the site offline; restore
   from the off-server copy (step 3): upload it to `/tmp` over SSH, check its
   sha256 and digest, then the rollback command above.
+- Before removing the old files, `swap` records their device and inode in
+  `/tmp/bulletin-db-swap.lock.ids.json` (synced and read back; the swap
+  refuses, changing nothing, if it cannot) and in the marker (filled in once
+  the removal frees space on a full disk). A later rollback or `finish` reads
+  both, combines them and keeps checking for a descriptor of the old files,
+  whatever its path reads as. Either record alone is enough. If both are
+  missing, or either is corrupt or for another database, rollback and
+  `finish` refuse: keep the site offline and ask the owner how to proceed;
+  do not edit or remove the marker or the record by hand.
 
 ### Rehearsal (Dec 20, 2026, revised tools, synthetic data on a full disk)
 

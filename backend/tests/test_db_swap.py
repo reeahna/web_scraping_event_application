@@ -1196,3 +1196,125 @@ def test_a_descriptor_kept_after_its_mount_is_gone_is_still_found(tmp_path):
             child.kill()
             child.wait()
         subprocess.run(["umount", "-l", str(mnt)], check=False)
+
+
+# --- the old files' inodes survive an interrupted swap -------------------------------
+
+
+def _ids_path(w) -> Path:
+    return Path(w["lock"] + ".ids.json")
+
+
+def _alias(w) -> Path:
+    """A second name for the live database outside its folder, so the inode
+    outlives the swap's unlink (as a descriptor kept through another mount
+    would)."""
+    alias_dir = w["tmp"] / "data-alias"
+    alias_dir.mkdir()
+    alias = alias_dir / "other-name.db"
+    os.link(w["live"], alias)
+    return alias
+
+
+def _hold(w, path: Path, pid: str = "88") -> None:
+    (Path(w["proc"]) / pid / "fd").mkdir(parents=True, exist_ok=True)
+    os.symlink(str(path), Path(w["proc"]) / pid / "fd" / "3")
+
+
+def _interrupted_swap(w, monkeypatch) -> None:
+    def crash(*args, **kwargs):
+        raise SwapCrash("killed after the old files were removed")
+
+    with monkeypatch.context() as m:
+        m.setattr(db_swap, "_install", crash)
+        with pytest.raises(SwapCrash):
+            _swap(w)
+    assert _marker(w).exists() and not w["live"].exists()
+
+
+class SwapCrash(BaseException):
+    pass
+
+
+def test_the_swap_records_the_old_files_before_removing_them(world, monkeypatch):
+    before = db_swap.file_ids(world["live"])
+    _interrupted_swap(world, monkeypatch)
+    record = json.loads(_ids_path(world).read_text())
+    assert record["target"] == str(world["live"])
+    assert before <= db_swap._decode_ids(record["ids"])
+    state = json.loads(_marker(world).read_text())
+    assert db_swap._decode_ids(state["old_ids"]) == db_swap._decode_ids(record["ids"])
+
+
+def test_rollback_after_an_interruption_finds_a_retained_alias(world, monkeypatch):
+    alias = _alias(world)
+    _interrupted_swap(world, monkeypatch)
+    _hold(world, alias)
+    with pytest.raises(db_swap.SwapRefused, match="pid 88 has .*same file as the database"):
+        _rollback(world)
+    (Path(world["proc"]) / "88" / "fd" / "3").unlink()
+    _rollback(world)
+    _finish(world, sha=_sha(world["backup"]))
+    assert _count(world["live"]) == 10
+    assert not _ids_path(world).exists()
+
+
+@pytest.mark.parametrize("lost", ["marker", "tmp"])
+def test_either_record_alone_is_enough(world, monkeypatch, lost):
+    alias = _alias(world)
+    _interrupted_swap(world, monkeypatch)
+    if lost == "marker":
+        _marker(world).write_text("")  # as left on a full disk
+    else:
+        _ids_path(world).unlink()  # as after a restart cleared /tmp
+    _hold(world, alias)
+    with pytest.raises(db_swap.SwapRefused, match="same file as the database"):
+        _rollback(world)
+
+
+def test_finish_finds_a_retained_alias_of_the_old_file(world):
+    alias = _alias(world)
+    _swap(world)
+    _hold(world, alias)
+    with pytest.raises(db_swap.SwapRefused, match="pid 88 has .*same file as the database"):
+        _finish(world)
+    assert _marker(world).exists()
+
+
+def test_refuses_when_both_records_are_missing(world, monkeypatch):
+    _interrupted_swap(world, monkeypatch)
+    _marker(world).write_text("")
+    _ids_path(world).unlink()
+    with pytest.raises(db_swap.SwapRefused, match="record of the old files is missing"):
+        _rollback(world)
+    with pytest.raises(db_swap.SwapRefused, match="record of the old files is missing"):
+        _finish(world)
+
+
+@pytest.mark.parametrize("where,content", [
+    ("tmp", "{not json"),
+    ("tmp", json.dumps({"target": "/elsewhere/app.db", "ids": [[1, 2]]})),
+    ("tmp", json.dumps({"target": "TARGET", "ids": [[1, "2"]]})),
+    ("tmp", json.dumps({"target": "TARGET", "ids": "1:2"})),
+    ("marker", "{not json"),
+    ("marker", json.dumps({"started": "x"})),
+    ("marker", json.dumps({"old_ids": [[1, -2]]})),
+])
+def test_refuses_on_a_corrupt_or_foreign_record(world, monkeypatch, where, content):
+    _interrupted_swap(world, monkeypatch)
+    path = _ids_path(world) if where == "tmp" else _marker(world)
+    path.write_text(content.replace("TARGET", str(world["live"])))
+    with pytest.raises(db_swap.SwapRefused, match="record"):
+        _rollback(world)
+    assert _marker(world).exists()
+
+
+def test_refuses_before_changing_anything_when_the_record_cannot_be_written(world, monkeypatch):
+    def fail(*args, **kwargs):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(db_swap, "_save_ids", fail)
+    with pytest.raises(db_swap.SwapRefused, match="cannot record the old files"):
+        _swap(world)
+    assert not _marker(world).exists()
+    assert _count(world["live"]) == 10
