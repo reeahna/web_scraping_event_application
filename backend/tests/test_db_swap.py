@@ -367,7 +367,7 @@ def test_a_failure_after_the_old_files_go_leaves_the_marker_and_rollback_works(
             real = os.fsync
             m.setattr(os, "fsync", lambda fd: _boom() if os.fstat(fd).st_size > 4096 else real(fd))
         elif where == "rename":
-            m.setattr(os, "replace", _boom)
+            m.setattr(os, "link", _boom)
         else:
             real_sha = db_swap.sha256
             m.setattr(db_swap, "sha256",
@@ -645,12 +645,12 @@ def test_no_app_process_can_open_or_create_the_file_during_the_swap(world, monke
     real_install = db_swap._install
     seen = {}
 
-    def install_after_an_attempt(source, sha, target):
+    def install_after_an_attempt(source, sha, target, proc_root):
         assert not target.exists()
         attempt = _app_process(world, _CONNECT)
         seen["out"] = attempt.communicate(timeout=60)[0]
         seen["created"] = target.exists()
-        real_install(source, sha, target)
+        real_install(source, sha, target, proc_root)
 
     monkeypatch.setattr(db_swap, "_install", install_after_an_attempt)
     _swap(world, report=report)
@@ -686,10 +686,10 @@ def test_a_migration_cannot_open_or_create_the_file_during_the_swap(world, monke
     real_install = db_swap._install
     seen = {}
 
-    def install_after_a_migration(source, sha, target):
+    def install_after_a_migration(source, sha, target, proc_root):
         seen["run"] = _alembic(world)
         seen["created"] = target.exists()
-        real_install(source, sha, target)
+        real_install(source, sha, target, proc_root)
 
     monkeypatch.setattr(db_swap, "_install", install_after_a_migration)
     _swap(world, report=report)
@@ -800,3 +800,99 @@ def test_a_running_operator_tool_blocks_the_swap(world):
         holder.kill()
         holder.wait()
     assert not _marker(world).exists()
+
+
+# --- processes outside the barrier ------------------------------------------------
+
+
+def _raw_open(path: Path):
+    """A process outside the app's barrier (a shell sqlite3, say) opening
+    the database path: SQLite creates the file if it is missing."""
+    import subprocess
+
+    proc = subprocess.Popen([sys.executable, "-c", (
+        "import sqlite3, sys, time; c = sqlite3.connect(sys.argv[1]); "
+        "c.execute('PRAGMA user_version').fetchone(); print('open', flush=True); "
+        "time.sleep(30)"), str(path)], stdout=subprocess.PIPE, text=True)
+    assert proc.stdout.readline().strip() == "open"
+    return proc
+
+
+@pytest.mark.parametrize("when", ["before_copy", "during_copy"])
+def test_a_raw_opener_creating_the_target_stops_the_swap(world, monkeypatch, when):
+    """After the old files are gone and the last scan is done, a process
+    outside the barrier opens the path and so creates an empty database.
+    The swap never overwrites it: it stops, keeps the marker and leaves
+    that file for inspection (a rollback then refuses while the process
+    still has it open)."""
+    report = _compare(world)
+    procs = []
+    if when == "before_copy":
+        real = db_swap._unexpected_files
+        calls = []
+
+        def first_check_after_raw_open(target):
+            if not calls:
+                procs.append(_raw_open(target))
+            calls.append(1)
+            return real(target)
+
+        monkeypatch.setattr(db_swap, "_unexpected_files", first_check_after_raw_open)
+    else:
+        real_copy = shutil.copyfile
+
+        def copy_then_raw_open(src, dst):
+            real_copy(src, dst)
+            procs.append(_raw_open(world["live"]))
+
+        monkeypatch.setattr(shutil, "copyfile", copy_then_raw_open)
+    try:
+        with pytest.raises(db_swap.SwapFailed, match="appeared"):
+            _swap(world, report=report)
+    finally:
+        for proc in procs:
+            proc.kill()
+            proc.wait()
+    assert _marker(world).exists()
+    assert world["live"].exists() and _sha(world["live"]) != _sha(world["compact"])
+    assert not Path(str(world["live"]) + ".swap").exists()
+
+
+def test_a_raw_opener_after_install_is_reported(world, monkeypatch):
+    """Opened just after the new file is linked in: the recheck finds it and
+    the swap reports failure, marker kept, instead of claiming success."""
+    report = _compare(world)
+    real_link = os.link
+    procs = []
+
+    def link_then_raw_open(src, dst):
+        real_link(src, dst)
+        proc = _raw_open(Path(dst))
+        procs.append(proc)
+        os.symlink(f"/proc/{proc.pid}", Path(world["proc"]) / str(proc.pid))
+
+    monkeypatch.setattr(os, "link", link_then_raw_open)
+    try:
+        with pytest.raises(db_swap.SwapFailed, match="opened the database during the swap"):
+            _swap(world, report=report)
+    finally:
+        for proc in procs:
+            proc.kill()
+            proc.wait()
+            os.unlink(Path(world["proc"]) / str(proc.pid))
+    assert _marker(world).exists()
+
+
+def test_finish_refuses_while_a_raw_opener_holds_the_database(world):
+    _swap(world)
+    proc = _raw_open(world["live"])
+    os.symlink(f"/proc/{proc.pid}", Path(world["proc"]) / str(proc.pid))
+    try:
+        with pytest.raises(db_swap.SwapRefused, match=f"pid {proc.pid}"):
+            _finish(world)
+    finally:
+        proc.kill()
+        proc.wait()
+        os.unlink(Path(world["proc"]) / str(proc.pid))
+    assert _marker(world).exists()
+    _finish(world)

@@ -214,8 +214,15 @@ directly. The operator's own tools, which do (`db_backup.py`, `wal_check.py`,
 `db_swap.py digest` and `compare`), hold the same lock shared for their whole
 run, so none of them can run during a swap and a swap cannot start while one
 runs; they do not refuse in offline mode, so the result can be checked before
-`finish`. Any other process (a shell `sqlite3`, say) is caught by the
-open-files scans and the exclusive SQLite lock. `swap` takes that lock exclusively before any check and keeps it until
+`finish`. Processes outside the app and these tools (a shell `sqlite3`, a one-off
+script) are not fenced by the barrier. The open-files scans and the exclusive
+SQLite lock catch one that is open when they run, and the swap never
+overwrites a file that appears at the target path (it links the new file in,
+which fails if the path exists, and stops with the marker kept), but they
+cannot stop such a process from starting. So this is a go/no-go of its own:
+before `swap`, check `ps` in the Render Shell shows nothing but the web
+server, the paused start.sh loop and the shell itself, and open no other
+database tool until `finish`. `swap` takes that lock exclusively before any check and keeps it until
 the new file is in place; `finish` takes it too. So the swap cannot start
 while any app process has a connection open or is part way through opening
 one (it says so; send another request to the offline site and retry), and no
@@ -244,8 +251,9 @@ WAL and shared-memory files and checks open files again: a process that
 opened the database in between (it could not read it while the lock was
 held) stops the swap there, with the marker in place, before anything new is
 copied in. Otherwise it copies the new file in as `app.db.swap`, syncs
-it, checks its sha256 again, renames it into place, syncs the directory and
-runs `integrity_check`. The marker stays until `finish`. While it exists the
+it, checks its sha256 again, links it into place (never over an existing
+file), syncs the directory, checks open files once more and runs
+`integrity_check`. The marker stays until `finish`. While it exists the
 site stays offline even if the container restarts (which clears `/tmp` and
 the offline file): `start.sh` sees the marker, skips migrations (which would
 otherwise create a new, empty database) and the scheduler, and the app serves

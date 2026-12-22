@@ -40,7 +40,8 @@ the backup's, so nothing written since the backup is lost, then writes a
 lasting marker next to the database (the app stays offline and start.sh skips
 migrations while it exists, also across a restart) and only then removes the
 old files and copies the new one in (temporary name, fsync, sha256 again,
-rename, directory fsync, integrity_check). The marker stays until ``finish``,
+link into place, never over a file that appeared meanwhile, directory fsync,
+open-files recheck, integrity_check). The marker stays until ``finish``,
 run after the result is verified. Any failure after the marker leaves it in
 place and prints how to roll back.
 """
@@ -462,20 +463,44 @@ def _write_marker(marker: Path, state: dict) -> None:
         raise
 
 
-def _install(source: Path, expected_sha: str, target: Path) -> None:
+def _unexpected_files(target: Path) -> list[str]:
+    return [str(p) for p in (Path(str(target) + s) for s in ("", *SIDE_FILES)) if p.exists()]
+
+
+def _install(source: Path, expected_sha: str, target: Path, proc_root: str) -> None:
+    """Copy the new file in under a temporary name and link it into place.
+    Linking (not renaming) never overwrites: if anything has created the
+    target, or a WAL or journal for it, since the old files were removed (a
+    process outside the app's barrier opening the path creates an empty
+    database), the swap stops and leaves that file alone for inspection."""
     staging = Path(str(target) + STAGING_SUFFIX)
     try:
+        if _unexpected_files(target):
+            raise SwapFailed(f"files appeared after the old ones were removed: "
+                             f"{_unexpected_files(target)}")
         shutil.copyfile(source, staging)
         with open(staging, "rb+") as fh:
             os.fsync(fh.fileno())
         if sha256(staging) != expected_sha:
             raise SwapFailed("the copy on the target disk does not match the approved sha256")
-        os.replace(staging, target)
+        if _unexpected_files(target):
+            raise SwapFailed(f"files appeared during the copy: {_unexpected_files(target)}")
+        try:
+            os.link(staging, target)
+        except FileExistsError as exc:
+            raise SwapFailed(f"{target} appeared during the copy; left in place") from exc
+        staging.unlink()
         _fsync_dir(target.parent)
     except BaseException:
         with contextlib.suppress(OSError):
             staging.unlink()
         raise
+    try:
+        late = open_handles(target, proc_root)
+    except SwapRefused as exc:
+        raise SwapFailed(f"cannot recheck open files after the swap: {exc}") from exc
+    if late:
+        raise SwapFailed("a process opened the database during the swap: " + "; ".join(late))
 
 
 def swap(*, source: Path, expected_sha: str, target: Path, report: dict | None,
@@ -571,7 +596,7 @@ def swap(*, source: Path, expected_sha: str, target: Path, report: dict | None,
         with contextlib.suppress(OSError):  # on a full disk the marker was left empty
             marker.write_text(json.dumps(state) + "\n")
         try:
-            _install(source, expected_sha, target)
+            _install(source, expected_sha, target, proc_root)
         except SwapFailed:
             raise
         except OSError as exc:
