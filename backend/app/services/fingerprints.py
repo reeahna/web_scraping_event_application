@@ -18,14 +18,24 @@ def normalize_text(value: str | None) -> str:
 
 
 _NON_WORD_RE = re.compile(r"[^a-z0-9]+")
+# Straight and typographic apostrophes (and the primes and accents some
+# calendars type in their place). They are dropped, not read as a space, so
+# "Men's" and "Men’s" both become "mens".
+_APOSTROPHE_RE = re.compile("['`\u00b4\u02b9\u02bb\u02bc\u02bd\u2018\u2019\u201b\u2032]")
 
 
 def title_key(value: str | None) -> str:
     """A title reduced to its words, for spotting the same event listed by two
-    sources: "Heist!" and "HEIST", or "Rock &amp; Roll Night" and "Rock and
-    Roll Night", come out the same. Stored as Event.normalized_title."""
+    sources: "Heist!" and "HEIST", "Rock &amp; Roll Night" and "Rock and Roll
+    Night", or "Men's Basketball" and "Men’s Basketball", come out the
+    same. Stored as Event.normalized_title.
+
+    Accents are stripped ("Café" is "cafe"). Any other character that is not
+    a plain letter or digit, an en dash as much as a hyphen, separates words."""
     value = html.unescape(value or "").replace("&", " and ")
-    value = unicodedata.normalize("NFKD", value).encode("ascii", "ignore").decode()
+    value = _APOSTROPHE_RE.sub("", value)
+    value = unicodedata.normalize("NFKD", value)
+    value = "".join(char for char in value if not unicodedata.combining(char))
     return " ".join(_NON_WORD_RE.sub(" ", value.casefold()).split())
 
 
