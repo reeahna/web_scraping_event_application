@@ -1,0 +1,702 @@
+"""Replace the SQLite database file with a verified copy, without a restart.
+
+Used by the disk recovery (docs/disk-recovery.md) to put a cleaned, compacted
+copy in place of the full database, and to put the original back.
+
+    python scripts/db_swap.py digest --db /tmp/app-backup.db
+    python scripts/db_swap.py compare --before /tmp/app-backup.db \\
+        --after /tmp/compact.db --plan /tmp/retention-plan --confirm <plan sha> \\
+        --out /tmp/compare.json
+    python scripts/db_swap.py swap --source /tmp/compact.db --sha <approved sha> \\
+        --target /data/app.db --report /tmp/compare.json
+    python scripts/db_swap.py finish --target /data/app.db --sha <same sha>
+    python scripts/db_swap.py swap --rollback --source /tmp/app-backup.db \\
+        --sha <backup sha> --target /data/app.db
+
+``digest`` is a sha256 over the schema and every row of every table, read
+through SQLite (so changes still in the WAL count). Two databases with the same
+digest hold the same data, whatever their file layout.
+
+``compare`` (read-only) checks the cleaned copy against the backup it was made
+from and writes a report bound to both files' sha256, the backup's digest and
+the approved plan: same schema; every table other than events,
+event_provenance and alert_deliveries identical; no event or provenance row
+added or changed, and every removed one in the plan (removed events' own
+provenance rows included); alert_deliveries identical except event_id set to
+NULL for removed events; no new foreign key problem.
+
+``swap`` holds the app's connection barrier exclusively from its first check
+until the new file is in place (every app database connection holds that
+file's lock shared, from before its offline check until it closes; see
+app.core.maintenance), so no app process can be opening, or have open, a
+connection meanwhile. It refuses, changing nothing, unless it gets the
+barrier, offline mode and the import pause are on, no other swap is running,
+the copy matches the approved sha256, passes integrity_check and is the one
+the report approved, no process has the database or its side files open,
+and an exclusive SQLite lock on the live
+database can be taken. Holding that lock (no other connection can open the
+database while it is held) it checks that the live database's digest equals
+the backup's, so nothing written since the backup is lost, then writes a
+lasting marker next to the database (the app stays offline and start.sh skips
+migrations while it exists, also across a restart) and only then removes the
+old files and copies the new one in (temporary name, fsync, sha256 again,
+link into place, never over a file that appeared meanwhile, directory fsync,
+open-files recheck, integrity_check). The marker stays until ``finish``,
+run after the result is verified. Any failure after the marker leaves it in
+place and prints how to roll back.
+"""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import hashlib
+import json
+import os
+import shutil
+import sqlite3
+import sys
+import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+SIDE_FILES = ("-wal", "-shm", "-journal")
+MARKER_SUFFIX = ".swap-in-progress"
+STAGING_SUFFIX = ".swap"
+# Room left after the copy for the new WAL and shared-memory file.
+SPARE_BYTES = 16 * 1024 * 1024
+SWAP_LOCK_FILE = "/tmp/bulletin-db-swap.lock"
+# Offline mode must have been on this long before a swap, so any connection
+# attempt that passed the app's offline check just before it began has long
+# since opened (and shows up in the open-files check and blocks the lock).
+SETTLE_SECONDS = 10
+# Tables the cleanup changes; compare() checks each one's allowed change.
+EVENTS, PROVENANCE, ALERTS = "events", "event_provenance", "alert_deliveries"
+
+
+class SwapRefused(RuntimeError):
+    pass
+
+
+class SwapFailed(RuntimeError):
+    """Something failed after the old files were touched."""
+
+
+def sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for block in iter(lambda: fh.read(1 << 20), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def _ro(path: Path) -> sqlite3.Connection:
+    return sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+
+
+def _quote(name: str) -> str:
+    return '"' + name.replace('"', '""') + '"'
+
+
+def _tables(con: sqlite3.Connection, schema: str = "main") -> list[str]:
+    return [
+        name for (name,) in con.execute(
+            f"SELECT name FROM {schema}.sqlite_master WHERE type = 'table' "
+            "AND name NOT LIKE 'sqlite_%' ORDER BY name"
+        )
+    ]
+
+
+def _schema(con: sqlite3.Connection, schema: str = "main") -> list[tuple]:
+    return con.execute(
+        f"SELECT type, name, tbl_name, sql FROM {schema}.sqlite_master "
+        "WHERE name NOT LIKE 'sqlite_%' ORDER BY type, name"
+    ).fetchall()
+
+
+def _feed(h, row: tuple) -> None:
+    for value in row:
+        if value is None:
+            h.update(b"N;")
+        elif isinstance(value, bytes):
+            h.update(b"B%d:" % len(value) + value)
+        else:
+            text = repr(value).encode() if isinstance(value, float) else str(value).encode()
+            h.update(type(value).__name__[0].encode() + b"%d:" % len(text) + text)
+    h.update(b"\n")
+
+
+def _table_digest(con: sqlite3.Connection, table: str, schema: str = "main") -> str:
+    h = hashlib.sha256()
+    name = f"{schema}.{_quote(table)}"
+    try:
+        # rowid order survives VACUUM (it copies rows in that order), so no sort.
+        rows = con.execute(f"SELECT * FROM {name} ORDER BY rowid")
+    except sqlite3.OperationalError:  # a WITHOUT ROWID table
+        cols = [r[1] for r in con.execute(f"PRAGMA {schema}.table_info({_quote(table)})")]
+        rows = con.execute(f"SELECT * FROM {name} ORDER BY {', '.join(map(_quote, cols))}")
+    for row in rows:
+        _feed(h, row)
+    return h.hexdigest()
+
+
+def digest_connection(con: sqlite3.Connection, schema: str = "main") -> str:
+    """sha256 of the schema and every row of every table, rows in rowid order
+    (rowid values themselves are not hashed, so VACUUM renumbering of tables
+    without an integer primary key does not matter)."""
+    h = hashlib.sha256()
+    for row in _schema(con, schema):
+        _feed(h, row)
+    for table in _tables(con, schema):
+        h.update(f"table {table} {_table_digest(con, table, schema)}\n".encode())
+    return h.hexdigest()
+
+
+def digest(db: Path) -> str:
+    con = _ro(db)
+    try:
+        con.execute("BEGIN")  # one consistent snapshot
+        return digest_connection(con)
+    finally:
+        con.close()
+
+
+def integrity_ok(db: Path) -> str:
+    try:
+        con = _ro(db)
+        try:
+            return str(con.execute("PRAGMA integrity_check").fetchone()[0])
+        finally:
+            con.close()
+    except sqlite3.DatabaseError as exc:
+        return f"unreadable: {exc}"
+
+
+def require_standalone(path: Path) -> None:
+    """A database file to hash must hold all its data itself: no WAL with
+    frames in it and no rollback journal next to it (their contents would be
+    read by SQLite but not covered by the file's sha256)."""
+    wal, journal = Path(str(path) + "-wal"), Path(str(path) + "-journal")
+    if wal.exists() and wal.stat().st_size > 0:
+        raise SwapRefused(f"{wal} is not empty: checkpoint it (or recopy the file) first")
+    if journal.exists():
+        raise SwapRefused(f"{journal} exists: the file is mid-transaction")
+
+
+def stable_sha256(path: Path) -> str:
+    require_standalone(path)
+    return sha256(path)
+
+
+def open_handles(target: Path, proc_root: str = "/proc") -> list[str]:
+    """Every other process with the database or one of its side files open.
+    Fails closed when the process list or a process's open files cannot be
+    read (a process that exits mid-scan is skipped)."""
+    watched = {str(target)} | {str(target) + suffix for suffix in SIDE_FILES}
+    try:
+        pids = [entry for entry in os.listdir(proc_root) if entry.isdigit()]
+    except OSError as exc:
+        raise SwapRefused(f"cannot list processes in {proc_root}: {exc}") from exc
+    if not pids:
+        raise SwapRefused(f"no processes visible in {proc_root}")
+    holders: list[str] = []
+    for pid in pids:
+        if int(pid) == os.getpid():
+            continue
+        fd_dir = os.path.join(proc_root, pid, "fd")
+        try:
+            fds = os.listdir(fd_dir)
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+        except OSError as exc:
+            raise SwapRefused(f"cannot read open files of process {pid}: {exc}") from exc
+        for fd in fds:
+            try:
+                link = os.readlink(os.path.join(fd_dir, fd))
+            except (FileNotFoundError, ProcessLookupError):
+                continue
+            except OSError as exc:
+                raise SwapRefused(f"cannot read fd {fd} of process {pid}: {exc}") from exc
+            if link.removesuffix(" (deleted)") in watched:
+                holders.append(f"pid {pid} has {link} open")
+    return holders
+
+
+# --- compare ---------------------------------------------------------------------
+
+
+def _read_plan(plan_dir: Path, confirm: str) -> dict:
+    summary_path = plan_dir / "summary.json"
+    if sha256(summary_path) != confirm:
+        raise SwapRefused("summary.json does not match the approved plan sha256")
+    summary = json.loads(summary_path.read_text())
+    for part in ("events", "provenance"):
+        if part in summary and sha256(plan_dir / summary[part]["file"]) != summary[part]["sha256"]:
+            raise SwapRefused(f"{summary[part]['file']} does not match summary.json")
+    return summary
+
+
+def compare(*, before: Path, after: Path, plan_dir: Path, confirm: str) -> dict[str, object]:
+    """Read-only check of a cleaned copy against the database it came from.
+    See the module docstring for what must hold."""
+    summary = _read_plan(plan_dir, confirm)
+    problems: list[str] = []
+    result: dict[str, object] = {
+        "before": str(before), "after": str(after),
+        "before_sha256": stable_sha256(before), "after_sha256": stable_sha256(after),
+        "plan_sha256": confirm,
+    }
+    for label, path in (("before", before), ("after", after)):
+        check = integrity_ok(path)
+        result[f"integrity_check_{label}"] = check
+        if check != "ok":
+            problems.append(f"{label} integrity_check: {check}")
+    if problems:
+        return {**result, "ok": False, "problems": problems}
+    con = _ro(after)
+    try:
+        con.execute("ATTACH DATABASE ? AS b", (f"file:{before}?mode=ro",))
+        if _schema(con, "main") != _schema(con, "b"):
+            problems.append("the schema differs")
+        tables = _tables(con, "b")
+        changed = [
+            t for t in tables
+            if t not in (EVENTS, PROVENANCE, ALERTS)
+            and _table_digest(con, t, "main") != _table_digest(con, t, "b")
+        ]
+        if changed:
+            problems.append(f"tables that must be identical differ: {changed}")
+        fk_new = set(con.execute("PRAGMA main.foreign_key_check").fetchall()) - set(
+            con.execute("PRAGMA b.foreign_key_check").fetchall()
+        )
+        result["foreign_key_problems_new"] = len(fk_new)
+        if fk_new:
+            problems.append(f"{len(fk_new)} new foreign key problems, e.g. {sorted(fk_new)[:5]}")
+
+        con.execute("CREATE TEMP TABLE plan_events (id INTEGER PRIMARY KEY)")
+        con.execute("CREATE TEMP TABLE plan_prov (id INTEGER PRIMARY KEY)")
+        con.execute("CREATE TEMP TABLE gone_events (id INTEGER PRIMARY KEY)")
+        for table, part in (("plan_events", "events"), ("plan_prov", "provenance")):
+            if part in summary:
+                with open(plan_dir / summary[part]["file"]) as fh:
+                    con.executemany(
+                        f"INSERT OR IGNORE INTO {table} VALUES (?)",
+                        ((int(line),) for line in fh if line.strip()),
+                    )
+        con.execute(
+            "INSERT INTO gone_events SELECT id FROM b.events EXCEPT SELECT id FROM main.events"
+        )
+
+        def one(sql: str) -> int:
+            return int(con.execute(sql).fetchone()[0])
+
+        checks = {
+            # Rows in the copy that are not exactly a row of the original:
+            # an added or changed event or provenance row.
+            "events_added_or_changed": one(
+                "SELECT count(*) FROM (SELECT * FROM main.events EXCEPT SELECT * FROM b.events)"
+            ),
+            "provenance_added_or_changed": one(
+                "SELECT count(*) FROM (SELECT * FROM main.event_provenance "
+                "EXCEPT SELECT * FROM b.event_provenance)"
+            ),
+            "events_removed_not_in_plan": one(
+                "SELECT count(*) FROM gone_events WHERE id NOT IN (SELECT id FROM plan_events)"
+            ),
+            "provenance_removed_not_in_plan": one(
+                "SELECT count(*) FROM b.event_provenance p "
+                "WHERE p.id NOT IN (SELECT id FROM main.event_provenance) "
+                "AND p.id NOT IN (SELECT id FROM plan_prov) "
+                "AND p.event_id NOT IN (SELECT id FROM gone_events)"
+            ),
+        }
+        if ALERTS in tables:
+            cols = [r[1] for r in con.execute(f"PRAGMA b.table_info({ALERTS})")]
+            expected = ", ".join(
+                "CASE WHEN event_id IN (SELECT id FROM gone_events) THEN NULL ELSE event_id END"
+                if c == "event_id" else _quote(c)
+                for c in cols
+            )
+            listed = ", ".join(_quote(c) for c in cols)
+            expected_rows = f"SELECT {expected} FROM b.{ALERTS}"
+            actual_rows = f"SELECT {listed} FROM main.{ALERTS}"
+            checks["alert_deliveries_unexpected"] = one(
+                f"SELECT count(*) FROM ({actual_rows} EXCEPT {expected_rows})"
+            ) + one(f"SELECT count(*) FROM ({expected_rows} EXCEPT {actual_rows})") + abs(
+                one(f"SELECT count(*) FROM main.{ALERTS}") - one(f"SELECT count(*) FROM b.{ALERTS}")
+            )
+        result.update(checks)
+        for name, count in checks.items():
+            if count:
+                problems.append(f"{name}: {count}")
+        result["events_removed"] = one("SELECT count(*) FROM gone_events")
+        result["provenance_removed"] = one(
+            f"SELECT (SELECT count(*) FROM b.{PROVENANCE}) "
+            f"- (SELECT count(*) FROM main.{PROVENANCE})"
+        )
+    finally:
+        con.close()
+    result["before_digest"] = digest(before)
+    result["after_digest"] = digest(after)
+    # The hashes and every read above describe one unchanging pair of files.
+    for label, path in (("before", before), ("after", after)):
+        if stable_sha256(path) != result[f"{label}_sha256"]:
+            problems.append(f"{label} changed while it was being compared")
+    result["bytes_before"] = before.stat().st_size
+    result["bytes_after"] = after.stat().st_size
+    return {**result, "ok": not problems, "problems": problems}
+
+
+# --- swap ------------------------------------------------------------------------
+
+
+@contextlib.contextmanager
+def swap_lock(path: str | None = None):
+    """Only one swap or rollback at a time."""
+    path = path or SWAP_LOCK_FILE
+    try:
+        fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+    except FileExistsError as exc:
+        raise SwapRefused(
+            f"{path} exists: another swap is running, or one was killed (remove it only "
+            "after checking no db_swap process is running)"
+        ) from exc
+    with os.fdopen(fd, "w") as fh:
+        fh.write(f"{os.getpid()}\n")
+    try:
+        yield
+    finally:
+        with contextlib.suppress(FileNotFoundError):
+            os.remove(path)
+
+
+@contextlib.contextmanager
+def connection_barrier():
+    """The app's connection barrier (app.core.maintenance), held exclusively.
+    It cannot be taken while any app process has a database connection open
+    or is in the middle of opening one, and while it is held no app process
+    can start opening one. Released when the block ends (or the process
+    exits)."""
+    import fcntl
+
+    from app.config import get_settings
+
+    path = get_settings().db_barrier_file
+    if not path:
+        raise SwapRefused("no connection barrier file is configured (DB_BARRIER_FILE)")
+    fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o644)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise SwapRefused(
+                "an app process still has a database connection open (or is opening one); "
+                "send another request to the offline site and retry"
+            ) from exc
+        yield
+    finally:
+        os.close(fd)
+
+
+def _switches_on(*, settle: bool = True) -> list[str]:
+    from app.config import get_settings
+
+    settings = get_settings()
+    problems = []
+    if not settings.db_offline_file or not os.path.exists(settings.db_offline_file):
+        problems.append(f"database offline mode is off ({settings.db_offline_file or 'unset'})")
+    elif settle and time.time() - os.stat(settings.db_offline_file).st_mtime < SETTLE_SECONDS:
+        problems.append(f"offline mode began under {SETTLE_SECONDS} seconds ago; wait and retry")
+    if not settings.scheduler_pause_file or not os.path.exists(settings.scheduler_pause_file):
+        problems.append(f"imports are not paused ({settings.scheduler_pause_file or 'unset'})")
+    return problems
+
+
+def _require_no_holders(target: Path, proc_root: str) -> None:
+    holders = open_handles(target, proc_root)
+    if holders:
+        raise SwapRefused("; ".join(holders))
+
+
+def exclusive_lock(target: Path) -> sqlite3.Connection:
+    """An exclusive SQLite lock on the live database. It cannot be taken while
+    any other connection has the database open, and while it is held no other
+    connection can open it."""
+    con = sqlite3.connect(str(target), timeout=0.5, isolation_level=None)
+    try:
+        con.execute("PRAGMA locking_mode=EXCLUSIVE")
+        con.execute("BEGIN EXCLUSIVE")
+        con.execute("SELECT count(*) FROM sqlite_master").fetchone()
+    except sqlite3.Error as exc:
+        con.close()
+        raise SwapRefused(f"cannot lock {target} exclusively: {exc}") from exc
+    return con
+
+
+def _fsync_dir(path: Path) -> None:
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _write_marker(marker: Path, state: dict) -> None:
+    """Create the marker (refusing if one exists) and make it durable: the
+    file and its directory entry are synced, and if either sync fails the
+    marker is removed again and the error raised, so the swap stops before
+    touching anything. Only its content is best effort (on a full disk the
+    empty file is still created; the swap fills it in once there is room)."""
+    fd = os.open(marker, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+    try:
+        try:
+            with contextlib.suppress(OSError):
+                os.write(fd, (json.dumps(state) + "\n").encode())
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        _fsync_dir(marker.parent)
+    except OSError:
+        with contextlib.suppress(OSError):
+            marker.unlink()
+        raise
+
+
+def _unexpected_files(target: Path) -> list[str]:
+    return [str(p) for p in (Path(str(target) + s) for s in ("", *SIDE_FILES)) if p.exists()]
+
+
+def _install(source: Path, expected_sha: str, target: Path, proc_root: str) -> None:
+    """Copy the new file in under a temporary name and link it into place.
+    Linking (not renaming) never overwrites: if anything has created the
+    target, or a WAL or journal for it, since the old files were removed (a
+    process outside the app's barrier opening the path creates an empty
+    database), the swap stops and leaves that file alone for inspection."""
+    staging = Path(str(target) + STAGING_SUFFIX)
+    try:
+        if _unexpected_files(target):
+            raise SwapFailed(f"files appeared after the old ones were removed: "
+                             f"{_unexpected_files(target)}")
+        shutil.copyfile(source, staging)
+        with open(staging, "rb+") as fh:
+            os.fsync(fh.fileno())
+        if sha256(staging) != expected_sha:
+            raise SwapFailed("the copy on the target disk does not match the approved sha256")
+        if _unexpected_files(target):
+            raise SwapFailed(f"files appeared during the copy: {_unexpected_files(target)}")
+        try:
+            os.link(staging, target)
+        except FileExistsError as exc:
+            raise SwapFailed(f"{target} appeared during the copy; left in place") from exc
+        staging.unlink()
+        _fsync_dir(target.parent)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            staging.unlink()
+        raise
+    try:
+        late = open_handles(target, proc_root)
+    except SwapRefused as exc:
+        raise SwapFailed(f"cannot recheck open files after the swap: {exc}") from exc
+    if late:
+        raise SwapFailed("a process opened the database during the swap: " + "; ".join(late))
+
+
+def swap(*, source: Path, expected_sha: str, target: Path, report: dict | None,
+         rollback: bool = False, proc_root: str = "/proc",
+         lock_path: str | None = None) -> dict[str, object]:
+    """Put source in place of target. Forward (report given): the report
+    from compare() must approve source and the live database must still have
+    the backup's digest. Rollback: put the original back; no digest check,
+    no spare room (it only has to fit where it was), works with the marker
+    of an interrupted swap and with the target missing."""
+    marker = Path(str(target) + MARKER_SUFFIX)
+    staging = Path(str(target) + STAGING_SUFFIX)
+    with swap_lock(lock_path), connection_barrier():
+        problems = _switches_on()
+        if problems:
+            raise SwapRefused("; ".join(problems))
+        if source.resolve().parent == target.resolve().parent:
+            raise SwapRefused("the source must not be in the target's folder")
+        actual = stable_sha256(source)
+        if actual != expected_sha:
+            raise SwapRefused(f"source sha256 {actual} is not the approved {expected_sha}")
+        check = integrity_ok(source)
+        if check != "ok":
+            raise SwapRefused(f"source integrity_check: {check}")
+        if stable_sha256(source) != expected_sha:
+            raise SwapRefused("the source changed while it was being checked")
+        if not rollback:
+            if report is None:
+                raise SwapRefused("a compare report is required")
+            if not report.get("ok"):
+                raise SwapRefused("the compare report is not ok")
+            if report.get("after_sha256") != expected_sha:
+                raise SwapRefused("the compare report is for a different copy")
+            if marker.exists():
+                raise SwapRefused(f"{marker} exists: an earlier swap was not finished")
+            if staging.exists():
+                raise SwapRefused(f"{staging} exists: an earlier swap left a partial copy")
+            if not target.exists():
+                raise SwapRefused(f"{target} is missing")
+        _require_no_holders(target, proc_root)
+
+        lock = exclusive_lock(target) if target.exists() else None
+        try:
+            if lock is not None and not rollback:
+                live = digest_connection(lock)
+                if live != report["before_digest"]:
+                    raise SwapRefused(
+                        "the live database differs from the backup (written since?); "
+                        "nothing was changed"
+                    )
+            size = source.stat().st_size
+            old_files = [Path(str(target) + s) for s in ("", *SIDE_FILES, STAGING_SUFFIX)]
+            old_bytes = sum(p.stat().st_size for p in old_files if p.exists())
+            free_after = shutil.disk_usage(target.parent).free + old_bytes
+            spare = 0 if rollback else SPARE_BYTES
+            if free_after < size + spare:
+                raise SwapRefused(
+                    f"after removing the old files {free_after} bytes would be free, not "
+                    f"enough for a {size}-byte database plus {spare} spare; nothing was changed"
+                )
+            _require_no_holders(target, proc_root)
+            state = {"started": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                     "source": str(source), "sha256": expected_sha, "rollback": rollback}
+            if not marker.exists():
+                try:
+                    _write_marker(marker, state)
+                except OSError as exc:
+                    raise SwapRefused(
+                        f"cannot create {marker}: {exc}; nothing was changed"
+                    ) from exc
+            # From here on the marker keeps the app offline, also across a restart.
+            try:
+                for path in old_files:
+                    if path.exists():
+                        path.unlink()
+            except OSError as exc:
+                raise SwapFailed(f"removing the old files failed: {exc}") from exc
+            # Still holding the lock: nobody may have opened the old file in
+            # between (a connection that did could not read it while the
+            # lock is held, but could after). Removed files show as deleted.
+            try:
+                late = open_handles(target, proc_root)
+            except SwapRefused as exc:
+                raise SwapFailed(f"cannot recheck open files: {exc}") from exc
+            if late:
+                raise SwapFailed(
+                    "a process opened the database during the swap: " + "; ".join(late)
+                    + ". Nothing new was copied in; stop that process, then roll back"
+                )
+        finally:
+            if lock is not None:
+                lock.close()  # the old files are gone; this only releases the lock
+        with contextlib.suppress(OSError):  # on a full disk the marker was left empty
+            marker.write_text(json.dumps(state) + "\n")
+        try:
+            _install(source, expected_sha, target, proc_root)
+        except SwapFailed:
+            raise
+        except OSError as exc:
+            raise SwapFailed(f"copying the new database failed: {exc}") from exc
+        result = integrity_ok(target)
+        if result != "ok":
+            raise SwapFailed(f"integrity_check after the swap: {result}")
+        return {"target": str(target), "sha256": expected_sha, "bytes": size,
+                "integrity_check": result, "marker": str(marker),
+                "free_bytes": shutil.disk_usage(target.parent).free}
+
+
+def finish(*, target: Path, expected_sha: str, proc_root: str = "/proc",
+           lock_path: str | None = None) -> dict[str, object]:
+    """After the swapped-in database is verified: remove the marker so the
+    app can open it again once offline mode is switched off. Under the swap
+    lock (never alongside a swap or rollback), and only if the file in place
+    is exactly the approved one: same sha256, nothing in a WAL or journal
+    beside it, integrity_check ok, nobody holding it."""
+    marker = Path(str(target) + MARKER_SUFFIX)
+    with swap_lock(lock_path), connection_barrier():
+        if not marker.exists():
+            raise SwapRefused(f"{marker} does not exist; there is nothing to finish")
+        problems = _switches_on(settle=False)[:1]  # offline mode must still be on
+        if problems:
+            raise SwapRefused(problems[0])
+        if not target.exists():
+            raise SwapRefused(f"{target} is missing; roll back instead")
+        _require_no_holders(target, proc_root)
+        actual = stable_sha256(target)
+        if actual != expected_sha:
+            raise SwapRefused(f"{target} has sha256 {actual}, not the approved {expected_sha}")
+        check = integrity_ok(target)
+        if check != "ok":
+            raise SwapRefused(f"integrity_check: {check}; roll back instead")
+        if stable_sha256(target) != expected_sha:
+            raise SwapRefused(f"{target} changed while it was being checked")
+        marker.unlink()
+        _fsync_dir(target.parent)
+        return {"target": str(target), "integrity_check": check, "sha256": actual}
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    sub = parser.add_subparsers(dest="command", required=True)
+    d = sub.add_parser("digest", help="content digest of a database (read-only)")
+    d.add_argument("--db", type=Path, required=True)
+    c = sub.add_parser("compare", help="check a cleaned copy against the original (read-only)")
+    c.add_argument("--before", type=Path, required=True)
+    c.add_argument("--after", type=Path, required=True)
+    c.add_argument("--plan", type=Path, required=True, help="the approved plan folder")
+    c.add_argument("--confirm", required=True, help="the approved plan sha256")
+    c.add_argument("--out", type=Path, required=True, help="where to write the report")
+    s = sub.add_parser("swap", help="replace the database with a verified copy")
+    s.add_argument("--source", type=Path, required=True)
+    s.add_argument("--sha", required=True, help="approved sha256 of the source")
+    s.add_argument("--target", type=Path, required=True)
+    group = s.add_mutually_exclusive_group(required=True)
+    group.add_argument("--report", type=Path, help="the compare report approving the source")
+    group.add_argument("--rollback", action="store_true", help="put the original backup back")
+    f = sub.add_parser("finish", help="end the swap after verifying the result")
+    f.add_argument("--target", type=Path, required=True)
+    f.add_argument("--sha", required=True, help="sha256 of the file that should be in place")
+    args = parser.parse_args(argv)
+    from app.core.maintenance import operator_barrier
+
+    try:
+        if args.command == "digest":
+            with operator_barrier():  # never alongside a swap
+                print(digest(args.db))
+            return 0
+        if args.command == "compare":
+            if args.out.exists():
+                print(f"refused: {args.out} exists")
+                return 2
+            with operator_barrier():
+                report = compare(before=args.before, after=args.after, plan_dir=args.plan,
+                                 confirm=args.confirm)
+            args.out.write_text(json.dumps(report, indent=2) + "\n")
+            print(json.dumps(report, indent=2))
+            return 0 if report["ok"] else 3
+        if args.command == "finish":
+            print(json.dumps(finish(target=args.target, expected_sha=args.sha), indent=2))
+            return 0
+        report = None if args.rollback else json.loads(args.report.read_text())
+        result = swap(source=args.source, expected_sha=args.sha, target=args.target,
+                      report=report, rollback=args.rollback)
+    except SwapRefused as exc:
+        print(f"refused: {exc}")
+        return 2
+    except SwapFailed as exc:
+        print(f"FAILED: {exc}")
+        print("The marker keeps the site offline. Do not remove the offline file. Roll back:")
+        print("  python scripts/db_swap.py swap --rollback --source <backup> "
+              f"--sha <backup sha256> --target {args.target}")
+        return 3
+    print(json.dumps(result, indent=2))
+    print(f"Verify, then: python scripts/db_swap.py finish --target {args.target} --sha {args.sha}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

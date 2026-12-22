@@ -10,7 +10,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import app.models  # noqa: F401  ensures all models are registered on Base.metadata
 from app.config import get_settings
-from app.database import Base
+from app.database import Base, install_connection_barrier
 
 config = context.config
 
@@ -41,6 +41,10 @@ def run_migrations_online() -> None:
         prefix="sqlalchemy.",
         poolclass=pool.NullPool,
     )
+    if database_url.startswith("sqlite"):
+        # Same offline guard as the app: no migration opens the database
+        # while it is being swapped or before the swap is finished.
+        install_connection_barrier(connectable, database_url)
     with connectable.connect() as connection:
         context.configure(connection=connection, target_metadata=target_metadata)
         with context.begin_transaction():

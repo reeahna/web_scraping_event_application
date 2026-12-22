@@ -121,8 +121,8 @@ async def test_check_without_changes_keeps_update_time(db_session, source, alert
     assert alerts_fired == []  # nobody is told "details changed" when none did
     run = db_session.get(ExtractionRun, result.run_id)
     assert (run.events_changed, run.events_cancelled, run.events_missing) == (0, 0, 0)
-    # Provenance history is still appended for every check.
-    assert db_session.query(EventProvenance).filter_by(event_id=event.id).count() == 2
+    # An unchanged record adds no provenance row (written only on change).
+    assert db_session.query(EventProvenance).filter_by(event_id=event.id).count() == 1
 
 
 @pytest.mark.asyncio

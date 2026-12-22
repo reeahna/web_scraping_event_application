@@ -65,6 +65,9 @@ class SchedulerRuntime:
         max_concurrent_runs: int = DEFAULT_MAX_CONCURRENT_RUNS,
         on_recycle: Callable[[], None] | None = None,
         rss_reader: Callable[[], float | None] = current_rss_mb,
+        on_pause: Callable[[], None] | None = None,
+        pause_file: str | None = None,
+        maintenance_lock_file: str | None = None,
     ) -> None:
         self.holder = holder or default_holder()
         self._session_factory = session_factory
@@ -107,6 +110,13 @@ class SchedulerRuntime:
         self._started_at = time.monotonic()
         self._last_memory_log: float | None = None
         self._recycle_requested = False
+        # Pause switch: when the pause file appears, the process asks
+        # __main__ to stop (a graceful drain); start.sh then waits for the
+        # file to go away before starting a new one.
+        self._on_pause = on_pause
+        self._pause_file = pause_file
+        self._maintenance_lock_file = maintenance_lock_file
+        self._pause_requested = False
         # Scheduler jobs (ticks) running right now, including any thread work
         # they await. Recycling waits for none, and a stopping process starts
         # no new tick, so nothing overlaps the next process.
@@ -251,7 +261,49 @@ class SchedulerRuntime:
             )
         self._scheduler.start()
 
+    def pause_file(self) -> str:
+        if self._pause_file is not None:
+            return self._pause_file
+        from app.config import get_settings
+
+        return get_settings().scheduler_pause_file
+
+    def maintenance_lock_file(self) -> str:
+        if self._maintenance_lock_file is not None:
+            return self._maintenance_lock_file
+        from app.config import get_settings
+
+        return get_settings().maintenance_lock_file
+
+    def pause_switch_on(self) -> bool:
+        """The pause file, a running cleanup's maintenance lock, or database
+        offline mode."""
+        from app.core.maintenance import database_offline
+
+        return database_offline() or any(
+            path and os.path.exists(path)
+            for path in (self.pause_file(), self.maintenance_lock_file())
+        )
+
+    def _stop_if_paused(self) -> bool:
+        """Ask the process to stop when the pause file exists. Returns True
+        once a stop was requested, so the tick does no more work."""
+        if self._pause_requested:
+            return True
+        if self._on_pause is None or not self.pause_switch_on():
+            return False
+        self._pause_requested = True
+        logger.info(
+            "scheduler %s pausing: %s or %s exists; finishing in-flight work, then "
+            "stopping until both are gone",
+            self.holder, self.pause_file(), self.maintenance_lock_file(),
+        )
+        self._on_pause()
+        return True
+
     async def _heartbeat_tick(self) -> None:
+        if self._stop_if_paused():
+            return
         db = self._session_factory()
         try:
             # Re-claim leadership if it was vacant/stale, then heartbeat.
@@ -324,7 +376,7 @@ class SchedulerRuntime:
             db.close()
 
     async def _dispatch_tick(self) -> None:
-        if not self._is_leader:
+        if not self._is_leader or self._pause_requested:
             return
         try:
             due = self._due_website_ids(datetime.now(UTC))
