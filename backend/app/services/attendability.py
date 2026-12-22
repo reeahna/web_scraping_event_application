@@ -324,6 +324,16 @@ _SERVICE_TITLE = _rx(
     r"^\s*building hours\b|"
     # A library bookmobile's stop: "Dottie Stop: Hy-Vee".
     r"^\s*dottie stop\b|"
+    # A retirement plan provider's session for employees: the exact title seen on
+    # the IU calendar, "Build smart financial habits for success (By TIAA)", or a
+    # TIAA title that names retirement, benefits or staff. Other "(By TIAA)" money
+    # workshops stay, since they may be open to students.
+    # A music school's weekly studio class for one teacher's students: "Voice
+    # Studio Class - Andre Chiang".
+    r"^\s*build smart financial habits for success\s*\(\s*by tiaa\s*\)\s*$|"
+    r"^(?=.*\btiaa\b)(?=.*(\b(retirement|benefits?|employees?|faculty|staff)\b|\b403\(?b))|"
+    r"^\s*(voice|piano|violin|viola|cello|bass|guitar|flute|oboe|clarinet|bassoon|saxophone|"
+    r"trumpet|horn|trombone|tuba|percussion|organ|harp|jazz) studio class\b|"
     r"\b(career coaching|study tables?|tutoring hours|writing (center|tutor)|advising hours)\b|"
     # "Drop-in Academic Coaching", "Study Abroad Walk-In Hours", "Adult Tutoring",
     # "Veteran Services Drop In".
@@ -485,6 +495,8 @@ _DEADLINE_TITLE = _rx(
     r"\b(library|center|building|office) closes\b|"
     r"\bclosed for\b|\bis closed\b|\bfacilities closed\b|"
     r"^\s*(academic and administrative|university|town|city) holiday\b|"
+    # A university calendar's closure: "Winter Holiday" (LSU's Wintersession calendar).
+    r"^\s*winter holiday\s*$|"
     r"^\s*(thanksgiving( day| holidays?)?|friday after thanksgiving|labor thanksgiving)\s*$|"
     r"\bthanksgiving hours\b|\bspecial (saturday |sunday |holiday )?hours\s*$|"
     # Calls and sign-ups: "Women's Week 2027 Call for Proposals", "Register for

@@ -1268,12 +1268,54 @@ def test_dec17_lookalikes_are_kept(title):
 
 
 @pytest.mark.parametrize(
+    ("title", "reason"),
+    [
+        ("Build smart financial habits for success (By TIAA)", INTERNAL),
+        ("TIAA Retirement Planning Seminar", INTERNAL),
+        ("Meet with a TIAA consultant: faculty and staff", INTERNAL),
+        ("Retirement Planning Seminar with TIAA", INTERNAL),
+        ("Voice Studio Class - Andr\u00e9 Chiang", INTERNAL),
+        ("Piano Studio Class", INTERNAL),
+        ("Winter Holiday", DEADLINE),
+    ],
+)
+def test_dec18_titles_are_left_out(title, reason):
+    assert not_attendable_reason(title=title) == reason
+
+
+@pytest.mark.parametrize(
     "title",
     ["Kwanzaa Begins", "Kwanzaa Ends", "Eid al-Fitr Ends", "Black History Month Begins",
      "Women\u2019s History Month Begins", "Ramadan Begins"],
 )
 def test_dec19_observance_markers_are_left_out(title):
     assert not_attendable_reason(title=title) == DEADLINE
+
+
+@pytest.mark.parametrize(
+    "title",
+    [
+        "Pottery Studio Class",
+        "Open Studio Class: Figure Drawing",
+        "Voice Studio Recital",
+        "Winter Holiday Market",
+        "Winter Holiday Concert",
+        "Money Smart: Budgeting for Students",
+        # Review of #186: public events with TIAA in the title stay.
+        "TIAA Community Concert",
+        "Holiday Market with TIAA",
+        "Community Art Walk sponsored by TIAA",
+        "TIAA Bank Field Tailgate",
+        "Community Concert (By TIAA)",
+        "Holiday Gala (by TIAA)",
+        # Second review of #186: a money workshop by TIAA with no employee
+        # wording may be open to students.
+        "Money Habits for College Students (By TIAA)",
+        "Budgeting Basics for Students (By TIAA)",
+    ],
+)
+def test_dec18_lookalikes_are_kept(title):
+    assert not_attendable_reason(title=title) is None
 
 
 @pytest.mark.parametrize(
