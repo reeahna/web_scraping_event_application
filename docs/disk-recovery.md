@@ -336,34 +336,40 @@ held, so the swap binds everything to inodes:
    that was hashed, hashes it again, and checks that the set of files at the
    database's paths is unchanged: no file replaced (identical bytes in a new
    inode count as replaced), removed or added (a new `-journal`, say).
-4. It records the old files and the filesystem's hidden usage (below) in
-   `/tmp` and in the marker, then checks the set of files and the leases
-   once more and refuses, removing the marker it created, if anything
-   differs.
-5. It removes exactly the leased files, runs the open-files scan, and checks
-   the leases again right before letting go. Any break fails the swap before
-   anything new is copied in.
+4. It records the old files in `/tmp` and in the marker, then checks the set
+   of files and the leases once more, and that each file has exactly one
+   name on its filesystem (its link count is 1). It refuses, removing the
+   marker it created, if anything differs.
+5. It removes exactly the leased files, runs the open-files scan, checks
+   that each removed file now has no name at all (link count 0), and checks
+   the leases again right before letting go. Any break or leftover name
+   fails the swap before anything new is copied in.
 
-#### The space proof
+#### The release proof
 
-Once the leases are released a lease can prove nothing more: the removed
-files have no name left to take one on. What can still be checked is space.
-A removed file that any process still holds keeps its blocks allocated with
-no name. `hidden_bytes()` is the filesystem's used space minus everything
-reachable by name from its mount point (hard links counted once, other
-filesystems skipped). The swap records it before removing the old files.
-After letting go of the leases it syncs and waits up to 20 seconds for it to
-come back within 8 KiB of that value. If it does not, some process still
-holds the old files: the swap fails before copying anything in and records
-that the release was not proven. Otherwise it records the release as proven.
+The swap proves, per file, that nothing holds the removed files once it lets
+go of them. Two facts held together give that:
 
-A rollback over an unfinished swap, and `finish`, require that proof. Either
-the record says the release was proven, or the hidden usage is back to what
-was recorded. Otherwise they refuse, the port watcher exception included. So
-an interrupted swap is never continued on the strength of the open-files
-scan alone. The 8 KiB allowance means an old file smaller than that (an empty
-WAL or journal) is not covered by this proof. It is covered by the leases up
-to their release.
+- the leases were intact from before the removal to the instant of release,
+  so no process anywhere opened or mapped the files in between (an open by
+  any name breaks a lease, and a holder from before refuses one);
+- each removed file's link count was 0 before release. The link count is
+  kept by the filesystem itself and counts every name, including names in
+  directories the swap cannot read and in mounts it cannot see. With no
+  name left and no descriptor but the swap's own, nothing can open the file
+  again.
+
+Only then does the swap record the release as proven, in `/tmp` and in the
+marker. It does not measure free or used space for this: other files
+growing or shrinking on the same filesystem cannot fake or hide it.
+
+If the swap stops between removing the old files and recording that proof
+(a crash in that short window), the release is unproven. A rollback over
+that swap then relies on the open-files scan alone, which is complete only
+without `--allow-opaque-process`. So with that exception the rollback
+refuses. The site stays offline behind the marker, the off-server backup is
+untouched, and the next step is the owner's decision. Without the exception
+the full scan runs with the recorded inode ids as usual.
 
 #### What finish proves
 
@@ -386,11 +392,13 @@ the database through a mount that is gone there. They also cover:
 - the database replaced by identical bytes;
 - a side file appearing after the checks;
 - leases not available;
-- a holder left after the leases;
-- recovery without a valid or matching space proof;
-- a broken lease in `finish`;
-- the hidden-usage measure on a real filesystem with a removed file still
-  open.
+- a second name for the database, also in a directory nobody can read,
+  which refuses before anything is removed;
+- a name added during the removal, which fails the swap before the copy;
+- an interrupted swap with an unproven release, which refuses recovery with
+  the port watcher exception and runs it with a full scan;
+- a malformed release record;
+- a broken lease in `finish`.
 
 ### 7. Verify, then resume imports (owner approval)
 
@@ -433,6 +441,10 @@ After `finish` and removing the offline file:
   missing, or either is corrupt or for another database, rollback and
   `finish` refuse: keep the site offline and ask the owner how to proceed;
   do not edit or remove the marker or the record by hand.
+- The records also say whether the swap proved the old files were released
+  (see "The release proof"). If it did not and the rollback needs
+  `--allow-opaque-process`, the rollback refuses: keep the site offline and
+  ask the owner how to proceed.
 
 ### Rehearsal (Dec 20, 2026, revised tools, synthetic data on a full disk)
 
