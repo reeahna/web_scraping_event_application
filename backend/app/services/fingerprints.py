@@ -18,13 +18,19 @@ def normalize_text(value: str | None) -> str:
 
 
 _NON_WORD_RE = re.compile(r"[^a-z0-9]+")
+# Apostrophes, straight or typographic (and the modifier letters and primes
+# some calendars type in their place), are dropped, so "Men's", "Men\u2019s" and
+# "Mens" all key as "mens". Only titles holding one of these characters get a
+# new key; every other title keeps the key it already has.
+_APOSTROPHES = str.maketrans(dict.fromkeys("'\u02bc\u2018\u2019\u201b\u2032"))
 
 
 def title_key(value: str | None) -> str:
     """A title reduced to its words, for spotting the same event listed by two
-    sources: "Heist!" and "HEIST", or "Rock &amp; Roll Night" and "Rock and
-    Roll Night", come out the same. Stored as Event.normalized_title."""
-    value = html.unescape(value or "").replace("&", " and ")
+    sources: "Heist!" and "HEIST", "Rock &amp; Roll Night" and "Rock and Roll
+    Night", or "Men's" and "Men\u2019s", come out the same. Stored as
+    Event.normalized_title."""
+    value = html.unescape(value or "").replace("&", " and ").translate(_APOSTROPHES)
     value = unicodedata.normalize("NFKD", value).encode("ascii", "ignore").decode()
     return " ".join(_NON_WORD_RE.sub(" ", value.casefold()).split())
 
