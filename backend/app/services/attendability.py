@@ -480,7 +480,8 @@ _DEADLINE_TITLE = _rx(
     r"\bitem drop-?off\b|^\s*open for recreational play\b|"
     # An academic calendar line: "WCAS Reading Period begins", "Reading/Review/Recitation Week".
     r"\breading period (begins|ends)\b|^\s*reading/review/recitation week\b|"
-    r"^\s*closed\b|^[\w .'’-]{0,40}\bclosed\s*$|\b(early )?closures?\b|"
+    # "Museum of Natural History and Planetarium Closed" names a longer place.
+    r"^\s*closed\b|^[\w .'’-]{0,60}\bclosed\s*$|\b(early )?closures?\b|"
     r"\bclos(e|es|ing) early\b|^\s*close at [\w:. ]+ for\b|"
     r"\b(library|center|building|office) closes\b|"
     r"\bclosed for\b|\bis closed\b|\bfacilities closed\b|"
@@ -498,6 +499,10 @@ _DEADLINE_TITLE = _rx(
     # Ends", "Black History Month Begins".
     r"^\s*(kwanzaa|eid al-(fitr|adha)|ramadan|lent|advent|passover|hanukkah|chanukah|"
     r"diwali|[\w\u2019' ]+ history month)\s+(begins|ends)\s*$|"
+    # The same markers written as days: "Last day of Ridv\u00e1n", "First Day of
+    # Ramadan", "First day of Great Lent".
+    r"^\s*(first|last) day of (ridv[a\u00e1]n|ramadan|(great )?lent|advent|passover|"
+    r"hanukkah|chanukah|kwanzaa|diwali|navratri|sukkot|eid al-(fitr|adha))\s*$|"
     # "Call to Artists: Afrofuturism Week Exhibition" asks for submissions; the show
     # itself ("Call to Artists Exhibition: Opening Reception") stays.
     r"^\s*call to artists\b(?!.*\b(opening|reception|showcase|on view|gallery night|"
