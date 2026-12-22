@@ -283,13 +283,15 @@ open descriptor: one opened elsewhere can be inherited, passed over a socket
 or kept after a mount is gone. So the exception is explicit and bound to one
 process:
 
-1. Before any production use, there must be evidence the scan cannot give:
-   Render's written confirmation that this process cannot hold, inherit or be
-   passed a descriptor of files on the service's disk, or a maintenance
-   environment where every process's open files can be read. Then the owner
-   approves the exception itself, naming the process exactly as
-   `PID:STARTTIME` (start time is field 22 of `/proc/<pid>/stat`; read it with
-   `cut -d' ' -f22 /proc/11/stat`), separately from approving the swap.
+1. Before any production use, there must be evidence the scan cannot give.
+   The swap's kernel lease check (below) is that evidence: it covers every
+   process, this one included. The read-only
+   `measure_readonly_part6.sh` must first show leases working on Render
+   (`/data/app.db` refused with EAGAIN while the web server has it open, a
+   scratch file in `/tmp` granted). Then the owner approves the exception
+   itself, naming the process exactly as `PID:STARTTIME` (start time is field
+   22 of `/proc/<pid>/stat`; read it with `cut -d' ' -f22 /proc/11/stat`),
+   separately from approving the swap.
 2. `swap`, `finish` and any rollback are run with
    `--allow-opaque-process PID:STARTTIME`. Without it nothing changes.
 3. On every scan (before the lock, after the old files are removed, after the
@@ -311,10 +313,34 @@ later rollback or `finish` (see Rollback). Tests reproduce the path alias
 with a real namespace, and an interrupted swap followed by a separate
 rollback and `finish` with a retained alias.
 
-What the tool itself cannot rule out: a descriptor for the database that the
-opaque process holds without a mount (inherited or passed in). The exclusive
-SQLite lock does not cover that either (an idle descriptor takes no lock).
-That is why step 1 requires outside evidence first.
+#### The kernel lease check
+
+The open-files scan can only see what `/proc` shows. So the swap also asks
+the kernel directly. A write lease (`fcntl(F_SETLEASE, F_WRLCK)`) is granted
+only when the caller's own descriptor is the only open one of that file,
+counted by the kernel for the inode itself. It therefore covers every
+process on the machine, in any namespace, by any name, mapped or open,
+including the port watcher and anything `/proc` hides. While a lease is held,
+any other open of the file by any name breaks it (the opener waits) and that
+shows up when the swap checks.
+
+`swap`, holding the connection barrier and the exclusive SQLite lock, checks
+the digest and hashes the old files. It then closes its SQLite connection
+(set not to checkpoint or remove the WAL on close, so the files stay as they
+are) and takes a lease on the database and every side file. If any lease is
+refused, another process has that file open somewhere: the swap refuses with
+nothing changed. It also refuses if leases are not available at all. Holding
+the leases it hashes the files again through its own descriptors and refuses
+unless they match, writes the record and the marker, removes the old files,
+and checks that no lease was broken before letting go. After the new file is
+linked in, and in `finish`, a lease is taken and released once more on the
+new file and its side files.
+
+Tests cover holders that the process scan cannot see: an open descriptor, a
+memory map, a side file, and a process in another mount namespace holding
+the database through a mount that is gone there. They also cover a late
+opener that breaks the lease during the swap, leases not available, and a
+file changed between the lock and the leases.
 
 ### 7. Verify, then resume imports (owner approval)
 

@@ -2,6 +2,7 @@
 in place of the live SQLite database only when nothing can be lost."""
 
 import argparse
+import contextlib
 import hashlib
 import importlib.util
 import json
@@ -504,9 +505,10 @@ def test_marker_that_cannot_be_made_durable_stops_the_swap(world, monkeypatch, s
 
 def test_a_connection_opened_during_the_swap_is_caught(world, monkeypatch):
     """A connection that slipped past the app's offline check opens the file
-    after the first open-files check. It cannot read while the swap holds
-    the lock; the recheck after the old files go finds it, and the swap
-    stops with the marker in place instead of copying the new file in."""
+    after the first open-files check. Its open breaks the swap's kernel lease
+    (and waits until the swap lets go), the check after the old files go
+    finds that, and the swap stops with the marker in place instead of
+    copying the new file in."""
     import subprocess
     import time
 
@@ -519,15 +521,28 @@ def test_a_connection_opened_during_the_swap_is_caught(world, monkeypatch):
         target = world["live"]
         proc = subprocess.Popen([sys.executable, "-c", (
             "import sqlite3, sys, time; c = sqlite3.connect(sys.argv[1], timeout=30); "
+            "c.execute('SELECT 1 FROM events').fetchall(); "
             "print('open', flush=True); time.sleep(30)"), str(target)],
             stdout=subprocess.PIPE, text=True)
-        assert proc.stdout.readline().strip() == "open"
         started["proc"] = proc
+        deadline = time.monotonic() + 10
+        while not db_swap.leases_broken(held["fds"]) and time.monotonic() < deadline:
+            time.sleep(0.05)  # until its open reaches the kernel
         os.symlink(f"/proc/{proc.pid}", Path(world["proc"]) / str(proc.pid))
 
+    held = {}
+    real_leases = db_swap.exclusive_leases
+
+    @contextlib.contextmanager
+    def recording_leases(paths):
+        with real_leases(paths) as fds:
+            held["fds"] = fds
+            yield fds
+
+    monkeypatch.setattr(db_swap, "exclusive_leases", recording_leases)
     monkeypatch.setattr(db_swap, "_write_marker", marker_then_late_connection)
     try:
-        with pytest.raises(db_swap.SwapFailed, match="opened the database during the swap"):
+        with pytest.raises(db_swap.SwapFailed, match="lease broken on .*app.db"):
             _swap(world, report=report)
     finally:
         started["proc"].kill()
@@ -1317,4 +1332,132 @@ def test_refuses_before_changing_anything_when_the_record_cannot_be_written(worl
     with pytest.raises(db_swap.SwapRefused, match="cannot record the old files"):
         _swap(world)
     assert not _marker(world).exists()
+    assert _count(world["live"]) == 10
+
+
+# --- the kernel lease check: holders /proc does not show --------------------------
+
+
+def _hidden_holder(path: Path, how: str = "open"):
+    """A real process holding path, not in the test's process list, as a
+    process whose open files cannot be read would be."""
+    code = {
+        "open": "import os, sys, time; fd = os.open(sys.argv[1], os.O_RDONLY)",
+        "mmap": ("import mmap, os, sys, time; fd = os.open(sys.argv[1], os.O_RDONLY); "
+                 "m = mmap.mmap(fd, 0, prot=mmap.PROT_READ); os.close(fd)"),
+    }[how] + "; print('ready', flush=True); time.sleep(60)"
+    proc = subprocess.Popen([sys.executable, "-c", code, str(path)],
+                            stdout=subprocess.PIPE, text=True)
+    assert proc.stdout.readline().strip() == "ready"
+    return proc
+
+
+@pytest.mark.parametrize("how", ["open", "mmap"])
+def test_a_holder_the_process_scan_cannot_see_stops_the_swap(world, how):
+    holder = _hidden_holder(world["live"], how)
+    try:
+        with pytest.raises(db_swap.SwapRefused, match="another process has .*app.db open"):
+            _swap(world)
+    finally:
+        holder.kill()
+        holder.wait()
+    assert not _marker(world).exists()
+    assert _count(world["live"]) == 10
+    _swap(world)  # once it is gone
+
+
+def test_a_hidden_holder_of_a_side_file_stops_the_swap(world):
+    shm = Path(str(world["live"]) + "-shm")
+    if not shm.exists():
+        _sql(world["live"], "PRAGMA journal_mode=WAL")
+        shm.touch()
+    holder = _hidden_holder(shm)
+    try:
+        with pytest.raises(db_swap.SwapRefused, match="another process has .*-shm open"):
+            _swap(world)
+    finally:
+        holder.kill()
+        holder.wait()
+
+
+def test_finish_refuses_while_a_hidden_process_holds_the_new_file(world):
+    _swap(world)
+    holder = _hidden_holder(world["live"])
+    try:
+        with pytest.raises(db_swap.SwapRefused, match="another process has"):
+            _finish(world)
+    finally:
+        holder.kill()
+        holder.wait()
+    assert _marker(world).exists()
+    _finish(world)
+
+
+def test_refuses_when_leases_are_not_available(world, monkeypatch):
+    real = db_swap.fcntl.fcntl
+
+    def no_leases(fd, cmd, *args):
+        if cmd == db_swap.fcntl.F_SETLEASE and args and args[0] == db_swap.fcntl.F_WRLCK:
+            raise OSError(22, "Invalid argument")
+        return real(fd, cmd, *args)
+
+    monkeypatch.setattr(db_swap.fcntl, "fcntl", no_leases)
+    with pytest.raises(db_swap.SwapRefused, match="cannot take a kernel lease"):
+        _swap(world)
+    assert not _marker(world).exists()
+    assert _count(world["live"]) == 10
+
+
+def test_refuses_when_a_file_changed_between_the_lock_and_the_leases(world, monkeypatch):
+    monkeypatch.setattr(db_swap, "_fd_sha256", lambda fd: "0" * 64)
+    with pytest.raises(db_swap.SwapRefused, match="changed after the checks"):
+        _swap(world)
+    assert not _marker(world).exists()
+    assert _count(world["live"]) == 10
+
+
+def test_closing_the_exclusive_lock_leaves_the_files_as_they_were(tmp_path):
+    db = tmp_path / "w.db"
+    con = sqlite3.connect(db, isolation_level=None)
+    con.setconfig(sqlite3.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, True)
+    con.execute("PRAGMA journal_mode=WAL")
+    con.execute("PRAGMA wal_autocheckpoint=0")
+    con.execute("CREATE TABLE t (x)")
+    con.execute("INSERT INTO t VALUES (1)")
+    con.close()
+    wal = Path(str(db) + "-wal")
+    assert wal.stat().st_size > 0
+    before = {p: _sha(p) for p in (db, wal)}
+    lock = db_swap.exclusive_lock(db)
+    db_swap.digest_connection(lock)
+    lock.close()
+    assert {p: _sha(p) for p in (db, wal)} == before
+
+
+@pytest.mark.skipif(not _can_unshare(), reason="needs root and mount namespaces")
+def test_a_hidden_holder_in_another_mount_namespace_stops_the_swap(world, tmp_path):
+    """Like Render's port watcher: a process in its own mount namespace, holding
+    the database through a mount that is gone there, and not in the process
+    list the scan reads. The kernel still counts its descriptor."""
+    alias = tmp_path / "alias"
+    alias.mkdir()
+    script = (
+        "import os, subprocess, time\n"
+        "os.unshare(os.CLONE_NEWNS)\n"
+        "subprocess.run(['mount', '--make-rprivate', '/'], check=True)\n"
+        f"subprocess.run(['mount', '--bind', {str(world['live'].parent)!r}, {str(alias)!r}],"
+        " check=True)\n"
+        f"fd = os.open({str(alias / world['live'].name)!r}, os.O_RDONLY)\n"
+        f"subprocess.run(['umount', '-l', {str(alias)!r}], check=True)\n"
+        "print('ready', flush=True)\n"
+        "time.sleep(60)\n"
+    )
+    holder = subprocess.Popen([sys.executable, "-c", script], stdout=subprocess.PIPE, text=True)
+    try:
+        assert holder.stdout.readline().strip() == "ready"
+        with pytest.raises(db_swap.SwapRefused, match="another process has .*app.db open"):
+            _swap(world)
+    finally:
+        holder.kill()
+        holder.wait()
     assert _count(world["live"]) == 10
