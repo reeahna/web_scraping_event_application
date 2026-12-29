@@ -671,6 +671,13 @@ def test_dec16_venues_in_nearby_towns_are_away(title, venue, town):
     assert names_nearby_town(title, venue, town)
 
 
+def test_a_mitchell_indiana_venue_is_away_from_bloomington():
+    venue = "Heartbrew Coffee and Romance Bookstore, 1503 Wilkins Way, Mitchell, United States"
+    assert names_nearby_town("A Story with the Grinch", venue, "Bloomington")
+    assert not names_nearby_town("Talk", "Mitchell Hall, Bloomington, IN", "Bloomington")
+    assert not names_nearby_town("Joni Mitchell Tribute", "The Bishop", "Bloomington")
+
+
 @pytest.mark.parametrize(
     ("title", "venue", "town"),
     [
