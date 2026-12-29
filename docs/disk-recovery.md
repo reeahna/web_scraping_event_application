@@ -432,7 +432,10 @@ What it does rely on is that nothing has the files open while it writes:
 1. It runs every check `swap` runs before changing anything: the barrier, the
    offline and pause files, the swap lock, the copy's sha256 and
    `integrity_check`, the compare report, the open-files scan, and the live
-   digest equal to the backup's under an exclusive SQLite lock.
+   digest equal to the backup's under an exclusive SQLite lock. It also
+   requires the backup the report compared to still be in `/tmp` with its
+   sha256, and room to write that backup back (the files' blocks plus the
+   free space), so a rollback is possible before anything changes.
 2. It closes its SQLite connection (set not to checkpoint or remove the
    WAL) and takes a kernel write lease on `app.db`, `-wal` and `-shm`, each
    through the one read-write descriptor it writes with. A lease is granted
@@ -440,30 +443,52 @@ What it does rely on is that nothing has the files open while it writes:
    refused lease means a holder: it refuses, nothing changed.
 3. Under the leases it checks that the files are the inodes it hashed under
    the SQLite lock, with the same bytes, and that no file appeared (a
-   `-journal`, say). It records the overwrite in `/tmp` and creates the
-   marker, which keeps the site offline also across a restart, and checks the
-   leases again.
-4. It empties `-wal` and `-shm` (cut to 0 bytes). Their contents belong to
-   the old database, so no later open can replay old WAL frames onto the new
-   file. Then it writes the copy over `app.db`, cuts it to length and syncs.
-5. Still under the leases, it reads the file back and checks the approved
-   sha256, and checks no lease was broken. Any open of the files during the
-   write, by any process and by any name, breaks a lease. A path-only
-   reference cannot read or write without such an open. Any failure stops
-   with the marker in place and the site offline.
+   `-journal`, say). It records the overwrite in `/tmp`, creates the marker
+   empty (which needs no data block on a full disk) and checks the leases
+   again.
+4. It empties `-shm`, which holds nothing durable (the next open rebuilds it
+   from the WAL), and writes the record into the marker in the block that
+   frees. The record is a fixed 2 KiB with a checksum, so it is rewritten in
+   place later without needing a new block, and a torn write shows as invalid
+   rather than wrong. If the record cannot be written, it removes the marker
+   and refuses: no data was changed.
+5. It empties `-wal`, whose frames belong to the old database, so no later
+   open can replay them onto the new file. Then it writes the copy over
+   `app.db` in 1 MiB chunks, cuts it to length and syncs.
+6. It reads the file back and checks the approved sha256, that no side file
+   appeared, and that no lease was broken, then records the write as
+   complete in the marker and in `/tmp`.
 
-If it fails part way, the file may be partly written: keep the site offline
-and write the original back the same way,
+A lease is not absolute exclusion. When another process opens a leased
+file, the opener waits and the lease shows as broken. If the holder does not
+let go, the kernel takes the lease away after `/proc/sys/fs/lease-break-time`
+seconds (45 by default) and lets the opener in. So the overwrite checks its
+leases before every chunk, before the cut and after the sync. An open at any
+point stops the write within one chunk, and the overwrite fails with the
+marker in place, the site offline and the write not accepted. A process that
+got in may have seen a partly written file. That is why nothing is ever
+accepted after a break, and why every later step (rollback, `finish`) takes
+fresh leases and refuses while anything still has the files open. A test
+shortens the break time, stalls the write, and checks the write stops.
+`measure_readonly_part7.sh` (read-only, using a `/tmp` scratch file) records
+the break time and this behaviour on Render.
+
+If it fails or is interrupted part way, keep the site offline and write the
+original back:
 `python scripts/db_overwrite.py overwrite --rollback --source /tmp/app-backup.db
 --sha <backup sha256> --target /data/app.db` (with the same
 `--allow-opaque-process`), then `finish --sha <backup sha256>`. The rollback
-needs no SQLite lock (the file may not open), takes the same leases, and
-refuses unless the original fits in the file's current blocks plus the free
-space. It also refuses a marker that `db_swap.py` left, and an empty marker
-with no `/tmp` record (after a restart on a full disk). In those cases keep
-the site offline and ask the owner. `finish` runs the same checks as
-`db_swap.py finish` and also requires the marker to be this tool's and
-`app.db` to be the inode that was written over.
+runs only over this tool's own marker, only with the backup sha256 that the
+overwrite recorded, and only when `app.db` is still the inode that was
+written over. It needs no SQLite lock (the file may not open), takes the same
+leases, refuses unless the backup fits, and can be run again if it is
+interrupted itself. It reads its record from the marker or from `/tmp`,
+whichever is valid and newer. With both gone or torn (a restart after a crash
+before the record was written), or a marker that `db_swap.py` left, it
+refuses: keep the site offline and ask the owner. `finish` runs the same
+checks as `db_swap.py finish`. Inside the same lock it first requires this
+tool's record of a completed write of exactly the given sha256 into the same
+inode.
 
 ### 7. Verify, then resume imports (owner approval)
 

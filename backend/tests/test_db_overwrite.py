@@ -39,9 +39,10 @@ assert db_overwrite.db_swap is db_swap  # one module, so the fixtures' patches a
 
 
 def _over(w, **overrides):
+    if "report" not in overrides:
+        overrides["report"] = _compare(w)
     kwargs = {"source": w["compact"], "expected_sha": _sha(w["compact"]), "target": w["live"],
-              "report": _compare(w), "proc_root": w["proc"], "lock_path": w["lock"],
-              **overrides}
+              "proc_root": w["proc"], "lock_path": w["lock"], **overrides}
     return db_overwrite.overwrite(**kwargs)
 
 
@@ -71,7 +72,8 @@ def test_writes_the_copy_into_the_same_file_and_shrinks_it(world):
     assert _sha(world["live"]) == _sha(world["compact"])
     assert result["bytes"] == world["compact"].stat().st_size
     state = json.loads(_marker(world).read_text())
-    assert state["mode"] == "overwrite" and state["written"] is True
+    assert state["mode"] == "overwrite" and state["phase"] == "written"
+    assert len(_marker(world).read_bytes()) == db_overwrite.MARKER_BYTES
     assert json.loads(_ids_path(world).read_text())["mode"] == "overwrite"
     _done(world)
     assert not _marker(world).exists() and not _ids_path(world).exists()
@@ -130,8 +132,8 @@ def test_an_open_during_the_write_fails_it_and_rollback_restores(world, monkeypa
     real = db_overwrite._write_over
     started = {}
 
-    def write_then_someone_opens(fd, source):
-        result = real(fd, source)
+    def write_then_someone_opens(fd, source, check):
+        result = real(fd, source, lambda: None)
         started["proc"] = subprocess.Popen(
             [sys.executable, "-c", "import os, sys, time; os.open(sys.argv[1], os.O_RDONLY); "
              "time.sleep(30)", str(world["live"])])
@@ -156,7 +158,7 @@ def test_an_open_during_the_write_fails_it_and_rollback_restores(world, monkeypa
 
 
 def test_a_failed_write_keeps_the_site_offline_and_rolls_back(world, monkeypatch):
-    def half_then_full(fd, source):
+    def half_then_full(fd, source, check):
         os.pwrite(fd, b"\0" * 4096, 0)  # the header is gone: the file is unreadable
         raise OSError(28, "No space left on device")
 
@@ -216,9 +218,9 @@ def test_refuses_when_the_live_database_changed_since_the_backup(world):
 
 def test_never_writes_over_a_swap_left_unfinished(world):
     _swap(world)  # db_swap's own marker, for a file it linked in
-    with pytest.raises(db_swap.SwapRefused, match="not left by this tool"):
+    with pytest.raises(db_swap.SwapRefused, match="no valid record"):
         _back(world)
-    with pytest.raises(db_swap.SwapRefused, match="not left by this tool"):
+    with pytest.raises(db_swap.SwapRefused, match="no valid record"):
         _done(world)
 
 
@@ -233,9 +235,9 @@ def test_refuses_with_an_empty_marker_and_no_record(world):
     _over(world)
     _marker(world).write_text("")
     _ids_path(world).unlink()  # as after a restart cleared /tmp
-    with pytest.raises(db_swap.SwapRefused, match="not left by this tool"):
+    with pytest.raises(db_swap.SwapRefused, match="no valid record"):
         _back(world)
-    with pytest.raises(db_swap.SwapRefused, match="not left by this tool"):
+    with pytest.raises(db_swap.SwapRefused, match="no valid record"):
         _done(world)
 
 
@@ -250,22 +252,20 @@ def test_finish_refuses_a_replaced_file(world):
     assert _marker(world).exists()
 
 
-def test_rollback_refuses_when_the_original_does_not_fit(world, monkeypatch):
+def test_refuses_unless_the_backup_fits_back(world, monkeypatch):
+    """Before changing anything there must be room to write the backup back,
+    and a rollback refuses too if it no longer fits."""
+    sha = _sha(world["live"])
+    with monkeypatch.context() as m:
+        m.setattr(db_overwrite, "_room", lambda target, files: world["backup"].stat().st_size - 1)
+        with pytest.raises(db_swap.SwapRefused, match="do not fit"):
+            _over(world)
+    assert not _marker(world).exists() and _sha(world["live"]) == sha
     _over(world)
-    real = os.statvfs
-
-    class Full:
-        def __init__(self, path):
-            st = real(path)
-            self.f_frsize, self.f_bavail = st.f_frsize, 0
-
-    con = sqlite3.connect(world["backup"])  # an original much bigger than the copy
-    con.execute("INSERT INTO notes VALUES (?)", ("x" * (4 << 20),))
-    con.commit()
-    con.close()
-    monkeypatch.setattr(db_overwrite.os, "statvfs", Full)
-    with pytest.raises(db_swap.SwapRefused, match="do not fit"):
-        _back(world)
+    with monkeypatch.context() as m:
+        m.setattr(db_overwrite, "_room", lambda target, files: 0)
+        with pytest.raises(db_swap.SwapRefused, match="do not fit"):
+            _back(world)
     assert _sha(world["live"]) == _sha(world["compact"])
 
 
@@ -292,3 +292,185 @@ def test_cli(world, monkeypatch, capsys):
         db_overwrite.main(["overwrite", "--source", str(world["backup"]), "--sha", "x",
                            "--target", str(world["live"])])  # neither report nor rollback
     assert "REFUSED" in capsys.readouterr().out
+
+
+# --- review 6549789480: bounded lease breaks, bound records, durable markers -----------
+
+
+class SwapCrash(BaseException):
+    pass
+
+
+def test_a_forced_lease_expiry_during_a_stalled_write_stops_it(world, monkeypatch):
+    """The kernel takes a lease away after lease-break-time even if its
+    holder ignores the break. The write checks its leases before every
+    chunk, so a stalled write that lost its lease stops at the next one."""
+    setting = Path("/proc/sys/fs/lease-break-time")
+    try:
+        old = setting.read_text()
+        setting.write_text("1")
+    except OSError:
+        pytest.skip("cannot shorten the lease break time here")
+    real = db_overwrite._write_over
+    seen = {}
+
+    def stalled(fd, source, check):
+        check()
+        seen["proc"] = subprocess.Popen(
+            [sys.executable, "-c", "import os, sys, time; os.open(sys.argv[1], os.O_RDONLY); "
+             "print('opened', flush=True); time.sleep(30)", str(world["live"])],
+            stdout=subprocess.PIPE, text=True)
+        seen["opened"] = seen["proc"].stdout.readline().strip()  # only once the lease is gone
+        return real(fd, source, check)
+
+    try:
+        with monkeypatch.context() as m:
+            m.setattr(db_overwrite, "_write_over", stalled)
+            with pytest.raises(db_swap.SwapFailed, match="opened the database during the write"):
+                _over(world)
+    finally:
+        setting.write_text(old)
+        if "proc" in seen:
+            seen["proc"].kill()
+            seen["proc"].wait()
+    assert seen["opened"] == "opened"
+    assert _sha(world["live"]) != _sha(world["compact"])  # not a single chunk after the break
+    assert _marker(world).exists()
+    _back(world)
+    _done(world, sha=_sha(world["backup"]))
+
+
+def test_a_side_file_appearing_during_the_write_fails_it(world, monkeypatch):
+    real = db_overwrite._write_over
+
+    def journal_appears(fd, source, check):
+        Path(str(world["live"]) + "-journal").write_bytes(b"")
+        return real(fd, source, check)
+
+    with monkeypatch.context() as m:
+        m.setattr(db_overwrite, "_write_over", journal_appears)
+        with pytest.raises(db_swap.SwapFailed, match="-journal appeared"):
+            _over(world)
+    assert _marker(world).exists()
+
+
+def _crash_mid_write(world, monkeypatch):
+    def half_then_crash(fd, source, check):
+        os.pwrite(fd, b"\0" * 4096, 0)
+        raise SwapCrash("killed during the write")
+
+    with monkeypatch.context() as m:
+        m.setattr(db_overwrite, "_write_over", half_then_crash)
+        with pytest.raises(SwapCrash):
+            _over(world)
+    assert _marker(world).exists()
+
+
+def test_after_a_crash_the_marker_alone_is_enough(world, monkeypatch):
+    _crash_mid_write(world, monkeypatch)
+    _ids_path(world).unlink()  # a restart cleared /tmp
+    state = db_overwrite._unseal(_marker(world).read_text())
+    assert state["phase"] == "writing" and state["backup_sha256"] == _sha(world["backup"])
+    _back(world)
+    _done(world, sha=_sha(world["backup"]))
+    assert _count(world["live"]) == 10
+
+
+def test_after_a_crash_a_torn_marker_falls_back_to_tmp(world, monkeypatch):
+    _crash_mid_write(world, monkeypatch)
+    data = _marker(world).read_bytes()
+    _marker(world).write_bytes(data[: len(data) // 3])  # a torn write
+    assert db_overwrite._unseal(_marker(world).read_text()) is None
+    _back(world)
+    _done(world, sha=_sha(world["backup"]))
+
+
+def test_a_torn_marker_and_no_tmp_record_refuses(world, monkeypatch):
+    _crash_mid_write(world, monkeypatch)
+    _marker(world).write_bytes(_marker(world).read_bytes()[:100])
+    _ids_path(world).unlink()
+    with pytest.raises(db_swap.SwapRefused, match="no valid record"):
+        _back(world)
+    assert _marker(world).exists()
+
+
+def test_an_interrupted_rollback_can_be_run_again(world, monkeypatch):
+    _crash_mid_write(world, monkeypatch)
+
+    def crash(fd, source, check):
+        os.pwrite(fd, b"\0" * 4096, 0)
+        raise SwapCrash("killed during the rollback")
+
+    with monkeypatch.context() as m:
+        m.setattr(db_overwrite, "_write_over", crash)
+        with pytest.raises(SwapCrash):
+            _back(world)
+    state = db_overwrite._unseal(_marker(world).read_text())
+    assert state["rollback"] is True and state["phase"] == "writing"
+    with pytest.raises(db_swap.SwapRefused, match="did not complete"):
+        _done(world, sha=_sha(world["backup"]))
+    _back(world)
+    _done(world, sha=_sha(world["backup"]))
+    assert _count(world["live"]) == 10
+
+
+def test_rollback_after_a_completed_shrink(world):
+    _over(world)
+    _back(world)
+    assert _sha(world["live"]) == _sha(world["backup"])
+    with pytest.raises(db_swap.SwapRefused, match="the last write put"):
+        _done(world)  # the compacted copy is no longer what was written last
+    _done(world, sha=_sha(world["backup"]))
+    assert _count(world["live"]) == 10
+
+
+def test_rollback_only_with_the_recorded_backup(world, tmp_path):
+    _over(world)
+    other = tmp_path / "other.db"
+    shutil.copyfile(world["compact"], other)
+    with pytest.raises(db_swap.SwapRefused, match="recorded the backup"):
+        _back(world, source=other, expected_sha=_sha(other))
+    assert _sha(world["live"]) == _sha(world["compact"])
+
+
+def test_rollback_needs_this_tools_marker(world):
+    with pytest.raises(db_swap.SwapRefused, match="no overwrite to roll back"):
+        _back(world)
+    assert not _marker(world).exists()
+
+
+def test_rollback_refuses_a_replaced_file(world):
+    _over(world)
+    copy = world["live"].with_name("copy")
+    copy.write_bytes(world["live"].read_bytes())
+    os.replace(copy, world["live"])
+    with pytest.raises(db_swap.SwapRefused, match="not the file that was written over"):
+        _back(world)
+
+
+def test_the_forward_write_needs_its_backup(world):
+    world["backup"].rename(world["backup"].with_name("moved.db"))
+    with pytest.raises(db_swap.SwapRefused, match="a rollback would have nothing"):
+        _over(world, report=_compare_with_moved_backup(world))
+    assert not _marker(world).exists()
+
+
+def _compare_with_moved_backup(w):
+    moved = w["backup"].with_name("moved.db")
+    report = db_swap.compare(before=moved, after=w["compact"], plan_dir=w["plan"],
+                             confirm=w["confirm"])
+    report["before"] = str(w["backup"])  # names the backup's old place
+    return report
+
+
+def test_finish_checks_its_conditions_under_the_lock(world):
+    """The tool, file and digest checks run inside the swap lock: with the
+    lock held elsewhere, finish refuses on the lock, before reading them."""
+    _over(world)
+    Path(world["lock"]).write_text("1\n")
+    try:
+        with pytest.raises(db_swap.SwapRefused, match="another swap is running"):
+            _done(world, sha="0" * 64)
+    finally:
+        Path(world["lock"]).unlink()
+    _done(world)

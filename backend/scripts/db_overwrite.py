@@ -37,6 +37,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import fcntl
+import hashlib
 import json
 import os
 import signal
@@ -90,106 +91,277 @@ def writable_leases(paths: list[Path]):
         signal.signal(signal.SIGIO, previous)
 
 
-def _write_over(fd: int, source: Path) -> int:
+class _LeaseLost(Exception):
+    pass
+
+
+def _write_over(fd: int, source: Path, check) -> int:
     """Write source's bytes over the file at fd from offset 0, cut it to the
-    same length and sync it. Returns the new length."""
+    same length and sync it, calling check() before every chunk and before
+    the cut and the sync. Returns the new length."""
     offset = 0
     with open(source, "rb") as src:
-        while block := src.read(CHUNK):
+        while True:
+            check()
+            block = src.read(CHUNK)
+            if not block:
+                break
             view = memoryview(block)
             while view:
                 written = os.pwrite(fd, view, offset)
                 offset += written
                 view = view[written:]
+    check()
     os.ftruncate(fd, offset)
     os.fsync(fd)
+    check()
     return offset
 
 
-def _record(target: Path, lock_path: str | None) -> dict | None:
-    """This tool's record of an unfinished overwrite of target, or None."""
-    path = db_swap._ids_file(lock_path)
-    if not path.exists():
-        return None
+# --- the marker's record ------------------------------------------------------------
+
+MARKER_BYTES = 2048
+
+
+def _checksum(state: dict) -> str:
+    body = json.dumps({k: v for k, v in state.items() if k != "check"}, sort_keys=True)
+    return hashlib.sha256(body.encode()).hexdigest()
+
+
+def _seal(state: dict) -> bytes:
+    sealed = dict(state, check=_checksum(state))
+    data = (json.dumps(sealed, sort_keys=True) + "\n").encode()
+    if len(data) > MARKER_BYTES:
+        raise ValueError("the marker record is too long")
+    return data.ljust(MARKER_BYTES, b" ")
+
+
+def _unseal(text: str) -> dict | None:
+    """The record if it is whole and its checksum matches, else None (empty,
+    torn by an interrupted write, or written by another tool)."""
     try:
-        record = json.loads(path.read_text())
-    except (OSError, ValueError) as exc:
-        raise SwapRefused(f"{path} is not a valid record: {exc}") from exc
-    if record.get("target") != str(target):
-        raise SwapRefused(f"{path} is for {record.get('target')!r}, not {target}")
-    return record
+        state = json.loads(text)
+    except ValueError:
+        return None
+    if not isinstance(state, dict) or state.get("check") != _checksum(state):
+        return None
+    return state
 
 
-def _marker_mode(marker: Path, target: Path, lock_path: str | None) -> str | None:
-    """Which tool left the marker: "overwrite", "swap", or None if neither
-    record says (an empty marker and no /tmp record)."""
-    text = marker.read_text()
-    if text.strip():
+def _put_marker(marker: Path, state: dict) -> None:
+    """Write the record into the marker in place, always the same fixed size
+    from offset 0 (so a later update needs no new block), sync it and read it
+    back. A torn write leaves a record whose checksum fails, never a wrong one."""
+    data = _seal(state)
+    fd = os.open(marker, os.O_WRONLY | os.O_CLOEXEC | os.O_NOFOLLOW)
+    try:
+        if os.pwrite(fd, data, 0) != len(data):
+            raise OSError("short write")
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    if _unseal(marker.read_text()) != dict(state, check=_checksum(state)):
+        raise OSError(f"{marker} does not read back as written")
+
+
+def _create_marker(marker: Path) -> None:
+    """Create the marker empty (an empty file needs no data block, so this
+    works on a full disk) and make its name durable."""
+    fd = os.open(marker, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_CLOEXEC, 0o644)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    db_swap._fsync_dir(marker.parent)
+
+
+def _save_state(ids_path: Path, target: Path, state: dict) -> None:
+    extra = {k: v for k, v in state.items() if k not in ("target", "ids")}
+    db_swap._save_ids(ids_path, target, db_swap._decode_ids(state["old_ids"]), **extra)
+
+
+def _state(marker: Path, target: Path, ids_path: Path) -> dict | None:
+    """This tool's newest valid record of target's overwrite, from the marker
+    and the /tmp record (whichever has the higher seq), or None. Either may be
+    missing or torn; a valid record for another file or tool refuses."""
+    found = []
+    with contextlib.suppress(OSError):
+        state = _unseal(marker.read_text())
+        if state is not None:
+            found.append(state)
+    if ids_path.exists():
         try:
-            state = json.loads(text)
-        except ValueError as exc:
-            raise SwapRefused(f"{marker} is not valid: {exc}") from exc
-        return state.get("mode", "swap")
-    record = _record(target, lock_path)
-    if record is not None:
-        return record.get("mode", "swap")
+            record = json.loads(ids_path.read_text())
+        except (OSError, ValueError):
+            record = None
+        if isinstance(record, dict) and record.get("mode") == MODE:
+            if record.get("target") != str(target):
+                raise SwapRefused(f"{ids_path} is for {record.get('target')!r}, not {target}")
+            found.append(record)
+    for state in found:
+        if state.get("mode") != MODE or state.get("target") != str(target):
+            raise SwapRefused(f"the overwrite record is not for {target}")
+        if type(state.get("seq")) is not int:
+            raise SwapRefused("the overwrite record has no sequence number")
+    return max(found, key=lambda st: st["seq"]) if found else None
+
+
+def _lease_break_time() -> int | None:
+    with contextlib.suppress(OSError, ValueError):
+        return int(Path("/proc/sys/fs/lease-break-time").read_text())
     return None
+
+
+# --- overwrite, rollback, finish ------------------------------------------------------
+
+
+def _apply(*, fds: dict[Path, int], target: Path, source: Path, size: int,
+           expected_sha: str, identities: dict, marker: Path, ids_path: Path,
+           state: dict, created_marker: bool) -> int:
+    """The changing part, holding the leases: record, empty -shm and -wal,
+    write, verify, record the end. Returns the bytes written."""
+    shm, wal = Path(str(target) + "-shm"), Path(str(target) + "-wal")
+
+    def check():
+        broken = db_swap.leases_broken(fds)
+        if broken:
+            raise _LeaseLost("; ".join(broken))
+
+    # The shared-memory index holds nothing durable (the next open rebuilds it
+    # from the WAL), so emptying it changes no data; on a full disk it gives
+    # the marker's record a block.
+    if shm in fds:
+        os.ftruncate(fds[shm], 0)
+        os.fsync(fds[shm])
+    try:
+        _put_marker(marker, state)
+    except (OSError, ValueError) as exc:
+        if created_marker:
+            marker.unlink()
+            db_swap._fsync_dir(marker.parent)
+        raise SwapRefused(f"cannot record the overwrite in {marker}: {exc}; no data was "
+                          "changed") from exc
+    try:
+        check()
+        # The WAL's frames belong to the old database: emptied before the
+        # write, so no later open can replay them onto the new one.
+        if wal in fds:
+            os.ftruncate(fds[wal], 0)
+            os.fsync(fds[wal])
+        written = _write_over(fds[target], source, check)
+    except _LeaseLost as exc:
+        raise SwapFailed(f"a process opened the database during the write (lease broken on "
+                         f"{exc}); the write was stopped. Keep the site offline and roll "
+                         "back") from exc
+    except OSError as exc:
+        raise SwapFailed(f"writing over {target} failed: {exc}. Keep the site offline and "
+                         "roll back") from exc
+    problems = []
+    if written != size:
+        problems.append(f"wrote {written} bytes, not {size}")
+    if db_swap._fd_sha256(fds[target]) != expected_sha:
+        problems.append(f"{target} does not read back as the approved copy")
+    problems += db_swap._same_files(identities, [target, *(
+        Path(str(target) + s) for s in db_swap.SIDE_FILES)])
+    problems += [f"lease broken on {b}" for b in db_swap.leases_broken(fds)]
+    if problems:
+        raise SwapFailed("; ".join(problems) + ". Keep the site offline and roll back")
+    state.update(phase="written", seq=state["seq"] + 1)
+    saved = []
+    for put in (lambda: _put_marker(marker, state),
+                lambda: _save_state(ids_path, target, state)):
+        try:
+            put()
+            saved.append(True)
+        except (OSError, ValueError):
+            saved.append(False)
+    if not any(saved):
+        raise SwapFailed("the write is complete but could not be recorded; keep the site "
+                         "offline and run the rollback")
+    return written
+
+
+def _common_checks(source: Path, expected_sha: str, target: Path) -> None:
+    problems = db_swap._switches_on()
+    if problems:
+        raise SwapRefused("; ".join(problems))
+    if source.resolve().parent == target.resolve().parent:
+        raise SwapRefused("the source must not be in the target's folder")
+    actual = db_swap.stable_sha256(source)
+    if actual != expected_sha:
+        raise SwapRefused(f"source sha256 {actual} is not the approved {expected_sha}")
+    check = db_swap.integrity_ok(source)
+    if check != "ok":
+        raise SwapRefused(f"source integrity_check: {check}")
+    if db_swap.stable_sha256(source) != expected_sha:
+        raise SwapRefused("the source changed while it was being checked")
+    if not target.exists():
+        raise SwapRefused(f"{target} is missing; this tool only writes over an existing "
+                          "file (see docs/disk-recovery.md, Rollback)")
+    if Path(str(target) + STAGING_SUFFIX).exists():
+        raise SwapRefused(f"{target}{STAGING_SUFFIX} exists: a swap left a partial copy")
+    journal = Path(str(target) + "-journal")
+    if journal.exists():
+        raise SwapRefused(f"{journal} exists: the database is mid-transaction")
+
+
+def _room(target: Path, files: list[Path]) -> int:
+    """Bytes a write over target can use: free space plus the files' blocks."""
+    room = os.statvfs(target.parent)
+    return room.f_bavail * room.f_frsize + sum(os.stat(p).st_blocks * 512 for p in files)
 
 
 def overwrite(*, source: Path, expected_sha: str, target: Path, report: dict | None,
               rollback: bool = False, proc_root: str = "/proc",
               lock_path: str | None = None,
               allow_opaque: tuple[str, str] | None = None) -> dict[str, object]:
-    """Write source over target in place. Forward (report given): the compare
-    report must approve source and the live database must still have the
-    backup's digest. Rollback: write the original back over whatever is
-    there now (also over a failed overwrite); it must fit in the space the
-    file has now plus the free space."""
+    """Write source over target in place.
+
+    Forward (report given): the compare report must approve source, the
+    backup it compared must still be there with its sha256, the live database
+    must still have the backup's digest, and there must be room to write the
+    backup back. Rollback: only over this tool's own unfinished overwrite of
+    the same file, and only with the backup that overwrite recorded."""
     marker = Path(str(target) + MARKER_SUFFIX)
     ids_path = db_swap._ids_file(lock_path)
     with db_swap.swap_lock(lock_path), db_swap.connection_barrier():
-        problems = db_swap._switches_on()
-        if problems:
-            raise SwapRefused("; ".join(problems))
-        if source.resolve().parent == target.resolve().parent:
-            raise SwapRefused("the source must not be in the target's folder")
-        actual = db_swap.stable_sha256(source)
-        if actual != expected_sha:
-            raise SwapRefused(f"source sha256 {actual} is not the approved {expected_sha}")
-        check = db_swap.integrity_ok(source)
-        if check != "ok":
-            raise SwapRefused(f"source integrity_check: {check}")
-        if db_swap.stable_sha256(source) != expected_sha:
-            raise SwapRefused("the source changed while it was being checked")
-        if not target.exists():
-            raise SwapRefused(f"{target} is missing; this tool only writes over an existing "
-                              "file (see docs/disk-recovery.md, Rollback)")
-        if Path(str(target) + STAGING_SUFFIX).exists():
-            raise SwapRefused(f"{target}{STAGING_SUFFIX} exists: a swap left a partial copy")
-        journal = Path(str(target) + "-journal")
-        if journal.exists():
-            raise SwapRefused(f"{journal} exists: the database is mid-transaction")
-        if marker.exists():
-            if not rollback:
+        _common_checks(source, expected_sha, target)
+        size = source.stat().st_size
+        prior = None
+        if rollback:
+            if not marker.exists():
+                raise SwapRefused(f"{marker} does not exist: there is no overwrite to roll back")
+            prior = _state(marker, target, ids_path)
+            if prior is None:
+                raise SwapRefused(f"no valid record of this tool's overwrite of {target} (the "
+                                  "marker is empty, torn or another tool's, and the /tmp record "
+                                  "is gone); see docs/disk-recovery.md, Rollback")
+            if prior.get("backup_sha256") != expected_sha:
+                raise SwapRefused(f"the overwrite recorded the backup {prior.get('backup')} with "
+                                  f"sha256 {prior.get('backup_sha256')}, not {expected_sha}")
+            if list(db_swap._identity(os.stat(target))) != prior.get("target_id"):
+                raise SwapRefused(f"{target} is not the file that was written over")
+            backup, backup_sha = source, expected_sha
+        else:
+            if marker.exists():
                 raise SwapRefused(f"{marker} exists: an earlier swap or overwrite was not "
                                   "finished")
-            if _marker_mode(marker, target, lock_path) != MODE:
-                raise SwapRefused(f"{marker} was not left by this tool (or its record is "
-                                  "missing); see docs/disk-recovery.md, Rollback")
-        elif not rollback:
             if report is None:
                 raise SwapRefused("a compare report is required")
             if not report.get("ok"):
                 raise SwapRefused("the compare report is not ok")
             if report.get("after_sha256") != expected_sha:
                 raise SwapRefused("the compare report is for a different copy")
+            backup, backup_sha = Path(report["before"]), report["before_sha256"]
+            if not backup.exists() or db_swap.stable_sha256(backup) != backup_sha:
+                raise SwapRefused(f"the backup {backup} is not there with sha256 {backup_sha}; "
+                                  "a rollback would have nothing to write back")
+            if backup.resolve().parent == target.resolve().parent:
+                raise SwapRefused("the backup must not be in the target's folder")
 
         ids = db_swap.file_ids(target)
         db_swap._require_no_holders(target, proc_root, allow_opaque, ids)
-        size = source.stat().st_size
-        lock = None
-        if not rollback:
-            lock = db_swap.exclusive_lock(target)
+        lock = None if rollback else db_swap.exclusive_lock(target)
         try:
             if lock is not None:
                 live = db_swap.digest_connection(lock)
@@ -199,12 +371,10 @@ def overwrite(*, source: Path, expected_sha: str, target: Path, report: dict | N
             # Listed after the lock is taken: opening the database adds -wal and -shm.
             files = [p for p in (target, Path(str(target) + "-wal"),
                                  Path(str(target) + "-shm")) if p.exists()]
-            room = os.statvfs(target.parent)
-            free = room.f_bavail * room.f_frsize
-            have = sum(os.stat(p).st_blocks * 512 for p in files)
-            if size > free + have:
-                raise SwapRefused(f"{size} bytes do not fit: {have} bytes in the files now "
-                                  f"plus {free} free; nothing was changed")
+            need = max(size, backup.stat().st_size)  # this write, and a rollback after it
+            if need > _room(target, files):
+                raise SwapRefused(f"{need} bytes do not fit in the files' blocks plus the free "
+                                  "space; nothing was changed")
             hashed = {p: db_swap._hash_bound(p) for p in files}  # under the SQLite lock
             ids = db_swap.file_ids(target)
         finally:
@@ -222,18 +392,28 @@ def overwrite(*, source: Path, expected_sha: str, target: Path, report: dict | N
             if problems:
                 raise SwapRefused("after the checks: " + "; ".join(problems)
                                   + "; nothing was changed")
-            state = {"mode": MODE, "started": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-                     "source": str(source), "sha256": expected_sha, "rollback": rollback,
-                     "old_ids": db_swap._encode_ids(ids)}
+            if prior is None:
+                state = {"mode": MODE, "target": str(target), "seq": 1,
+                         "started": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                         "target_id": list(identities[target]),
+                         "old_ids": db_swap._encode_ids(ids),
+                         "backup": str(backup), "backup_sha256": backup_sha}
+            else:
+                state = dict(prior)
+                state.pop("check", None)
+                state.pop("ids", None)
+                state["seq"] = prior["seq"] + 1
+            state.update(phase="writing", rollback=rollback, source=str(source),
+                         sha256=expected_sha)
             try:
-                db_swap._save_ids(ids_path, target, ids, mode=MODE, sha256=expected_sha)
+                _save_state(ids_path, target, state)
             except (OSError, ValueError) as exc:
                 raise SwapRefused(f"cannot record the overwrite in {ids_path}: {exc}; "
                                   "nothing was changed") from exc
             created_marker = not marker.exists()
             if created_marker:
                 try:
-                    db_swap._write_marker(marker, state)
+                    _create_marker(marker)
                 except OSError as exc:
                     raise SwapRefused(f"cannot create {marker}: {exc}; nothing was "
                                       "changed") from exc
@@ -245,52 +425,45 @@ def overwrite(*, source: Path, expected_sha: str, target: Path, report: dict | N
                 raise SwapRefused("a process opened " + ", ".join(broken)
                                   + " before the write; nothing was changed")
             # From here on the marker keeps the app offline, also across a restart.
-            try:
-                # The WAL's frames belong to the old database: emptied first, so
-                # no later open can replay them onto the new one. The shared
-                # memory index is rebuilt by the next open.
-                for path in files[1:]:
-                    os.ftruncate(fds[path], 0)
-                    os.fsync(fds[path])
-                written = _write_over(fds[target], source)
-            except OSError as exc:
-                raise SwapFailed(f"writing over {target} failed: {exc}. Keep the site "
-                                 "offline and roll back") from exc
-            problems = []
-            if written != size:
-                problems.append(f"wrote {written} bytes, not {size}")
-            if db_swap._fd_sha256(fds[target]) != expected_sha:
-                problems.append(f"{target} does not read back as the approved copy")
-            problems += [f"lease broken on {b}" for b in db_swap.leases_broken(fds)]
-            if problems:
-                raise SwapFailed("; ".join(problems) + ". Keep the site offline and roll back")
-        state["written"] = True
-        with contextlib.suppress(OSError):  # there is room now; best effort
-            marker.write_text(json.dumps(state) + "\n")
+            _apply(fds=fds, target=target, source=source, size=size,
+                   expected_sha=expected_sha, identities=identities, marker=marker,
+                   ids_path=ids_path, state=state, created_marker=created_marker)
         room = os.statvfs(target.parent)
         return {"target": str(target), "sha256": expected_sha, "bytes": size,
-                "free_bytes": room.f_bavail * room.f_frsize, "rollback": rollback}
+                "free_bytes": room.f_bavail * room.f_frsize, "rollback": rollback,
+                "lease_break_seconds": _lease_break_time()}
 
 
 def finish(*, target: Path, expected_sha: str, proc_root: str = "/proc",
            lock_path: str | None = None,
            allow_opaque: tuple[str, str] | None = None) -> dict[str, object]:
-    """After an overwrite is verified: the same checks as db_swap's finish
-    (sha256, no WAL content, integrity_check, nobody holding the files, leases
-    held while the marker is removed), for a marker this tool left. The
-    database's inode is the one recorded before the write."""
+    """After an overwrite is verified: db_swap's finish checks (sha256, no WAL
+    content, integrity_check, nobody holding the files, leases held while the
+    marker is removed). Inside the same locks it first requires this tool's
+    record of a completed write of exactly expected_sha into the very file
+    that was written over."""
     marker = Path(str(target) + MARKER_SUFFIX)
-    if not marker.exists():
-        raise SwapRefused(f"{marker} does not exist; there is nothing to finish")
-    if _marker_mode(marker, target, lock_path) != MODE:
-        raise SwapRefused(f"{marker} was not left by this tool (or its record is missing); "
-                          "use db_swap.py, see docs/disk-recovery.md")
-    recorded = db_swap._recorded_ids(target, marker, db_swap._ids_file(lock_path))
-    if target.exists() and db_swap.file_ids(target) - recorded:
-        raise SwapRefused(f"{target} is not the file that was written over")
+    ids_path = db_swap._ids_file(lock_path)
+
+    def verify() -> None:
+        if not marker.exists():
+            raise SwapRefused(f"{marker} does not exist; there is nothing to finish")
+        state = _state(marker, target, ids_path)
+        if state is None:
+            raise SwapRefused(f"no valid record of this tool's overwrite of {target}; use "
+                              "db_swap.py if it left the marker, see docs/disk-recovery.md")
+        if state.get("phase") != "written":
+            raise SwapRefused("the last write did not complete; roll back")
+        if state.get("sha256") != expected_sha:
+            raise SwapRefused(f"the last write put {state.get('sha256')} in place, not "
+                              f"{expected_sha}")
+        if not target.exists() or list(db_swap._identity(os.stat(target))) != \
+                state.get("target_id"):
+            raise SwapRefused(f"{target} is not the file that was written over")
+
     return db_swap._finish_checks(target=target, expected_sha=expected_sha,
                                   proc_root=proc_root, lock_path=lock_path,
-                                  allow_opaque=allow_opaque, mode=MODE)
+                                  allow_opaque=allow_opaque, mode=MODE, verify=verify)
 
 
 def main(argv: list[str] | None = None) -> int:
