@@ -3946,6 +3946,100 @@ a.wf-danger, button.wf-danger {
   }
 }
 
+/* The busiest admin lists (Websites, Events, Suggestions) become one card per
+   row on a phone, each value labelled from the cell's data-label, instead of
+   a table scrolled sideways. The cell marked .stack-title (the row's name)
+   leads the card without a label; a .stack-wide cell (a form, a long note)
+   puts its label above the value so the value gets the full card width. */
+@media (max-width: 640px) {
+  .admin-body table.stack-table {
+    display: block;
+    overflow-x: visible;
+  }
+  .stack-table thead {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip: rect(0 0 0 0);
+    white-space: nowrap;
+  }
+  .stack-table tbody {
+    display: block;
+  }
+  .stack-table tr {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-1);
+    margin-bottom: var(--space-3);
+    padding: var(--space-3);
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-md);
+  }
+  /* The label floats into the cell's left padding; flow-root makes the cell
+     as tall as a label that wraps onto two lines. */
+  .admin-body .stack-table td {
+    --stack-label: 7.5rem;
+    display: flow-root;
+    min-width: 0;
+    padding: 2px 0 2px calc(var(--stack-label) + var(--space-3));
+    border: 0;
+    overflow-wrap: anywhere;
+  }
+  .stack-table td::before {
+    content: attr(data-label);
+    float: left;
+    width: var(--stack-label);
+    margin-left: calc(-1 * (var(--stack-label) + var(--space-3)));
+    color: var(--muted);
+    font-size: var(--font-xs);
+    font-weight: 600;
+    line-height: 1.6;
+  }
+  .admin-body .stack-table td.stack-title,
+  .admin-body .stack-table td.stack-wide,
+  .admin-body .stack-table td[colspan] {
+    padding-left: 0;
+  }
+  .stack-table td.stack-title {
+    order: -1;
+    padding-bottom: var(--space-1);
+  }
+  .stack-table td.stack-title > a {
+    font-weight: 600;
+  }
+  .stack-table td.stack-title::before,
+  .stack-table td[colspan]::before {
+    content: none;
+  }
+  .stack-table td.stack-wide::before {
+    float: none;
+    display: block;
+    width: auto;
+    margin-left: 0;
+  }
+  .stack-table td:empty {
+    display: none;
+  }
+  /* The attention rule moves from the first cell to the card's edge. */
+  .websites-table.stack-table tr.row-attention {
+    border-left: 4px solid var(--warning);
+  }
+  .websites-table.stack-table tr.row-attention td:first-child {
+    box-shadow: none;
+  }
+  .stack-table .suggestion-status-form {
+    min-width: 0;
+  }
+  .stack-table .suggestion-status-form select {
+    max-width: 100%;
+  }
+  .stack-table .suggestion-details {
+    max-width: none;
+  }
+}
+
 /* Alert preferences: the checkbox groups get a card, not the browser's
    default grooved border with the legend jammed into it. */
 .pref-group {

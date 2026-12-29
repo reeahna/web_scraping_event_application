@@ -62,7 +62,7 @@
    past its expected interval. "Holds back town time" marks the source that
    sets its town's public "Listings checked" time while failing or overdue. #}
 <div class="table-scroll">
-<table class="websites-table">
+<table class="websites-table stack-table">
   <thead>
     <tr>
       <th>Name</th><th>City</th><th>Status</th>
@@ -74,23 +74,23 @@
   {% for site in websites %}
     {% set fresh = freshness.get(site.id) %}
     <tr{% if fresh and fresh.needs_attention %} class="row-attention"{% endif %}>
-      <td><a href="/admin/websites/{{ site.id }}">{{ site.name }}</a><br /><code class="websites-base-url">{{ site.base_url }}</code></td>
-      <td>{{ site.city.name if site.city else "—" }}</td>
-      <td>{{ onboarding_badge(site.onboarding_status) }}{% if not site.is_active %} <span class="muted">(not active)</span>{% endif %}</td>
-      <td>{% if fresh and fresh.last_success_at %}{{ admin_time(fresh.last_success_at) }}{% else %}<span class="muted">Never</span>{% endif %}</td>
-      <td>
+      <td class="stack-title"><a href="/admin/websites/{{ site.id }}">{{ site.name }}</a><br /><code class="websites-base-url">{{ site.base_url }}</code></td>
+      <td data-label="City">{{ site.city.name if site.city else "—" }}</td>
+      <td data-label="Status">{{ onboarding_badge(site.onboarding_status) }}{% if not site.is_active %} <span class="muted">(not active)</span>{% endif %}</td>
+      <td data-label="Last successful check">{% if fresh and fresh.last_success_at %}{{ admin_time(fresh.last_success_at) }}{% else %}<span class="muted">Never</span>{% endif %}</td>
+      <td data-label="Next check">
         {%- if fresh and fresh.running %}Running now
         {%- elif fresh and fresh.next_check_at %}{{ admin_time(fresh.next_check_at) }}
         {%- else %}<span class="muted">Not scheduled</span>{% endif -%}
       </td>
-      <td>
+      <td data-label="Latest failure">
         {%- if fresh and fresh.latest_failure_at %}
         {%- if fresh.failing %}<span class="badge badge-danger">{{ fresh.latest_failure_status | replace("_", " ") | capitalize }}</span>{% else %}<span class="muted">{{ fresh.latest_failure_status | replace("_", " ") | capitalize }}, since recovered</span>{% endif %}
         <br /><small>{{ admin_time(fresh.latest_failure_at) }}{% if fresh.failing and fresh.consecutive_failures > 1 %}, {{ fresh.consecutive_failures }} in a row{% endif %}</small>
         {%- if fresh.failing and fresh.latest_failure_summary %}<br /><small class="muted" title="{{ fresh.latest_failure_summary }}">{{ fresh.latest_failure_summary | truncate(80) }}</small>{% endif %}
         {%- else %}<span class="muted">None</span>{% endif -%}
       </td>
-      <td>
+      <td data-label="Daily check">
         {%- if fresh and fresh.should_be_checked %}
         {%- if fresh.meets_target %}{{ format_interval(fresh.expected_interval_minutes) }}{% else %}<span class="badge badge-pending">{{ fresh.target_label }}</span>{% endif %}
         {%- if fresh.overdue %}<br /><span class="badge badge-danger">Overdue</span> <small>{{ format_age(fresh.overdue_by) }} since {% if fresh.last_success_at %}last check{% else %}approval{% endif %}</small>{% endif %}

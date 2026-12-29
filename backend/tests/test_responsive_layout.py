@@ -495,9 +495,10 @@ def test_suggestions_table_scrolls_inside_its_box(
     browser_name, screen, live_server, layout_data, client, login
 ):
     """With suggestions listed, the admin Suggestions page never scrolls
-    sideways on a narrow screen, upright or turned sideways. Where the table is
-    wider than the screen it scrolls inside its own box, and every filter and
-    every row's status menu, Save button and Notes link can still be reached."""
+    sideways on a narrow screen, upright or turned sideways. On a phone each
+    suggestion is a card; on a wider screen where the table is still wider than
+    the screen it scrolls inside its own box. Every filter and every row's
+    status menu, Save button and Notes link can still be reached."""
     width, height = VIEWPORTS[screen]
     cookie = session_cookie(client, login, "admin@example.com")
     with playwright_api.sync_playwright() as pw:
@@ -511,7 +512,11 @@ def test_suggestions_table_scrolls_inside_its_box(
             fit = page.evaluate(_SUGGESTIONS_TABLE_JS)
             assert fit["rows"] >= 2, "the layout data should list suggestions"
             assert not fit["pageScrollsSideways"], f"{screen}: the page scrolls sideways"
-            if width <= 768:
+            if width <= 640:
+                # On a phone each suggestion is its own card, so nothing
+                # needs to scroll sideways, not even inside the table's box.
+                assert not fit["tableScrollsInside"], f"{screen}: the cards scroll sideways"
+            elif width <= 768:
                 # Five columns cannot fit this narrow a screen, so the table
                 # must be scrolling inside its box rather than being cut off.
                 assert fit["tableScrollsInside"], f"{screen}: the table does not scroll"
@@ -528,6 +533,106 @@ def test_suggestions_table_scrolls_inside_its_box(
                 assert control.evaluate(_REACHABLE_JS), (
                     f"{screen}: cannot reach {control.evaluate('e => e.outerHTML')[:80]}"
                 )
+            context.close()
+        finally:
+            browser.close()
+
+
+# How one admin list is laid out: whether its header row shows, how each row
+# is displayed, whether any row pokes past the screen, and, for a stack-table,
+# which labelled cells have lost their label.
+_ADMIN_LIST_JS = """
+() => {
+  const table = document.querySelector('.admin-body table');
+  const rows = [...table.querySelectorAll('tbody tr')];
+  const head = table.querySelector('thead').getBoundingClientRect();
+  const unlabelled = [];
+  for (const td of table.querySelectorAll('td[data-label]')) {
+    const before = getComputedStyle(td, '::before').content;
+    if (!before || before === 'none' || before === 'normal' || before === '""') {
+      unlabelled.push(td.dataset.label);
+    }
+  }
+  return {
+    stack: table.classList.contains('stack-table'),
+    headShown: head.width > 1 && head.height > 1,
+    rowDisplays: [...new Set(rows.map((r) => getComputedStyle(r).display))],
+    rows: rows.length,
+    widest: Math.max(...rows.map((r) => r.getBoundingClientRect().right)),
+    screen: document.documentElement.clientWidth,
+    pageScrollsSideways: document.documentElement.scrollWidth > window.innerWidth + 1,
+    labelled: table.querySelectorAll('td[data-label]').length,
+    unlabelled: unlabelled.slice(0, 4),
+  };
+}
+"""
+
+# Like _REACHABLE_JS, but measured on the first line box: a long link that
+# wraps onto several lines has a bounding box whose centre can fall in the gap
+# between its lines, while a tap on any of its words works.
+_FIRST_LINE_REACHABLE_JS = """
+(el) => {
+  const r = el.getClientRects()[0];
+  if (!r || r.width === 0 || r.height === 0) return false;
+  if (r.left < 0 || r.right > window.innerWidth + 1) return false;
+  const hit = document.elementFromPoint(r.left + Math.min(r.width / 2, 8), r.top + r.height / 2);
+  return !!hit && (hit === el || el.contains(hit));
+}
+"""
+
+# The four busiest admin lists and what a person must be able to tap on each.
+_BUSY_ADMIN_LISTS = {
+    "/admin/websites": "td.stack-title a",
+    "/admin/events": "td.stack-title a",
+    "/admin/suggestions?status=all": "td.stack-title a, form.suggestion-status-form select, "
+    "form.suggestion-status-form button, form.suggestion-status-form a",
+    "/admin/notifications": "td form button",
+}
+
+
+@pytest.mark.parametrize("browser_name", BROWSERS)
+@pytest.mark.parametrize("screen", ["phone-320", "phone-390", "desktop-1440"])
+def test_busy_admin_lists_are_cards_on_a_phone(
+    browser_name, screen, live_server, layout_data, client, login
+):
+    """On a phone, Websites, Events, Suggestions and Notifications show each
+    row as a stacked entry that fits the screen, with every value labelled and
+    the row's links and buttons reachable. On a desktop they stay tables."""
+    width, height = VIEWPORTS[screen]
+    phone = width <= 640
+    cookie = session_cookie(client, login, "admin@example.com")
+    with playwright_api.sync_playwright() as pw:
+        browser = launch(pw, browser_name)
+        try:
+            context = browser.new_context(viewport={"width": width, "height": height})
+            context.add_cookies([{**cookie, "url": live_server}])
+            page = context.new_page()
+            for path, targets in _BUSY_ADMIN_LISTS.items():
+                page.goto(live_server + path, wait_until="load")
+                where = f"{browser_name} {screen} {path}"
+                shape = page.evaluate(_ADMIN_LIST_JS)
+                assert shape["rows"] >= 1, f"{where}: the layout data should list rows"
+                if not phone:
+                    assert shape["headShown"], f"{where}: the column headings are hidden"
+                    assert shape["rowDisplays"] == ["table-row"], f"{where}: {shape}"
+                    continue
+                assert not shape["pageScrollsSideways"], f"{where}: the page scrolls sideways"
+                assert not shape["headShown"], f"{where}: the column headings still show"
+                assert "table-row" not in shape["rowDisplays"], f"{where}: rows are not stacked"
+                assert shape["widest"] <= shape["screen"] + 1, (
+                    f"{where}: a row reaches {shape['widest']}px on a {shape['screen']}px screen"
+                )
+                if path != "/admin/notifications":
+                    assert shape["stack"] and shape["labelled"] >= shape["rows"], where
+                    assert not shape["unlabelled"], f"{where}: no label on {shape['unlabelled']}"
+                controls = page.locator(targets)
+                assert controls.count() >= shape["rows"], where
+                for i in range(controls.count()):
+                    control = controls.nth(i)
+                    control.scroll_into_view_if_needed()
+                    assert control.evaluate(_FIRST_LINE_REACHABLE_JS), (
+                        f"{where}: cannot reach {control.evaluate('e => e.outerHTML')[:80]}"
+                    )
             context.close()
         finally:
             browser.close()

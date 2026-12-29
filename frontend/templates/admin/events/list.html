@@ -45,17 +45,17 @@
 </form>
 
 {% if events %}
-<table>
+<table class="stack-table">
   <thead><tr><th>Event</th><th>Date</th><th>City</th><th>Category</th><th>Review</th><th>Status</th></tr></thead>
   <tbody>
   {% for event in events %}
   <tr>
-    <td><a href="/admin/events/{{ event.id }}">{{ event.title }}</a><br><span class="audit-meta">{{ event.source }}</span></td>
-    <td>{{ event.start_date or 'TBD' }} {% if event.all_day %}All day{% else %}{{ event.start_time or '' }}{% endif %}</td>
-    <td>{{ event.city.name if event.city else '—' }}</td>
-    <td>{{ event.effective_category.name if event.effective_category else 'Uncategorized' }}</td>
-    <td>{{ event.review_status | replace('_', ' ') }}</td>
-    <td>{% if event.archived_at %}Archived{% elif event.is_active %}Active{% else %}Inactive{% endif %}</td>
+    <td class="stack-title"><a href="/admin/events/{{ event.id }}">{{ event.title }}</a><br><span class="audit-meta">{{ event.source }}</span></td>
+    <td data-label="Date">{{ event.start_date or 'TBD' }} {% if event.all_day %}All day{% else %}{{ event.start_time or '' }}{% endif %}</td>
+    <td data-label="City">{{ event.city.name if event.city else '—' }}</td>
+    <td data-label="Category">{{ event.effective_category.name if event.effective_category else 'Uncategorized' }}</td>
+    <td data-label="Review">{{ event.review_status | replace('_', ' ') }}</td>
+    <td data-label="Status">{% if event.archived_at %}Archived{% elif event.is_active %}Active{% else %}Inactive{% endif %}</td>
   </tr>
   {% endfor %}
   </tbody>
