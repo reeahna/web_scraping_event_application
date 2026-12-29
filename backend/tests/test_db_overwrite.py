@@ -88,7 +88,8 @@ def _isolated(w, **status):
     """pid 11 as a process the kernel would refuse any open of the database:
     an unprivileged user that cannot gain privileges, and files mode 600."""
     proc = Path(w["proc"])
-    fields = {"Uid": "1000\t1000\t1000\t1000", "CapEff": "0000000000000000",
+    other = 4242 if os.stat(w["live"]).st_uid != 4242 else 4243
+    fields = {"Uid": "\t".join([str(other)] * 4), "CapEff": "0000000000000000",
               "CapPrm": "0000000000000000", "CapAmb": "0000000000000000",
               "NoNewPrivs": "1", **status}
     (proc / "11" / "status").write_text("".join(f"{k}:\t{v}\n" for k, v in fields.items()))
@@ -505,9 +506,11 @@ def test_finish_checks_its_conditions_under_the_lock(world):
     ({"CapEff": "0000000000000400"}, "holds capabilities"),
     ({"CapPrm": "0000000000000002"}, "holds capabilities"),
     ({"NoNewPrivs": "0"}, "could gain privileges"),
-    ({"Uid": "0\t0\t0\t0"}, "owns"),
+    ({"Uid": "OWNER"}, "owns"),
 ])
 def test_refuses_an_unreadable_process_that_could_open_the_files(opaque, change, expected):
+    if change.get("Uid") == "OWNER":  # the files' owner, whoever runs the tests
+        change = {"Uid": "\t".join([str(os.stat(opaque["live"]).st_uid)] * 4)}
     _isolated(opaque, **change)
     sha = _sha(opaque["live"])
     with pytest.raises(db_swap.SwapRefused, match=expected):
