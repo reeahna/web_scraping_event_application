@@ -596,7 +596,6 @@ def test_not_attendable_titles(title, reason):
         "Self Defense: Intro Class for Women",
         "Thank You Cards for Instructors and Staff",
         "Pilates Study Break at Wilson Library",
-        "Open Rec Basketball",
         "Kendo at UMD: Practice",
         "Movie Night for Adults",
         "No Shave November Kickoff",
@@ -1336,4 +1335,27 @@ def test_dec22_closures_and_observance_days_are_left_out(title):
      "First Day of Class Celebration", "Ridv\u00e1n Celebration"],
 )
 def test_dec22_lookalikes_are_kept(title):
+    assert not_attendable_reason(title=title) is None
+
+
+@pytest.mark.parametrize(
+    "title",
+    ["Lap Swim", "Open Rec Volleyball", "Open Rec Basketball", "Open Rec Badminton",
+     "Open Rec Climbing", "Open Rec Bouldering", "Open Rec Field Use", "Open Rec Swim",
+     "Open Rec Pickleball", "Open Rec Soccer", "Open Rec Futsal", "Open Rec Table Tennis",
+     "Open Rec Racquetball", "Open Rec Squash", "Open Recreation Pickleball",
+     "  open rec volleyball  "],
+)
+def test_rec_center_open_hours_are_left_out(title):
+    # ahna, 2026-12-29: hide UC Berkeley's rec center hours.
+    assert not_attendable_reason(title=title) == DEADLINE
+
+
+@pytest.mark.parametrize(
+    "title",
+    ["Lap Swim Fundraiser for Cal Aquatics", "Open Rec Volleyball Tournament",
+     "Glow Night: Open Rec Basketball and DJ", "Learn to Climb: Bouldering Basics",
+     "California Women's Basketball vs Stanford"],
+)
+def test_rec_center_lookalikes_are_kept(title):
     assert not_attendable_reason(title=title) is None
