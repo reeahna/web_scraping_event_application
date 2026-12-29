@@ -288,8 +288,12 @@ swap can check from outside that process rules it out.
 
 The `--allow-opaque-process PID:STARTTIME` option is still accepted, so
 that a read-only scan can name the process and run the checks below, but
-`swap` and any rollback refuse whenever it is given, changing nothing. So on
-Render, as found on Dec 22, the remove-and-replace swap cannot run. The
+`swap`, any rollback and `finish` refuse whenever it is given, changing
+nothing (the marker stays as it was, so the site stays offline). `finish`
+refuses too because it lets the app back onto the result, and the swap's
+release record is not proof that the old files are out of reach; this also
+holds for records written by older versions of the tool. So on Render, as
+found on Dec 22, the remove-and-replace swap cannot run. The
 option's checks, kept for the scan:
 
 1. On every scan the tool checks again that this pid
@@ -386,7 +390,9 @@ the database through a mount that is gone there. They also cover:
 - a second name for the database, also in a directory nobody can read,
   which refuses before anything is removed;
 - a name added during the removal, which fails the swap before the copy;
-- the swap and rollback refusing with the port watcher exception;
+- the swap, rollback and `finish` refusing with the port watcher exception,
+  with the marker unchanged, also after a completed swap and over an
+  interrupted swap's older-format record;
 - an `O_PATH` descriptor that survives a granted lease and a link count of 0
   and reopens the removed file (real Linux);
 - an interrupted swap recovered with a full scan;
@@ -434,7 +440,7 @@ After `finish` and removing the offline file:
   missing, or either is corrupt or for another database, rollback and
   `finish` refuse: keep the site offline and ask the owner how to proceed;
   do not edit or remove the marker or the record by hand.
-- The swap and rollback refuse with `--allow-opaque-process` (see "The
+- The swap, rollback and `finish` refuse with `--allow-opaque-process` (see "The
   process Render's shell cannot read").
 
 ### Rehearsal (Dec 20, 2026, revised tools, synthetic data on a full disk)

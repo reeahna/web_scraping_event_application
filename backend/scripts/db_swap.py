@@ -818,19 +818,20 @@ def _other_names(fds: dict, expected: int) -> list[str]:
     return problems
 
 
-def _require_released(record: dict, allow_opaque: tuple[str, str] | None) -> None:
-    """For finish (a rollback with the exception is refused earlier). The
-    swap records released once its leases were intact up to just before it
-    let go of the old files and none had a name left (st_nlink 0). That is
-    not proof that nothing can reach them (a path-only descriptor survives
-    both), so it is only an extra condition: without it, finish does not run
-    with the exception for a process whose open files cannot be read."""
-    if record["released"] or allow_opaque is None:
+def _refuse_opaque(allow_opaque: tuple[str, str] | None, step: str) -> None:
+    """swap, rollback and finish never run with the exception for a process
+    whose open files cannot be read. Removing the old files is safe only if
+    no process can reach them again, and finish lets the app back onto the
+    result. A process we cannot read may hold a path-only reference (O_PATH)
+    to the old files: that blocks no lease, adds no name, and lets it reopen
+    the inode later. Nothing here can rule that out."""
+    if allow_opaque is None:
         return
     raise SwapRefused(
-        "the unfinished swap did not pass its release checks, and with "
-        "--allow-opaque-process the open-files scan cannot see every process; refusing. "
-        "See docs/disk-recovery.md, Rollback")
+        f"process {allow_opaque[0]}'s open files cannot be read, and it could hold a "
+        "path-only reference that no lease or link count shows; "
+        f"{step} cannot prove the old files are out of its reach and refuses, "
+        "changing nothing. See docs/disk-recovery.md")
 
 
 def _unexpected_files(target: Path) -> list[str]:
@@ -888,16 +889,7 @@ def swap(*, source: Path, expected_sha: str, target: Path, report: dict | None,
     the backup's digest. Rollback: put the original back; no digest check,
     no spare room (it only has to fit where it was), works with the marker
     of an interrupted swap and with the target missing."""
-    if allow_opaque is not None:
-        # Removing the old files is safe only if no process can reach them
-        # again. A process whose open files cannot be read may hold a
-        # path-only reference (O_PATH) to them: that blocks no lease, adds no
-        # name, and lets it reopen the inode after the swap lets go. Nothing
-        # here can rule that out, so the swap does not run with the exception.
-        raise SwapRefused(
-            f"process {allow_opaque[0]}'s open files cannot be read, and it could hold a "
-            "path-only reference that no lease or link count shows; the swap cannot prove "
-            "the removed files are out of its reach and refuses. See docs/disk-recovery.md")
+    _refuse_opaque(allow_opaque, "swap")
     marker = Path(str(target) + MARKER_SUFFIX)
     staging = Path(str(target) + STAGING_SUFFIX)
     ids_path = _ids_file(lock_path)
@@ -933,7 +925,6 @@ def swap(*, source: Path, expected_sha: str, target: Path, report: dict | None,
         prior = frozenset()
         if marker.exists():
             record = _recorded(target, marker, ids_path)
-            _require_released(record, allow_opaque)
             prior = record["ids"]
         _require_no_holders(target, proc_root, allow_opaque, prior)
 
@@ -1059,6 +1050,7 @@ def finish(*, target: Path, expected_sha: str, proc_root: str = "/proc",
     lock (never alongside a swap or rollback), and only if the file in place
     is exactly the approved one: same sha256, nothing in a WAL or journal
     beside it, integrity_check ok, nobody holding it."""
+    _refuse_opaque(allow_opaque, "finish")
     marker = Path(str(target) + MARKER_SUFFIX)
     ids_path = _ids_file(lock_path)
     with swap_lock(lock_path), connection_barrier():
@@ -1071,7 +1063,6 @@ def finish(*, target: Path, expected_sha: str, proc_root: str = "/proc",
             raise SwapRefused(problems[0])
         if not target.exists():
             raise SwapRefused(f"{target} is missing; roll back instead")
-        _require_released(record, allow_opaque)
         _require_no_holders(target, proc_root, allow_opaque, recorded)
         side = [Path(str(target) + x) for x in SIDE_FILES]
         _require_unopened([p for p in (target, *side) if p.exists()])

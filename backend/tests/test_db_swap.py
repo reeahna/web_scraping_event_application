@@ -609,8 +609,10 @@ def test_cli(world, monkeypatch, capsys):
     assert db_swap.main(args) == 0
     assert db_swap.main(["finish", "--target", str(world["live"]),
                          "--sha", _sha(world["compact"]),
-                         "--allow-opaque-process", "11:4242"]) == 0
-    assert seen[0] is None and seen[-1] == ("11", "4242")
+                         "--allow-opaque-process", "11:4242"]) == 2  # always refused
+    assert db_swap.main(["finish", "--target", str(world["live"]),
+                         "--sha", _sha(world["compact"])]) == 0
+    assert seen and all(a is None for a in seen)
     with pytest.raises(SystemExit):
         db_swap.main(["finish", "--target", str(world["live"]), "--sha", "x",
                       "--allow-opaque-process", "11"])
@@ -1043,6 +1045,38 @@ def test_the_swap_refuses_with_the_exception(opaque):
     with pytest.raises(db_swap.SwapRefused, match="path-only reference"):
         _rollback(opaque, allow_opaque=("11", STARTED))
     assert not _marker(opaque).exists() and _count(opaque["live"]) == 10
+
+
+def test_finish_refuses_with_the_exception_after_a_completed_swap(world):
+    """finish lets the app back onto the result, so it refuses the exception
+    too, even when the swap's release checks passed."""
+    _swap(world)
+    marker = _marker(world).read_bytes()
+    assert json.loads(_ids_path(world).read_text())["released"] is True
+    with pytest.raises(db_swap.SwapRefused, match="finish cannot prove .*path-only reference|"
+                                                  "path-only reference.*finish cannot prove"):
+        db_swap.finish(target=world["live"], expected_sha=_sha(world["compact"]),
+                       proc_root=world["proc"], lock_path=world["lock"],
+                       allow_opaque=("11", STARTED))
+    assert _marker(world).read_bytes() == marker
+    _finish(world)  # with the full scan it runs
+
+
+def test_finish_refuses_with_the_exception_over_an_interrupted_legacy_record(world, monkeypatch):
+    _interrupted_swap(world, monkeypatch, when="install")
+    for path in (_ids_path(world), _marker(world)):  # as an older version recorded it
+        data = json.loads(path.read_text())
+        data["released"] = True
+        data["hidden_before"] = 0
+        path.write_text(json.dumps(data))
+    marker = _marker(world).read_bytes()
+    with pytest.raises(db_swap.SwapRefused, match="path-only reference"):
+        _rollback(world, allow_opaque=("11", STARTED))
+    with pytest.raises(db_swap.SwapRefused, match="path-only reference"):
+        db_swap.finish(target=world["live"], expected_sha=_sha(world["backup"]),
+                       proc_root=world["proc"], lock_path=world["lock"],
+                       allow_opaque=("11", STARTED))
+    assert _marker(world).read_bytes() == marker and not world["live"].exists()
 
 
 def test_another_pid_or_a_restarted_process_refuses(opaque):
