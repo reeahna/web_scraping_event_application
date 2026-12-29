@@ -478,6 +478,11 @@ _DEADLINE_TITLE = _rx(
     r"^\s*donations accepted\b|\bleader registration\s*$|"
     # "Seller Item Drop-Off: Hoofer Ski Resale", "Open for Recreational Play from 11am-5pm".
     r"\bitem drop-?off\b|^\s*open for recreational play\b|"
+    # A rec center's open hours, listed once per session: "Lap Swim", "Open Rec
+    # Volleyball", "Open Rec Field Use" (UC Berkeley Rec Sports).
+    r"^\s*(lap swim|open rec(reation)? (volleyball|basketball|badminton|climbing|"
+    r"bouldering|field use|swim|pickleball|soccer|futsal|table tennis|racquetball|"
+    r"squash))\s*$|"
     # An academic calendar line: "WCAS Reading Period begins", "Reading/Review/Recitation Week".
     r"\breading period (begins|ends)\b|^\s*reading/review/recitation week\b|"
     # "Museum of Natural History and Planetarium Closed" names a longer place.
