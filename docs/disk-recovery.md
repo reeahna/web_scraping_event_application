@@ -399,6 +399,72 @@ the database through a mount that is gone there. They also cover:
 - a malformed release record;
 - a broken lease in `finish`.
 
+### 6 on Render: write the copy over the live file (offline window; go/no-go: owner approves)
+
+On Render the swap above refuses (Render's port watcher, pid 11, is a process
+whose open files cannot be read). `scripts/db_overwrite.py` puts the same
+approved copy in place without removing anything:
+
+```bash
+touch /tmp/bulletin-db-offline
+curl -s -o /dev/null https://<site>/
+sleep 10
+python scripts/db_overwrite.py overwrite --source /tmp/compact.db --sha <approved sha256> \
+    --target /data/app.db --report /tmp/compare.json \
+    --allow-opaque-process 11:$(cut -d' ' -f22 /proc/11/stat)
+# verify (step 7's first list), then:
+python scripts/db_overwrite.py finish --target /data/app.db --sha <approved sha256> \
+    --allow-opaque-process 11:<same start time>
+rm /tmp/bulletin-db-offline
+```
+
+It writes the copy into the live file's own inode from the start, then cuts
+the file to the copy's length. Cutting a file frees its blocks at once, no
+matter who holds a reference to it, and no file is ever removed, so there is
+no old file left for any process to reach. That is why the exception that
+`db_swap.py` refuses is acceptable here: a path-only reference that process
+might hold names the live file and, reopened, reads the new copy (a test
+reproduces this). The overwrite needs no free space, since the copy is
+smaller than the file.
+
+What it does rely on is that nothing has the files open while it writes:
+
+1. It runs every check `swap` runs before changing anything: the barrier, the
+   offline and pause files, the swap lock, the copy's sha256 and
+   `integrity_check`, the compare report, the open-files scan, and the live
+   digest equal to the backup's under an exclusive SQLite lock.
+2. It closes its SQLite connection (set not to checkpoint or remove the
+   WAL) and takes a kernel write lease on `app.db`, `-wal` and `-shm`, each
+   through the one read-write descriptor it writes with. A lease is granted
+   only while no other process anywhere has the file open or mapped. A
+   refused lease means a holder: it refuses, nothing changed.
+3. Under the leases it checks that the files are the inodes it hashed under
+   the SQLite lock, with the same bytes, and that no file appeared (a
+   `-journal`, say). It records the overwrite in `/tmp` and creates the
+   marker, which keeps the site offline also across a restart, and checks the
+   leases again.
+4. It empties `-wal` and `-shm` (cut to 0 bytes). Their contents belong to
+   the old database, so no later open can replay old WAL frames onto the new
+   file. Then it writes the copy over `app.db`, cuts it to length and syncs.
+5. Still under the leases, it reads the file back and checks the approved
+   sha256, and checks no lease was broken. Any open of the files during the
+   write, by any process and by any name, breaks a lease. A path-only
+   reference cannot read or write without such an open. Any failure stops
+   with the marker in place and the site offline.
+
+If it fails part way, the file may be partly written: keep the site offline
+and write the original back the same way,
+`python scripts/db_overwrite.py overwrite --rollback --source /tmp/app-backup.db
+--sha <backup sha256> --target /data/app.db` (with the same
+`--allow-opaque-process`), then `finish --sha <backup sha256>`. The rollback
+needs no SQLite lock (the file may not open), takes the same leases, and
+refuses unless the original fits in the file's current blocks plus the free
+space. It also refuses a marker that `db_swap.py` left, and an empty marker
+with no `/tmp` record (after a restart on a full disk). In those cases keep
+the site offline and ask the owner. `finish` runs the same checks as
+`db_swap.py finish` and also requires the marker to be this tool's and
+`app.db` to be the inode that was written over.
+
 ### 7. Verify, then resume imports (owner approval)
 
 Before `finish`, with the site still offline:
