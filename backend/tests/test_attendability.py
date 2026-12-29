@@ -1341,7 +1341,10 @@ def test_dec22_lookalikes_are_kept(title):
 @pytest.mark.parametrize(
     "title",
     ["Lap Swim", "Open Rec Volleyball", "Open Rec Basketball", "Open Rec Badminton",
-     "Open Rec Climbing", "Open Rec Field Use", "Open Recreation Pickleball"],
+     "Open Rec Climbing", "Open Rec Bouldering", "Open Rec Field Use", "Open Rec Swim",
+     "Open Rec Pickleball", "Open Rec Soccer", "Open Rec Futsal", "Open Rec Table Tennis",
+     "Open Rec Racquetball", "Open Rec Squash", "Open Recreation Pickleball",
+     "  open rec volleyball  "],
 )
 def test_rec_center_open_hours_are_left_out(title):
     # ahna, 2026-12-29: hide UC Berkeley's rec center hours.
