@@ -84,6 +84,21 @@ def plain_text(value: object) -> str | None:
     return _clean_whitespace(text)
 
 
+_LINE_BREAK_TAG_RE = re.compile(r"\s*<br\s*/?>\s*", re.IGNORECASE)
+
+
+def place_text(value: object) -> str | None:
+    """plain_text for a venue or address. Some calendars join a place's lines
+    with an HTML line break ("RSF Fieldhouse Court A<br/> RSF Fieldhouse Court
+    B"), which the page showed as literal "<br/>"; the lines become a comma
+    list instead."""
+    text = plain_text(value)
+    if text is None:
+        return None
+    parts = [part.strip(" ,") for part in _LINE_BREAK_TAG_RE.split(text)]
+    return ", ".join(part for part in parts if part) or None
+
+
 def _rules_for_field(
     rules: list[TransformationRuleConfig], field_name: str
 ) -> list[TransformationRuleConfig]:
@@ -263,8 +278,8 @@ def normalize_candidate(
     # text is what the current rendering path actually needs.
     description = strip_to_text(description_raw) if description_raw is not None else None
 
-    venue = plain_text(apply("venue", raw.get("venue")))
-    address = plain_text(apply("address", raw.get("address")))
+    venue = place_text(apply("venue", raw.get("venue")))
+    address = place_text(apply("address", raw.get("address")))
     source_category = plain_text(apply("source_category", raw.get("source_category")))
 
     external_source_id = apply("external_source_id", raw.get("external_source_id"))
