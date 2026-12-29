@@ -1035,18 +1035,14 @@ def test_allowed_when_even_its_fd_list_is_unreadable(opaque):
     assert _scan(opaque) == []
 
 
-def test_swap_and_finish_run_with_the_approved_process(opaque):
-    _swap(opaque, allow_opaque=("11", STARTED))
-    db_swap.finish(target=opaque["live"], expected_sha=_sha(opaque["compact"]),
-                   proc_root=opaque["proc"], lock_path=opaque["lock"],
-                   allow_opaque=("11", STARTED))
-    assert _count(opaque["live"]) == 8
-
-
-def test_finish_refuses_without_the_approval(opaque):
-    _swap(opaque, allow_opaque=("11", STARTED))
-    with pytest.raises(db_swap.SwapRefused, match="process 11"):
-        _finish(opaque)
+def test_the_swap_refuses_with_the_exception(opaque):
+    """The scan may skip the process, but the swap cannot prove it holds no
+    path-only reference to the old files, so it changes nothing."""
+    with pytest.raises(db_swap.SwapRefused, match="path-only reference"):
+        _swap(opaque, allow_opaque=("11", STARTED))
+    with pytest.raises(db_swap.SwapRefused, match="path-only reference"):
+        _rollback(opaque, allow_opaque=("11", STARTED))
+    assert not _marker(opaque).exists() and _count(opaque["live"]) == 10
 
 
 def test_another_pid_or_a_restarted_process_refuses(opaque):
@@ -1064,8 +1060,6 @@ def test_refuses_when_the_approved_process_can_see_the_database_filesystem(opaqu
         _mountinfo("0:2", _device(opaque["live"].parent)))
     with pytest.raises(db_swap.SwapRefused, match="can see the database's filesystem"):
         _scan(opaque)
-    with pytest.raises(db_swap.SwapRefused, match="can see"):
-        _swap(opaque, allow_opaque=("11", STARTED))
     assert _count(opaque["live"]) == 10
 
 
@@ -1150,9 +1144,6 @@ def test_a_readable_descriptor_after_a_denied_one_is_still_checked(opaque, monke
     monkeypatch.setattr(db_swap.os, "readlink", readlink)
     monkeypatch.setattr(db_swap.os, "listdir", listdir)
     assert _scan(opaque) == [f"pid 11 has {opaque['live']} open"]
-    with pytest.raises(db_swap.SwapRefused, match="pid 11 has"):
-        _swap(opaque, allow_opaque=("11", STARTED))
-    assert _count(opaque["live"]) == 10
 
 
 def test_scans_after_the_old_files_are_removed_still_know_them(world, monkeypatch):
@@ -1703,26 +1694,27 @@ def test_finish_refuses_a_replaced_file(world, monkeypatch):
     assert _marker(world).exists()
 
 
+def test_a_path_only_handle_survives_a_lease_and_zero_links(tmp_path):
+    """Why the swap refuses with an unreadable process: on Linux an O_PATH
+    descriptor blocks no write lease, and after the file's last name is gone
+    (link count 0, lease still intact) it can reopen the inode and read the
+    old bytes. Nothing the swap can check from outside that process shows it."""
+    import signal
 
-
-def test_an_unproven_release_refuses_recovery_with_an_unreadable_process(opaque, monkeypatch):
-    """If the swap stopped between removing the old files and proving their
-    release, only a complete scan could show nobody holds them, and an
-    unreadable process makes the scan incomplete: refuse."""
-    _interrupted_swap(opaque, monkeypatch, when="unlink", allow_opaque=("11", STARTED))
-    with pytest.raises(db_swap.SwapRefused, match="did not prove the removed files were released"):
-        _rollback(opaque, allow_opaque=("11", STARTED))
-    assert _marker(opaque).exists()
-    with pytest.raises(db_swap.SwapRefused, match="process 11"):
-        _rollback(opaque)  # without the exception the scan refuses on its own
-
-
-
-def test_a_proven_release_lets_rollback_run_with_an_unreadable_process(opaque, monkeypatch):
-    _interrupted_swap(opaque, monkeypatch, when="install", allow_opaque=("11", STARTED))
-    assert json.loads(_ids_path(opaque).read_text())["released"] is True
-    _rollback(opaque, allow_opaque=("11", STARTED))
-    db_swap.finish(target=opaque["live"], expected_sha=_sha(opaque["backup"]),
-                   proc_root=opaque["proc"], lock_path=opaque["lock"],
-                   allow_opaque=("11", STARTED))
-    assert _count(opaque["live"]) == 10
+    db = tmp_path / "app.db"
+    db.write_bytes(b"original bytes")
+    previous = signal.signal(signal.SIGIO, signal.SIG_IGN)
+    path_fd = os.open(db, os.O_PATH)
+    try:
+        with db_swap.exclusive_leases([db]) as fds:  # granted despite the O_PATH handle
+            db.unlink()
+            assert os.fstat(fds[db]).st_nlink == 0
+            assert db_swap.leases_broken(fds) == []
+        reopened = os.open(f"/proc/self/fd/{path_fd}", os.O_RDONLY)
+        try:
+            assert os.read(reopened, 100) == b"original bytes"
+        finally:
+            os.close(reopened)
+    finally:
+        os.close(path_fd)
+        signal.signal(signal.SIGIO, previous)

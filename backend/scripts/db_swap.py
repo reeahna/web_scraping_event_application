@@ -741,7 +741,7 @@ def _save_ids(path: Path, target: Path, ids: frozenset[tuple[int, int]],
               **extra: object) -> None:
     """Durably record the old files' ids for ``target`` (write, fsync, rename,
     directory fsync), then read the record back and compare. ``extra`` adds
-    the release proof field (released)."""
+    the release check field (released)."""
     record = {"target": str(target), "ids": _encode_ids(ids), **extra}
     staging = path.with_name(path.name + ".new")
     with open(staging, "w") as fh:
@@ -768,7 +768,7 @@ def _proof_fields(source: dict, where: str, into: dict) -> None:
 def _recorded(target: Path, marker: Path, ids_path: Path) -> dict:
     """What an unfinished swap or rollback of ``target`` recorded, from the
     marker and the /tmp record combined: the old files' ids, and whether their
-    release was proven. Either source may be missing (the marker can be left empty on a
+    release checks passed. Either source may be missing (the marker can be left empty on a
     full disk; /tmp is cleared by a restart), but not both, and neither may
     be unreadable, corrupt or for another database. Refuses otherwise, so a
     later rollback or finish never runs without them."""
@@ -819,17 +819,16 @@ def _other_names(fds: dict, expected: int) -> list[str]:
 
 
 def _require_released(record: dict, allow_opaque: tuple[str, str] | None) -> None:
-    """For a rollback over an unfinished swap, and for finish. The swap proves
-    the removed files are held by nobody only per inode: its leases were
-    intact up to just before it let go of them and none had another name
-    left (st_nlink 0), so nothing could open them afterwards. That is
-    recorded as released. Without that record (the swap was interrupted in
-    between) only a complete open-files scan can speak for them, so the
-    exception for a process whose open files cannot be read is refused."""
+    """For finish (a rollback with the exception is refused earlier). The
+    swap records released once its leases were intact up to just before it
+    let go of the old files and none had a name left (st_nlink 0). That is
+    not proof that nothing can reach them (a path-only descriptor survives
+    both), so it is only an extra condition: without it, finish does not run
+    with the exception for a process whose open files cannot be read."""
     if record["released"] or allow_opaque is None:
         return
     raise SwapRefused(
-        "the unfinished swap did not prove the removed files were released, and with "
+        "the unfinished swap did not pass its release checks, and with "
         "--allow-opaque-process the open-files scan cannot see every process; refusing. "
         "See docs/disk-recovery.md, Rollback")
 
@@ -889,6 +888,16 @@ def swap(*, source: Path, expected_sha: str, target: Path, report: dict | None,
     the backup's digest. Rollback: put the original back; no digest check,
     no spare room (it only has to fit where it was), works with the marker
     of an interrupted swap and with the target missing."""
+    if allow_opaque is not None:
+        # Removing the old files is safe only if no process can reach them
+        # again. A process whose open files cannot be read may hold a
+        # path-only reference (O_PATH) to them: that blocks no lease, adds no
+        # name, and lets it reopen the inode after the swap lets go. Nothing
+        # here can rule that out, so the swap does not run with the exception.
+        raise SwapRefused(
+            f"process {allow_opaque[0]}'s open files cannot be read, and it could hold a "
+            "path-only reference that no lease or link count shows; the swap cannot prove "
+            "the removed files are out of its reach and refuses. See docs/disk-recovery.md")
     marker = Path(str(target) + MARKER_SUFFIX)
     staging = Path(str(target) + STAGING_SUFFIX)
     ids_path = _ids_file(lock_path)

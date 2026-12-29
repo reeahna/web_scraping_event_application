@@ -278,24 +278,21 @@ port watcher (uid 1000, parent pid 0, so it was started from outside the
 container). Reading its `/proc/11/fd` entries is refused with permission
 denied, and its mount table has no `/data` mount.
 
-By default the scan still refuses on it. Not seeing a mount is not proof of no
-open descriptor: one opened elsewhere can be inherited, passed over a socket
-or kept after a mount is gone. So the exception is explicit and bound to one
-process:
+The scan refuses on it, and the swap does not run with it at all. Not seeing
+a mount is not proof of no reference to the database: a descriptor opened
+elsewhere can be inherited, passed over a socket or kept after a mount is
+gone. Worse, a path-only descriptor (`O_PATH`) blocks no lease and adds no
+name, and after the file's last name is removed it can still reopen the
+inode through `/proc/self/fd`. A test reproduces this on Linux. Nothing the
+swap can check from outside that process rules it out.
 
-1. Before any production use, there must be evidence the scan cannot give.
-   The swap's kernel lease check (below) is that evidence: it covers every
-   process, this one included. The read-only
-   `measure_readonly_part6.sh` must first show leases working on Render
-   (`/data/app.db` refused with EAGAIN while the web server has it open, a
-   scratch file in `/tmp` granted). Then the owner approves the exception
-   itself, naming the process exactly as `PID:STARTTIME` (start time is field
-   22 of `/proc/<pid>/stat`; read it with `cut -d' ' -f22 /proc/11/stat`),
-   separately from approving the swap.
-2. `swap`, `finish` and any rollback are run with
-   `--allow-opaque-process PID:STARTTIME`. Without it nothing changes.
-3. On every scan (before the lock, after the old files are removed, after the
-   new file is linked in, and in `finish`) the tool checks again that this pid
+The `--allow-opaque-process PID:STARTTIME` option is still accepted, so
+that a read-only scan can name the process and run the checks below, but
+`swap` and any rollback refuse whenever it is given, changing nothing. So on
+Render, as found on Dec 22, the remove-and-replace swap cannot run. The
+option's checks, kept for the scan:
+
+1. On every scan the tool checks again that this pid
    still has that start time, that its mount table parses in the kernel's full
    format and has no mount of the database's filesystem (`major:minor`), and
    that this `major:minor` is in the swap process's own mount table. Only that
@@ -345,31 +342,25 @@ held, so the swap binds everything to inodes:
    the leases again right before letting go. Any break or leftover name
    fails the swap before anything new is copied in.
 
-#### The release proof
+#### What the release checks show, and what they do not
 
-The swap proves, per file, that nothing holds the removed files once it lets
-go of them. Two facts held together give that:
+Before removing the old files the swap requires each to have exactly one
+name (link count 1); after removing them, no name (link count 0), with the
+leases intact up to the instant it lets go. The link count is kept by the
+filesystem itself, so it counts names in directories the swap cannot read
+and in mounts it cannot see. These checks, with the leases, show that no
+process opened or mapped the files during the swap and that no name is left
+to open them by. They are recorded as `released` in `/tmp` and in the
+marker. They do not use free or used space.
 
-- the leases were intact from before the removal to the instant of release,
-  so no process anywhere opened or mapped the files in between (an open by
-  any name breaks a lease, and a holder from before refuses one);
-- each removed file's link count was 0 before release. The link count is
-  kept by the filesystem itself and counts every name, including names in
-  directories the swap cannot read and in mounts it cannot see. With no
-  name left and no descriptor but the swap's own, nothing can open the file
-  again.
-
-Only then does the swap record the release as proven, in `/tmp` and in the
-marker. It does not measure free or used space for this: other files
-growing or shrinking on the same filesystem cannot fake or hide it.
-
-If the swap stops between removing the old files and recording that proof
-(a crash in that short window), the release is unproven. A rollback over
-that swap then relies on the open-files scan alone, which is complete only
-without `--allow-opaque-process`. So with that exception the rollback
-refuses. The site stays offline behind the marker, the off-server backup is
-untouched, and the next step is the owner's decision. Without the exception
-the full scan runs with the recorded inode ids as usual.
+They are not an absolute proof that nothing can reach the files again. A
+path-only (`O_PATH`) descriptor held by another process survives all of them
+and can reopen the file, and a bind mount adds no name. There is also a short
+gap between the last check and the release. That is why the swap only runs
+when the open-files scan sees every process (no `--allow-opaque-process`).
+With the full scan, the recorded inode ids are checked again after the
+removal, after the new file is in place, in a later rollback and in
+`finish`.
 
 #### What finish proves
 
@@ -395,8 +386,10 @@ the database through a mount that is gone there. They also cover:
 - a second name for the database, also in a directory nobody can read,
   which refuses before anything is removed;
 - a name added during the removal, which fails the swap before the copy;
-- an interrupted swap with an unproven release, which refuses recovery with
-  the port watcher exception and runs it with a full scan;
+- the swap and rollback refusing with the port watcher exception;
+- an `O_PATH` descriptor that survives a granted lease and a link count of 0
+  and reopens the removed file (real Linux);
+- an interrupted swap recovered with a full scan;
 - a malformed release record;
 - a broken lease in `finish`.
 
@@ -441,10 +434,8 @@ After `finish` and removing the offline file:
   missing, or either is corrupt or for another database, rollback and
   `finish` refuse: keep the site offline and ask the owner how to proceed;
   do not edit or remove the marker or the record by hand.
-- The records also say whether the swap proved the old files were released
-  (see "The release proof"). If it did not and the rollback needs
-  `--allow-opaque-process`, the rollback refuses: keep the site offline and
-  ask the owner how to proceed.
+- The swap and rollback refuse with `--allow-opaque-process` (see "The
+  process Render's shell cannot read").
 
 ### Rehearsal (Dec 20, 2026, revised tools, synthetic data on a full disk)
 
@@ -472,8 +463,8 @@ the real app running:
 Still not covered: Render's disk and CPU speed (digest of about 950 MiB plus
 copying and two sha256 reads of about 400 MiB: estimated a few minutes of
 offline time), whether the Render Shell can read every process's open files
-(checked Dec 22: all but Render's port watcher, which is handled as described
-in step 6), and uploading the off-server copy back over SSH.
+(checked Dec 22: all but Render's port watcher, so on Render the swap
+refuses, see step 6), and uploading the off-server copy back over SSH.
 
 ### Rehearsal (Dec 19, 2026, synthetic data on a full disk; tools since revised)
 
