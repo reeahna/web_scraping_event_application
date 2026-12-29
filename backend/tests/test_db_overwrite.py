@@ -23,6 +23,7 @@ from tests.test_db_swap import (  # noqa: F401 (fixtures)
     _ids_path,
     _marker,
     _sha,
+    _sql,
     _swap,
     db_swap,
     opaque,
@@ -80,9 +81,30 @@ def test_writes_the_copy_into_the_same_file_and_shrinks_it(world):
     assert _count(world["live"]) == 8
 
 
+_UID_MAP = "         0          0 4294967295\n"
+
+
+def _isolated(w, **status):
+    """pid 11 as a process the kernel would refuse any open of the database:
+    an unprivileged user that cannot gain privileges, and files mode 600."""
+    proc = Path(w["proc"])
+    fields = {"Uid": "1000\t1000\t1000\t1000", "CapEff": "0000000000000000",
+              "CapPrm": "0000000000000000", "CapAmb": "0000000000000000",
+              "NoNewPrivs": "1", **status}
+    (proc / "11" / "status").write_text("".join(f"{k}:\t{v}\n" for k, v in fields.items()))
+    (proc / "11" / "uid_map").write_text(_UID_MAP)
+    (proc / "self" / "uid_map").write_text(_UID_MAP)
+    for suffix in ("", "-wal", "-shm"):
+        path = Path(str(w["live"]) + suffix)
+        if path.exists():
+            path.chmod(0o600)
+    return w
+
+
 def test_runs_with_the_approved_unreadable_process(opaque):
-    """The exception db_swap refuses is fine here: nothing is removed, so no
-    reference the process might hold can reach an old file."""
+    """The exception db_swap refuses is fine here: nothing is removed, and the
+    process provably cannot open the database's files at all."""
+    _isolated(opaque)
     with pytest.raises(db_swap.SwapRefused, match="process 11"):
         _over(opaque)
     assert not _marker(opaque).exists()
@@ -474,3 +496,164 @@ def test_finish_checks_its_conditions_under_the_lock(world):
     finally:
         Path(world["lock"]).unlink()
     _done(world)
+
+
+# --- review 6549898217: the unreadable process must be unable to open the files -------
+
+
+@pytest.mark.parametrize(("change", "expected"), [
+    ({"CapEff": "0000000000000400"}, "holds capabilities"),
+    ({"CapPrm": "0000000000000002"}, "holds capabilities"),
+    ({"NoNewPrivs": "0"}, "could gain privileges"),
+    ({"Uid": "0\t0\t0\t0"}, "owns"),
+])
+def test_refuses_an_unreadable_process_that_could_open_the_files(opaque, change, expected):
+    _isolated(opaque, **change)
+    sha = _sha(opaque["live"])
+    with pytest.raises(db_swap.SwapRefused, match=expected):
+        _over(opaque, allow_opaque=("11", STARTED))
+    assert not _marker(opaque).exists() and _sha(opaque["live"]) == sha
+
+
+def test_refuses_files_open_to_others(opaque):
+    _isolated(opaque)
+    opaque["live"].chmod(0o644)
+    with pytest.raises(db_swap.SwapRefused, match="open to group or others .*chmod 600"):
+        _over(opaque, allow_opaque=("11", STARTED))
+    assert not _marker(opaque).exists()
+
+
+def test_refuses_another_user_namespace_or_unreadable_status(opaque):
+    _isolated(opaque)
+    (Path(opaque["proc"]) / "11" / "uid_map").write_text("0 100000 65536\n")
+    with pytest.raises(db_swap.SwapRefused, match="another user namespace"):
+        _over(opaque, allow_opaque=("11", STARTED))
+    (Path(opaque["proc"]) / "11" / "status").unlink()
+    with pytest.raises(db_swap.SwapRefused, match="cannot read the user and capabilities"):
+        _over(opaque, allow_opaque=("11", STARTED))
+
+
+def test_finish_rechecks_that_the_process_cannot_open_the_files(opaque):
+    _isolated(opaque)
+    _over(opaque, allow_opaque=("11", STARTED))
+    opaque["live"].chmod(0o644)
+    with pytest.raises(db_swap.SwapRefused, match="open to group or others"):
+        _done(opaque, allow_opaque=("11", STARTED))
+    assert _marker(opaque).exists()
+
+
+def test_a_real_unprivileged_process_cannot_reopen_a_mode_600_file(tmp_path):
+    """The kernel side of the argument: a path-only handle held by a process
+    with no capabilities and another user id cannot be reopened on a mode 600
+    file, so it cannot read a partly written database."""
+    if os.geteuid() != 0:
+        pytest.skip("needs root to switch user")
+    db = tmp_path / "app.db"
+    db.write_bytes(b"secret")
+    db.chmod(0o600)
+    tmp_path.chmod(0o755)
+    code = ("import os, sys; fd = os.open(sys.argv[1], os.O_PATH); os.setgroups([]); "
+            "os.setgid(1000); os.setuid(1000)\n"
+            "try:\n os.open(f'/proc/self/fd/{fd}', os.O_RDONLY); print('opened')\n"
+            "except PermissionError: print('refused')")
+    out = subprocess.run([sys.executable, "-c", code, str(db)], capture_output=True, text=True)
+    assert out.stdout.strip() == "refused", out.stderr
+
+
+# --- review 6549898217: finish from the checksummed record; the rollback reserve ------
+
+
+def test_finish_with_a_torn_marker_and_a_valid_tmp_record(world):
+    _over(world)
+    data = _marker(world).read_bytes()
+    _marker(world).write_bytes(data[:300])
+    _done(world)
+    assert not _marker(world).exists()
+
+
+def test_finish_with_a_valid_marker_after_tmp_is_lost(world):
+    _over(world)
+    _ids_path(world).unlink()
+    _done(world)
+    assert not _marker(world).exists()
+
+
+def test_an_interrupted_finish_after_tmp_loss_puts_back_a_sealed_marker(world, monkeypatch):
+    _over(world)
+    _ids_path(world).unlink()
+    calls = {"n": 0}
+    real = db_swap.leases_broken
+
+    def broken_in_finish(fds):
+        calls["n"] += 1
+        return [str(world["live"])] if calls["n"] >= 2 else real(fds)
+
+    with monkeypatch.context() as m:
+        m.setattr(db_swap, "leases_broken", broken_in_finish)
+        with pytest.raises(db_swap.SwapRefused, match="the marker was put back"):
+            _done(world)
+    state = db_overwrite._unseal(_marker(world).read_text())
+    assert state["phase"] == "written" and state["finish_interrupted"] is True
+    _ids_path(world).unlink(missing_ok=True)
+    _done(world)  # the sealed marker alone is enough
+    assert not _marker(world).exists()
+
+
+def _bigger(w):
+    """A live database (and backup) well above the cleaned copy's size."""
+    _sql(w["live"], "UPDATE event_provenance SET payload = hex(randomblob(500000)) "
+         "WHERE event_id IN (1, 2)")
+    shutil.copyfile(w["live"], w["backup"])
+    w["compact"].unlink()
+    _clean(w["backup"], w["compact"])
+    assert w["backup"].stat().st_size > 2 * w["compact"].stat().st_size
+
+
+def test_the_room_for_a_rollback_stays_reserved_until_finish(world, monkeypatch):
+    _bigger(world)
+    _over(world)
+    reserve = Path(str(world["live"]) + db_overwrite.RESERVE_SUFFIX)
+    held = reserve.stat().st_blocks * 512
+    assert held >= world["backup"].stat().st_size - world["live"].stat().st_blocks * 512
+    real = os.statvfs
+
+    class Full:  # everything else on the disk was taken meanwhile
+        def __init__(self, path):
+            self.f_frsize, self.f_bavail = real(path).f_frsize, 0
+
+    with monkeypatch.context() as m:
+        m.setattr(db_overwrite.os, "statvfs", Full)
+        _back(world)
+    assert _sha(world["live"]) == _sha(world["backup"])
+    assert reserve.exists() and reserve.stat().st_size == 0  # cut, not removed
+    _done(world, sha=_sha(world["backup"]))
+    assert not reserve.exists()
+
+
+def test_finish_frees_the_reserve(world):
+    _bigger(world)
+    _over(world)
+    reserve = Path(str(world["live"]) + db_overwrite.RESERVE_SUFFIX)
+    assert reserve.exists()
+    _done(world)
+    assert not reserve.exists() and _count(world["live"]) == 8
+
+
+def test_a_left_reserve_blocks_a_new_overwrite(world):
+    Path(str(world["live"]) + db_overwrite.RESERVE_SUFFIX).write_bytes(b"")
+    with pytest.raises(db_swap.SwapRefused, match="rollback-reserve exists"):
+        _over(world)
+
+
+def test_rollback_from_a_reuploaded_backup_after_tmp_is_lost(world, monkeypatch, tmp_path):
+    """After a restart /tmp is empty: the backup comes back from the
+    off-server copy, and the marker's record checks it by sha256."""
+    off_server = tmp_path / "off-server.db"
+    shutil.copyfile(world["backup"], off_server)
+    _crash_mid_write(world, monkeypatch)
+    _ids_path(world).unlink()
+    world["backup"].unlink()
+    shutil.copyfile(off_server, world["backup"])  # uploaded again over SSH
+    _back(world)
+    _done(world, sha=_sha(world["backup"]))
+    assert _count(world["live"]) == 10

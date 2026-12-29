@@ -1057,18 +1057,20 @@ def finish(*, target: Path, expected_sha: str, proc_root: str = "/proc",
 
 def _finish_checks(*, target: Path, expected_sha: str, proc_root: str,
                    lock_path: str | None, allow_opaque: tuple[str, str] | None,
-                   mode: str | None = None, verify=None) -> dict[str, object]:
+                   mode: str | None = None, verify=None,
+                   put_back=None) -> dict[str, object]:
     """finish's checks and the marker's removal. Only finish (never with the
-    exception) and db_overwrite.finish (which removed nothing) call it; mode is
-    written back into the marker if it has to be put back."""
+    exception) and db_overwrite.finish (which removed nothing) call it.
+    verify() runs first under the same locks and may return the record to use
+    ({"ids", "released"}) instead of reading the marker; put_back() recreates
+    the marker in the caller's own format if it has to be put back."""
     marker = Path(str(target) + MARKER_SUFFIX)
     ids_path = _ids_file(lock_path)
     with swap_lock(lock_path), connection_barrier():
-        if verify is not None:
-            verify()  # the caller's own conditions, under the same locks
+        given = verify() if verify is not None else None  # under the same locks
         if not marker.exists():
             raise SwapRefused(f"{marker} does not exist; there is nothing to finish")
-        record = _recorded(target, marker, ids_path)
+        record = given if given is not None else _recorded(target, marker, ids_path)
         recorded = record["ids"]
         problems = _switches_on(settle=False)[:1]  # offline mode must still be on
         if problems:
@@ -1102,6 +1104,10 @@ def _finish_checks(*, target: Path, expected_sha: str, proc_root: str,
             marker.unlink()
             _fsync_dir(target.parent)
             broken = leases_broken(fds)  # right before release
+            if broken and put_back is not None:
+                put_back()
+                raise SwapRefused("a process opened " + ", ".join(broken)
+                                  + " while finishing; the marker was put back")
             if broken:
                 _write_marker(marker, {"finish_interrupted": True,
                                        "old_ids": _encode_ids(recorded),

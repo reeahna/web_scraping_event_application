@@ -406,6 +406,7 @@ whose open files cannot be read). `scripts/db_overwrite.py` puts the same
 approved copy in place without removing anything:
 
 ```bash
+chmod 600 /data/app.db /data/app.db-wal /data/app.db-shm   # owner only (owner approves)
 touch /tmp/bulletin-db-offline
 curl -s -o /dev/null https://<site>/
 sleep 10
@@ -421,11 +422,32 @@ rm /tmp/bulletin-db-offline
 It writes the copy into the live file's own inode from the start, then cuts
 the file to the copy's length. Cutting a file frees its blocks at once, no
 matter who holds a reference to it, and no file is ever removed, so there is
-no old file left for any process to reach. That is why the exception that
-`db_swap.py` refuses is acceptable here: a path-only reference that process
-might hold names the live file and, reopened, reads the new copy (a test
-reproduces this). The overwrite needs no free space, since the copy is
-smaller than the file.
+no old file left for any process to reach. The overwrite needs no free space,
+since the copy is smaller than the file.
+
+A process that could open the database while it is being written could see a
+partly written file. So with `--allow-opaque-process` the tool requires proof
+that the kernel would refuse that process any open of the database's files,
+by any path or handle (reopening a path-only reference checks the file's
+permissions too). It reads the process's `/proc/<pid>/status` and
+`uid_map`, which stay readable when its open files do not, and requires all
+of the following:
+
+- no capability, effective, permitted or ambient (so none that bypasses file
+  permissions);
+- `NoNewPrivs: 1` (it cannot gain one, for example through a setuid program);
+- the same user namespace as the tool;
+- none of its user ids owns the files;
+- the database, `-wal` and `-shm` grant nothing to group or others (mode
+  600, set with `chmod` before the window) and have no ACL.
+
+The tool checks this before any change and again in `finish`, and refuses
+otherwise. A test shows the kernel side with a real process: after dropping
+to another user, it cannot reopen a mode 600 file through a path-only handle
+it opened before. `measure_readonly_part7.sh` records these fields for pid 11
+on Render. Every other process is visible to the open-files scan. The app is
+held off by the connection barrier and the offline marker, and the `ps`
+go/no-go above covers anything else.
 
 What it does rely on is that nothing has the files open while it writes:
 
@@ -459,19 +481,26 @@ What it does rely on is that nothing has the files open while it writes:
    appeared, and that no lease was broken, then records the write as
    complete in the marker and in `/tmp`.
 
-A lease is not absolute exclusion. When another process opens a leased
-file, the opener waits and the lease shows as broken. If the holder does not
-let go, the kernel takes the lease away after `/proc/sys/fs/lease-break-time`
-seconds (45 by default) and lets the opener in. So the overwrite checks its
-leases before every chunk, before the cut and after the sync. An open at any
-point stops the write within one chunk, and the overwrite fails with the
-marker in place, the site offline and the write not accepted. A process that
-got in may have seen a partly written file. That is why nothing is ever
-accepted after a break, and why every later step (rollback, `finish`) takes
-fresh leases and refuses while anything still has the files open. A test
-shortens the break time, stalls the write, and checks the write stops.
-`measure_readonly_part7.sh` (read-only, using a `/tmp` scratch file) records
-the break time and this behaviour on Render.
+The leases add detection on top of that. When another process opens a
+leased file, the opener waits and the lease shows as broken. If the holder
+does not let go, the kernel takes the lease away after
+`/proc/sys/fs/lease-break-time` seconds (45 by default) and lets the opener
+in. So the overwrite checks its leases before every `pwrite`, before the cut
+and after the sync. An open at any point stops the write, and the overwrite
+fails with the marker in place, the site offline and the write not accepted.
+The leases detect an open; they do not keep a reader away from a partly
+written file. That exclusion comes from the permissions above for the
+unreadable process, and from the barrier and the scan for everything else.
+Every later step (rollback, `finish`) takes fresh leases and refuses while
+anything still has the files open. A test shortens the break time, stalls
+the write, and checks that the write stops.
+
+After a completed forward write the tool keeps the room a rollback needs in
+`app.db.rollback-reserve`: a file of the difference between the backup and
+the new file, allocated with `fallocate`. Nothing else can take that room
+before `finish`. A rollback cuts the reserve to 0 bytes (freeing its blocks
+even if something holds it) right before writing the backup back. `finish`
+removes it.
 
 If it fails or is interrupted part way, keep the site offline and write the
 original back:
@@ -488,7 +517,11 @@ before the record was written), or a marker that `db_swap.py` left, it
 refuses: keep the site offline and ask the owner. `finish` runs the same
 checks as `db_swap.py finish`. Inside the same lock it first requires this
 tool's record of a completed write of exactly the given sha256 into the same
-inode.
+inode, read from the marker or `/tmp` (a torn marker or a lost `/tmp` is
+fine while the other is valid). If its last lease check fails after removing
+the marker, it puts the marker back with the same checksummed record. After a
+restart has emptied `/tmp`, a rollback needs the backup uploaded again from
+the off-server copy (step 3). The marker's record checks it by sha256.
 
 ### 7. Verify, then resume imports (owner approval)
 

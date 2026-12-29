@@ -57,6 +57,7 @@ from db_swap import (  # noqa: E402
 )
 
 MODE = "overwrite"
+RESERVE_SUFFIX = ".rollback-reserve"
 CHUNK = 1 << 20
 
 
@@ -108,6 +109,7 @@ def _write_over(fd: int, source: Path, check) -> int:
                 break
             view = memoryview(block)
             while view:
+                check()
                 written = os.pwrite(fd, view, offset)
                 offset += written
                 view = view[written:]
@@ -206,6 +208,64 @@ def _state(marker: Path, target: Path, ids_path: Path) -> dict | None:
     return max(found, key=lambda st: st["seq"]) if found else None
 
 
+_NO_ACCESS_CAPS = 0  # no capability at all: none may bypass file permissions
+
+
+def _status(pid: str, proc_root: str) -> dict[str, str]:
+    fields = {}
+    for line in (Path(proc_root) / pid / "status").read_text().splitlines():
+        key, _, value = line.partition(":")
+        fields[key] = value.strip()
+    return fields
+
+
+def require_cannot_open(allow_opaque: tuple[str, str] | None, files: list[Path],
+                        proc_root: str = "/proc") -> None:
+    """For the one process whose open files cannot be read: show that the
+    kernel would refuse it any open of the database's files, by any path or
+    handle, including reopening a path-only reference. Opening checks the
+    inode's own permissions, so it suffices that the process holds no
+    capability (effective, permitted, ambient) and cannot gain one (no new
+    privileges), that none of its user ids owns the files, and that the files
+    grant nothing to group or others and carry no ACL. Then it cannot read a
+    partly written database, whatever it holds. Refuses otherwise."""
+    if allow_opaque is None:
+        return
+    pid = allow_opaque[0]
+    try:
+        status = _status(pid, proc_root)
+        uids = {int(u) for u in status["Uid"].split()}
+        caps = [int(status[k], 16) for k in ("CapEff", "CapPrm", "CapAmb")]
+        no_new = status.get("NoNewPrivs")
+        own_map = (Path(proc_root) / "self" / "uid_map").read_text().split()
+        their_map = (Path(proc_root) / pid / "uid_map").read_text().split()
+    except (OSError, KeyError, ValueError) as exc:
+        raise SwapRefused(f"cannot read the user and capabilities of process {pid}: "
+                          f"{exc}") from exc
+    problems = []
+    if their_map != own_map:
+        problems.append(f"process {pid} is in another user namespace")
+    if any(c != _NO_ACCESS_CAPS for c in caps):
+        problems.append(f"process {pid} holds capabilities")
+    if no_new != "1":
+        problems.append(f"process {pid} could gain privileges (NoNewPrivs is {no_new!r})")
+    for path in files:
+        st = os.stat(path)
+        if st.st_uid in uids:
+            problems.append(f"process {pid} owns {path}")
+        if st.st_mode & 0o077:
+            problems.append(f"{path} is open to group or others (mode "
+                            f"{oct(st.st_mode & 0o777)}; chmod 600)")
+        with contextlib.suppress(OSError):
+            if os.getxattr(path, "system.posix_acl_access"):
+                problems.append(f"{path} has an ACL")
+    if problems:
+        raise SwapRefused("; ".join(problems) + "; it could open the database while it is "
+                          "written, so nothing was changed")
+    print(f"process {pid} cannot open the database's files (no capabilities, not the "
+          "owner, mode 600)", file=sys.stderr)
+
+
 def _lease_break_time() -> int | None:
     with contextlib.suppress(OSError, ValueError):
         return int(Path("/proc/sys/fs/lease-break-time").read_text())
@@ -221,6 +281,7 @@ def _apply(*, fds: dict[Path, int], target: Path, source: Path, size: int,
     """The changing part, holding the leases: record, empty -shm and -wal,
     write, verify, record the end. Returns the bytes written."""
     shm, wal = Path(str(target) + "-shm"), Path(str(target) + "-wal")
+    reserve = Path(str(target) + RESERVE_SUFFIX)
 
     def check():
         broken = db_swap.leases_broken(fds)
@@ -248,6 +309,8 @@ def _apply(*, fds: dict[Path, int], target: Path, source: Path, size: int,
         if wal in fds:
             os.ftruncate(fds[wal], 0)
             os.fsync(fds[wal])
+        if state["rollback"] and reserve.exists():
+            _cut(reserve)  # the space kept for exactly this write
         written = _write_over(fds[target], source, check)
     except _LeaseLost as exc:
         raise SwapFailed(f"a process opened the database during the write (lease broken on "
@@ -266,6 +329,23 @@ def _apply(*, fds: dict[Path, int], target: Path, source: Path, size: int,
     problems += [f"lease broken on {b}" for b in db_swap.leases_broken(fds)]
     if problems:
         raise SwapFailed("; ".join(problems) + ". Keep the site offline and roll back")
+    if not state["rollback"]:
+        # Keep the room a rollback needs, so nothing else can take it before
+        # finish: a file holding the difference, cut (not removed) when used.
+        need = Path(state["backup"]).stat().st_size - os.fstat(fds[target]).st_blocks * 512
+        if need > 0:
+            try:
+                fd = os.open(reserve, os.O_CREAT | os.O_EXCL | os.O_RDWR | os.O_CLOEXEC, 0o600)
+                try:
+                    os.posix_fallocate(fd, 0, need)
+                    os.fsync(fd)
+                finally:
+                    os.close(fd)
+                db_swap._fsync_dir(reserve.parent)
+            except OSError as exc:
+                raise SwapFailed(f"cannot reserve {need} bytes for a rollback in {reserve}: "
+                                 f"{exc}. Keep the site offline and roll back") from exc
+            state["reserve_bytes"] = need
     state.update(phase="written", seq=state["seq"] + 1)
     saved = []
     for put in (lambda: _put_marker(marker, state),
@@ -279,6 +359,16 @@ def _apply(*, fds: dict[Path, int], target: Path, source: Path, size: int,
         raise SwapFailed("the write is complete but could not be recorded; keep the site "
                          "offline and run the rollback")
     return written
+
+
+def _cut(path: Path) -> None:
+    """Free a file's blocks without removing it (whoever holds it)."""
+    fd = os.open(path, os.O_WRONLY | os.O_CLOEXEC | os.O_NOFOLLOW)
+    try:
+        os.ftruncate(fd, 0)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
 
 
 def _common_checks(source: Path, expected_sha: str, target: Path) -> None:
@@ -372,7 +462,10 @@ def overwrite(*, source: Path, expected_sha: str, target: Path, report: dict | N
             files = [p for p in (target, Path(str(target) + "-wal"),
                                  Path(str(target) + "-shm")) if p.exists()]
             need = max(size, backup.stat().st_size)  # this write, and a rollback after it
-            if need > _room(target, files):
+            reserve = Path(str(target) + RESERVE_SUFFIX)
+            if not rollback and reserve.exists():
+                raise SwapRefused(f"{reserve} exists: an earlier overwrite was not finished")
+            if need > _room(target, files + ([reserve] if reserve.exists() else [])):
                 raise SwapRefused(f"{need} bytes do not fit in the files' blocks plus the free "
                                   "space; nothing was changed")
             hashed = {p: db_swap._hash_bound(p) for p in files}  # under the SQLite lock
@@ -392,6 +485,7 @@ def overwrite(*, source: Path, expected_sha: str, target: Path, report: dict | N
             if problems:
                 raise SwapRefused("after the checks: " + "; ".join(problems)
                                   + "; nothing was changed")
+            require_cannot_open(allow_opaque, files, proc_root)
             if prior is None:
                 state = {"mode": MODE, "target": str(target), "seq": 1,
                          "started": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
@@ -441,11 +535,14 @@ def finish(*, target: Path, expected_sha: str, proc_root: str = "/proc",
     content, integrity_check, nobody holding the files, leases held while the
     marker is removed). Inside the same locks it first requires this tool's
     record of a completed write of exactly expected_sha into the very file
-    that was written over."""
+    that was written over, taken from the marker or /tmp (whichever is valid
+    and newer), and if the marker has to be put back it is put back with that
+    checksummed record. Then the rollback reserve is freed."""
     marker = Path(str(target) + MARKER_SUFFIX)
     ids_path = db_swap._ids_file(lock_path)
+    found: dict = {}
 
-    def verify() -> None:
+    def verify() -> dict:
         if not marker.exists():
             raise SwapRefused(f"{marker} does not exist; there is nothing to finish")
         state = _state(marker, target, ids_path)
@@ -460,10 +557,29 @@ def finish(*, target: Path, expected_sha: str, proc_root: str = "/proc",
         if not target.exists() or list(db_swap._identity(os.stat(target))) != \
                 state.get("target_id"):
             raise SwapRefused(f"{target} is not the file that was written over")
+        files = [p for p in (target, *(Path(str(target) + x) for x in db_swap.SIDE_FILES))
+                 if p.exists()]
+        require_cannot_open(allow_opaque, files, proc_root)
+        found["state"] = {k: v for k, v in state.items() if k not in ("check", "ids")}
+        return {"ids": db_swap._decode_ids(state["old_ids"]), "released": False}
 
-    return db_swap._finish_checks(target=target, expected_sha=expected_sha,
-                                  proc_root=proc_root, lock_path=lock_path,
-                                  allow_opaque=allow_opaque, mode=MODE, verify=verify)
+    def put_back() -> None:
+        state = dict(found["state"], seq=found["state"]["seq"] + 1, finish_interrupted=True)
+        _create_marker(marker)
+        _put_marker(marker, state)
+        with contextlib.suppress(OSError, ValueError):
+            _save_state(ids_path, target, state)
+
+    result = db_swap._finish_checks(target=target, expected_sha=expected_sha,
+                                    proc_root=proc_root, lock_path=lock_path,
+                                    allow_opaque=allow_opaque, mode=MODE, verify=verify,
+                                    put_back=put_back)
+    reserve = Path(str(target) + RESERVE_SUFFIX)
+    if reserve.exists():
+        _cut(reserve)
+        reserve.unlink()
+        db_swap._fsync_dir(reserve.parent)
+    return result
 
 
 def main(argv: list[str] | None = None) -> int:
