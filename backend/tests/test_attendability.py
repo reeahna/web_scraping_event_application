@@ -1318,3 +1318,22 @@ def test_teen_and_general_programs_in_a_childrens_room_are_kept(title):
 
 def test_other_childrens_room_programs_are_still_for_kids():
     assert not_attendable_reason(title="Music & Fun!", venue="Children's Program Room") == AUDIENCE
+
+
+@pytest.mark.parametrize(
+    "title",
+    ["Museum of Natural History and Planetarium Closed", "Last day of Ridv\u00e1n",
+     "First day of Ridvan", "First Day of Ramadan", "First day of Great Lent"],
+)
+def test_dec22_closures_and_observance_days_are_left_out(title):
+    assert not_attendable_reason(title=title) == DEADLINE
+
+
+@pytest.mark.parametrize(
+    "title",
+    ["AKPsi Closed Night - Spring 2027", "The Doors Closed: A Play",
+     "First Day of Ramadan Iftar Dinner", "Last Day of Advent Concert",
+     "First Day of Class Celebration", "Ridv\u00e1n Celebration"],
+)
+def test_dec22_lookalikes_are_kept(title):
+    assert not_attendable_reason(title=title) is None
